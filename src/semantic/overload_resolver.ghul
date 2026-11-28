@@ -40,6 +40,10 @@ namespace Semantic is
         // chose, or found nothing for any other reason.
         waiting_on: Types.INFERRED_VARIABLE_TYPE? public
 
+        // During resolve_construction, the construction's phantom for each
+        // of a generic owner's type parameters, in declaration order.
+        _open_slots: (Symbols.Classy -> Symbols.Variable[])?
+
         super()
 
         init(..) is
@@ -105,6 +109,85 @@ namespace Semantic is
             finally
                 _logger.release(mark)
             yrt
+        si
+
+        // Resolves a construction whose arguments may leave some of the
+        // owner's type parameters to the context, such as `Result.OK(1)`
+        // with nothing expecting a `Result`. A candidate whose settled
+        // arguments bind every type parameter a formal mentions, and
+        // conflict on none, is specialised with the phantom `open_slots`
+        // gives for each slot left open, which a later use settles.
+        // - open_slots: the construction's phantoms for an owner's type
+        //   parameters, in declaration order.
+        resolve_construction(
+            location: LOCATION,
+            group: Symbols.FUNCTION_GROUP,
+            arguments: Type[],
+            restrict_to: Symbols.Function[]?,
+            open_slots: Symbols.Classy -> Symbols.Variable[]
+        ) -> OVERLOAD_RESOLVE_RESULT? is
+            _open_slots = open_slots
+
+            try
+                return resolve(location, group, arguments, false, true, true, restrict_to, null)
+            finally
+                _open_slots = null
+            yrt
+        si
+
+        // A candidate's owner specialised over what the arguments bound,
+        // with a phantom in each slot they left open. Null where no slot is
+        // open, where a binding conflicts, or where an argument is not
+        // settled.
+        _specialise_open_slots(
+            location: LOCATION,
+            candidate: Symbols.Function,
+            owner: Symbols.Classy,
+            bindings: Types.GENERIC_ARGUMENT_BIND_RESULTS,
+            arguments: Type[]
+        ) -> Symbols.Function? is
+            if !_open_slots? \/ arguments |> any(a => !a.is_settled) then
+                return null
+            fi
+
+            let type_map = Collections.MAP[Symbols.Symbol, Type]()
+
+            for kv in bindings.map do
+                if kv.value.is_none then
+                    return null
+                fi
+
+                type_map[kv.key] = kv.value
+            od
+
+            let phantoms = _open_slots(owner)
+            let any_open mut = false
+
+            for i in 0..owner.argument_names.count do
+                let parameter = cast Symbols.GenericArgument?(owner.type_parameter_at(i))
+
+                if !parameter? \/ i >= phantoms.count then
+                    return null
+                fi
+
+                if !type_map.contains_key(parameter) then
+                    // A phantom a use has already settled binds as what it
+                    // settled to.
+                    if let settled = phantoms[i].try_get_inferred_type() /\ settled.is_settled then
+                        type_map[parameter] = settled
+                    else
+                        type_map[parameter] = Types.INFERRED_VARIABLE_TYPE(phantoms[i])
+                    fi
+
+                    any_open = true
+                fi
+            od
+
+            if !any_open then
+                return null
+            fi
+
+            return Symbols.GENERIC.try_create_from(location, owner, type_map)?.find_specialized_function(candidate)
         si
 
         find_matches(
@@ -439,6 +522,8 @@ namespace Semantic is
 
                                 if specialized_owner? then
                                     actual = specialized_owner.find_specialized_function(f)
+                                elif let open = _specialise_open_slots(location, f, owner_symbol!, owner_generic_argument_bindings, arguments) then
+                                    actual = open
                                 else
                                     score = cast int(Types.MATCH.DIFFERENT)
                                 fi
@@ -451,6 +536,8 @@ namespace Semantic is
                                 else
                                     score = cast int(Types.MATCH.DIFFERENT)
                                 fi
+                            elif let open = _specialise_open_slots(location, f, owner_symbol!, owner_generic_argument_bindings, arguments) then
+                                actual = open
                             else
                                 score = cast int(Types.MATCH.DIFFERENT)
                             fi
