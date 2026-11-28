@@ -33,7 +33,7 @@ An `await` on a value that does not follow the pattern is an error, and the erro
 The return type of an asynchronous function does not have to be `Concurrency.Future` or `Concurrency.Future[T]` either. Any type with `Concurrency.AsyncMethodBuilderAttribute` is a *task-like* return type. The attribute names a builder type, and the compiler uses that builder instead of the Task builder. `System.Threading.Tasks.ValueTask[T]` and `ValueTask` work this way. So does a type declared in ghūl source. A library uses this to give its coroutines their own return type, instead of a Task:
 
 ```ghul
-@System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(COROUTINE_BUILDER))
+@Concurrency.AsyncMethodBuilder(typeof(COROUTINE_BUILDER))
 class COROUTINE[T] is
     value: T public;
 
