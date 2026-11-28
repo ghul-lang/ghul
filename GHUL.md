@@ -2339,6 +2339,7 @@ Type arguments can be written explicitly (`print_something[int](1234)`). Usually
 - the constructor arguments of a generic class, struct or variant
 - the context, when the arguments do not decide every type argument: the return type, the type of a `let`, the left side of an assignment, or the parameter that the call is passed to
 - how an untyped immutable local initialized with the call is used later in the body
+- the other variants of the same union it is joined with, in the arms of an `if` or `case` or the values assigned to one local: `if c then RESULT.OK(1) else RESULT.ERROR("no") fi` is a `RESULT[int, string]`
 - for a generic function used as a value, the function type of the slot it is assigned to
 
 ```ghul
