@@ -2408,7 +2408,7 @@ The core types have ghūl names in ghūl namespaces:
 - `KeyValuePair<K, V>` is `Collections.KeyValuePair[K, V]`. `Ghul.Box`, `Collections.PriorityQueue`, `Ghul.Pipes.IndexedValue` and `Ghul.Interop.Pinned` are the PascalCase names of the library types.
 - `IComparer<T>` and `IEqualityComparer<T>` are `Collections.Comparer[T]` and `Collections.EqualityComparer[T]`, as above.
 
-These are the only names for these types, on every target: the .NET name of a type in this list, and any earlier ghūl spelling of it, such as `Text.STRING_BUILDER`, is not found. For now there are exceptions on .NET: there the .NET names of the index, range, enum, attribute and asynchronous-function types above still compile, as do `Tasks` for `System.Threading.Tasks` and `Tasks.Thread` for `System.Threading.Thread`. A later major release removes them. On `wasm` and `llvm` they are not found.
+These are the only names for these types, on every target: the .NET name of a type in this list, and any earlier ghūl spelling of it, such as `Text.STRING_BUILDER`, is not found.
 
 `Ghul.Equatable[T]` and `Ghul.Comparable[T]` are declared with operators, not named methods. `Ghul.Equatable[T]` requires `=~`, and `Ghul.Comparable[T]` requires `<>`. So a type implements them by defining the operator. Every .NET type that implements these interfaces gets the operator too. This is how `=~` compares a `System.DateTime`, and how the relational operators order a `System.Version`.
 
