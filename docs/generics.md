@@ -222,7 +222,7 @@ typeof PAIR[_, _];              // a two-argument open generic
 The main use is an attribute that names a generic type when another type has the same name. An example is a task-like type whose builder is generic (see [asynchronous code](../GHUL.md#asynchronous-code)):
 
 ```ghul
-@System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(COROUTINE_BUILDER[_]))
+@Concurrency.AsyncMethodBuilder(typeof(COROUTINE_BUILDER[_]))
 class COROUTINE[T] is ... si
 ```
 
