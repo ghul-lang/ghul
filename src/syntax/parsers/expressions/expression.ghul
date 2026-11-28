@@ -10,7 +10,6 @@ namespace Syntax.Parsers.Expressions is
     enum PRECEDENCE is
         NONE           = 0,
         MIN            = 10,
-        YIELD          = 20,    // reserved for `||` generator yield infix
         UNDEFINED      = 30,
         USER_1         = 40,
         BOOLEAN        = 50,
@@ -90,7 +89,6 @@ namespace Syntax.Parsers.Expressions is
             _precedence["\\/"] = PRECEDENCE.BOOLEAN
             _precedence["∧"] = PRECEDENCE.BOOLEAN
             _precedence["∨"] = PRECEDENCE.BOOLEAN
-            _precedence["||"] = PRECEDENCE.YIELD
             _precedence["??"] = PRECEDENCE.USER_1
 
             _real_operation = Collections.MAP[string,string]()
@@ -256,7 +254,6 @@ namespace Syntax.Parsers.Expressions is
 
         // precedence climbing expression parser:
         parse(context: CONTEXT, left: Trees.Expressions.Expression mut, min_precedence: PRECEDENCE) -> Trees.Expressions.Expression is
-            let last_was_yield_infix mut = false
             let last_was_power mut = false
 
             do
@@ -281,7 +278,6 @@ namespace Syntax.Parsers.Expressions is
                             if propagating then "~>" else "|>" fi
                         )
 
-                    last_was_yield_infix = false
                     last_was_power = false
 
                     continue
@@ -323,75 +319,32 @@ namespace Syntax.Parsers.Expressions is
                     right = parse(context, right, right_precedence)
                 od
 
-                if apparent_op =~ "||" then
-                    if last_was_yield_infix then
-                        IoC.CONTAINER.instance.logger.error(
-                            op_location,
-                            "yield-infix-chained", "yield infix '||' does not chain"
-                        )
-                    fi
-                    left = lower_yield_infix(left, right)
-                    last_was_yield_infix = true
-                    last_was_power = false
+                // A power operator taking a power on its left that this
+                // loop built groups to the left. It is marked rather than
+                // reported here, so that a speculative parse of the same
+                // tokens reports nothing.
+                let is_power = left_precedence == PRECEDENCE.POWER
+                let is_power_chain = is_power /\ last_was_power
+
+                last_was_power = is_power
+
+                let binary = Trees.Expressions.BINARY(left.location::right.location, op, apparent_op, left, right)
+
+                binary.is_power_chain = is_power_chain
+
+                // `a + *` is `+(a, *)`: a partial application of the
+                // operator, with the other operand evaluated once.
+                if
+                    Trees.Expressions.PARTIAL_APPLICATION.is_placeholder_operand(left) \/
+                    Trees.Expressions.PARTIAL_APPLICATION.is_placeholder_operand(right)
+                then
+                    left = Trees.Expressions.PARTIAL_APPLICATION(binary.location, binary)
                 else
-                    // A power operator taking a power on its left that this
-                    // loop built groups to the left. It is marked rather than
-                    // reported here, so that a speculative parse of the same
-                    // tokens reports nothing.
-                    let is_power = left_precedence == PRECEDENCE.POWER
-                    let is_power_chain = is_power /\ last_was_power
-
-                    last_was_power = is_power
-
-                    let binary = Trees.Expressions.BINARY(left.location::right.location, op, apparent_op, left, right)
-
-                    binary.is_power_chain = is_power_chain
-
-                    // `a + *` is `+(a, *)`: a partial application of the
-                    // operator, with the other operand evaluated once.
-                    if
-                        Trees.Expressions.PARTIAL_APPLICATION.is_placeholder_operand(left) \/
-                        Trees.Expressions.PARTIAL_APPLICATION.is_placeholder_operand(right)
-                    then
-                        left = Trees.Expressions.PARTIAL_APPLICATION(binary.location, binary)
-                    else
-                        left = binary
-                    fi
-
-                    last_was_yield_infix = false
+                    left = binary
                 fi
             od
 
             return left
-        si
-
-        // Desugar `value || next_state` into a call to the stream-step
-        // YIELD variant: `Ghul.Pipes.STREAM.YIELD(value, next_state)`.
-        // The right operand is the next state for the consuming
-        // `STREAM_PIPE` to feed into the next `advance(state)` call —
-        // not a deferred thunk, since laziness comes from the consumer
-        // invoking `advance` once per `move_next`.
-        lower_yield_infix(
-            left: Trees.Expressions.Expression,
-            right: Trees.Expressions.Expression
-        ) -> Trees.Expressions.Expression static is
-            let location = left.location::right.location
-
-            let ghul   = Trees.Identifiers.Identifier(location, "Ghul")
-            let pipes  = Trees.Identifiers.QUALIFIED(location, ghul,   "Pipes",  location, location)
-            let stream = Trees.Identifiers.QUALIFIED(location, pipes,  "STREAM", location, location)
-            let yield_member = Trees.Identifiers.QUALIFIED(location, stream, "YIELD",  location, location)
-
-            let yield_function = Trees.Expressions.IDENTIFIER(location, yield_member)
-
-            let call_arguments = Trees.Expressions.LIST(
-                location,
-                [left, right]: Trees.Expressions.Expression
-            )
-
-            let call = Trees.Expressions.CALL(location, yield_function, call_arguments)
-            call.is_yield_infix = true
-            return call
         si
     si
 si
