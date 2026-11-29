@@ -1961,6 +1961,8 @@ A function declared `-> Concurrency.Future[T]` can `return` a bare `T`. The comp
 
 A void body accepts a returned task whose `await` gives no value, in the same way.
 
+In a body that does `await`, a `return` expects a `T`, as it would in a function declared `-> T`. So `return Result.OK(n)` in a function declared `-> Concurrency.Future[Result[int, Failure]]` constructs a `Result[int, Failure]`. In a body that does not `await`, a `return` expects the `Concurrency.Future[T]` itself. For now a variant returned there is not wrapped at the union's type, even with its type arguments written: store it in a local of type `T` first, as in `let r: Result[int, Failure] = Result.OK(n)`, and return that.
+
 A program can start asynchronously. Top-level statements can `await`: they then run as an asynchronous function returning a `Concurrency.Future`, and the program runs it to completion before it ends. An `entry` function declared `-> Concurrency.Future` or `-> Concurrency.Future[int]` runs in the same way, and the `int` is the exit status. An exception that escapes ends the program as an unhandled exception, as it does without an `await`. The statements of a REPL or session cell cannot `await`, because the session runs a cell and takes its value synchronously; `Concurrency.run(() => ...)` runs asynchronous code to completion there.
 
 ```ghul
