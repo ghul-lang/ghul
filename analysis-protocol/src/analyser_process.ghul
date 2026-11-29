@@ -35,9 +35,15 @@ namespace Analysis.Protocol is
         _process: Process
         _stderr_capture: StringBuilder
 
-        // The background read of the analyser's stderr, joined at dispose so
-        // the lines it wrote before exiting are captured.
-        _stderr_drain: Concurrency.Future
+        // Held around every append to and read of `_stderr_capture`, which
+        // the drain thread writes while other threads read it.
+        _stderr_lock: Concurrency.Mutex
+
+        // The thread reading the analyser's stderr, and the completer it sets
+        // when the stream ends, which dispose waits on so the lines the
+        // analyser wrote before exiting are captured.
+        _stderr_drain: Concurrency.Thread
+        _stderr_drained: Concurrency.Completer
         _options: JsonSerializerOptions
         _response_directory: string
 
@@ -382,10 +388,13 @@ namespace Analysis.Protocol is
             _process = started
 
             _stderr_capture = StringBuilder()
+            _stderr_lock = Concurrency.Mutex()
+            _stderr_drained = Concurrency.Completer()
 
-            // Drain stderr in the background so a chatty analyser doesn't fill
-            // its stderr pipe and block.
-            _stderr_drain = Concurrency.Future.run(
+            // Drain stderr on a thread of its own so a chatty analyser doesn't
+            // fill its stderr pipe and block. The read blocks until a line
+            // arrives, so it holds its thread for the life of the process.
+            _stderr_drain = Concurrency.start(
                 () is
                     try
                         do
@@ -395,10 +404,14 @@ namespace Analysis.Protocol is
                                 break
                             fi
 
-                            _stderr_capture.append(line)
-                            _stderr_capture.append('\n')
+                            _stderr_lock.hold(() is
+                                _stderr_capture.append(line)
+                                _stderr_capture.append('\n')
+                            si)
                         od
                     catch ex: Exception
+                    finally
+                        _stderr_drained.set_result()
                     yrt
                 si
             )
@@ -417,7 +430,7 @@ namespace Analysis.Protocol is
 
                     compiler_version = listen.compiler_version
                 else
-                    throw Exception("expected listen as first response, got a different Response variant.\nstderr so far:\n{_stderr_capture}")
+                    throw Exception("expected listen as first response, got a different Response variant.\nstderr so far:\n{stderr_capture}")
                 fi
             catch ex: Exception
                 dispose()
@@ -462,7 +475,7 @@ namespace Analysis.Protocol is
                     throw Exception(
                         "analyser stdout closed before a response line.\n"
                         "buffer so far:\n{buffer}\n"
-                        "stderr so far:\n{_stderr_capture}"
+                        "stderr so far:\n{stderr_capture}"
                     )
                 fi
 
@@ -772,7 +785,7 @@ namespace Analysis.Protocol is
             fi
 
             try
-                _stderr_drain.wait(1000)
+                _stderr_drained.task.wait(1000)
             catch ex: Exception
             yrt
 
@@ -782,7 +795,7 @@ namespace Analysis.Protocol is
             yrt
         si
 
-        stderr_capture: string => _stderr_capture.to_string()
+        stderr_capture: string => _stderr_lock.hold(() => _stderr_capture.to_string())
 
         // Wait until the compiler's startup banner appears in captured stderr
         // and return the version string from it.
@@ -790,7 +803,7 @@ namespace Analysis.Protocol is
             let deadline_ticks = Time.DateTime.now.add_milliseconds(cast double(timeout_ms)).ticks
 
             do
-                let captured = _stderr_capture.to_string()
+                let captured = stderr_capture
                 let version = parse_version_from_banner(captured)
 
                 if version? then
