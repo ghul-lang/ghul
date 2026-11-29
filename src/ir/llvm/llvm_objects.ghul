@@ -1353,13 +1353,12 @@ namespace IR.LLVMTarget is
         // method by place.
         _traits_value(type: CLASS_INSTANCE, callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) -> LLVM.Value is
             let traits = _plan.all_traits_of(type)
+            let pair_type = Types.structure([Types.pointer, Types.pointer])
+            let pairs = _variance_entries(type, pair_type)
 
-            if traits.count == 0 then
+            if traits.count == 0 /\ pairs.count == 0 then
                 return Values.null_pointer
             fi
-
-            let pair_type = Types.structure([Types.pointer, Types.pointer])
-            let pairs = LIST[LLVM.Value]()
 
             for trait_type in traits do
                 let methods = _plan.table_methods(trait_type)
@@ -1393,6 +1392,169 @@ namespace IR.LLVMTarget is
             _module.add_global(list)
 
             return Values.global(list_name)
+        si
+
+        // Under union variance, where cells are loaded into one process, a
+        // test made in one cell can't know the instantiations a later cell
+        // builds. So a union or variant class lists, among its traits, the
+        // identity of its definition and of its union's, each with the type
+        // arguments it was built at, and a test checks those arguments by
+        // the parameters' variance at run time.
+        _variance_entries(type: CLASS_INSTANCE, pair_type: LLVM.Type) -> LIST[LLVM.Value] is
+            let result = LIST[LLVM.Value]()
+
+            if !CELL_LINK.is_active \/ !IoC.CONTAINER.instance.build_flags.union_variance then
+                return result
+            fi
+
+            let current: CLASS_INSTANCE? mut = type
+
+            while let at = current /\ (at.definition.is_union \/ at.definition.is_variant) do
+                let keys = LIST[LLVM.Value]()
+
+                for argument in at.arguments do
+                    let (is_class, key) = argument_key(argument)
+
+                    keys.add(LLVM.Value.AGGREGATE([Values.i64(if is_class then 1L else 0L fi), key], ARGUMENT_KEY_TYPE))
+                od
+
+                let record_type = LLVM.Type.ARRAY(keys.count, ARGUMENT_KEY_TYPE)
+                let record_name = _global_label(type, "{names.type_label(type)}.{names.type_label(at)}.$arguments")
+                let record = GLOBAL_VARIABLE(record_name, record_type, LLVM.Value.AGGREGATE(keys.to_array(), record_type), true)
+
+                record.linkage = _class_linkage(type)
+                _module.add_global(record)
+
+                result.add(LLVM.Value.AGGREGATE([Values.global(definition_id(at.definition)), Values.global(record_name)], pair_type))
+
+                current = _classes.superclass_of(at)
+            od
+
+            return result
+        si
+
+        /// The type of one type argument in the record a union or variant
+        /// class keeps of its arguments: 1 and the argument's descriptor
+        /// where it is a class, otherwise 0 and a global standing for the
+        /// type.
+        ARGUMENT_KEY_TYPE: LLVM.Type static => Types.structure([Types.i64, Types.pointer])
+
+        /// How a test or a record names the type argument `type`: by the
+        /// descriptor of its class, so a test can walk its superclasses, or,
+        /// where it is not a class this module numbers, by a global standing
+        /// for the type, which matches only itself.
+        argument_key(type: Type) -> (is_class: bool, key: LLVM.Value) is
+            // Following a body to find what it reaches adds nothing.
+            if !_is_built then
+                return (false, Values.null_pointer)
+            fi
+
+            if let class_type = class_of(type) /\ _classes.numbering.contains(class_type) then
+                return (true, Values.global(descriptor_name(class_type)))
+            fi
+
+            return (false, Values.global(_identity("{LLVM_NAMES.structural_label(type)}.$identity")))
+        si
+
+        /// A record of `count` type arguments none of which matches anything,
+        /// read by a test where a value keeps no record.
+        empty_argument_record(count: int) -> string is
+            let name = "$no_arguments.{count}"
+            let ids mut = _trait_ids
+
+            if !ids? then
+                ids = Collections.SET[string]()
+
+                _trait_ids = ids
+            fi
+
+            if ids.add(name) then
+                let record_type = LLVM.Type.ARRAY(count, ARGUMENT_KEY_TYPE)
+                let none = LLVM.Value.AGGREGATE([Values.i64(0L), Values.null_pointer], ARGUMENT_KEY_TYPE)
+                let record = GLOBAL_VARIABLE(name, record_type, LLVM.Value.AGGREGATE(Ghul.Pipes.repeat(none, count) |> ARRAY(), record_type), true)
+
+                record.linkage = Linkage.INTERNAL
+
+                _module.add_global(record)
+            fi
+
+            return name
+        si
+
+        /// The global standing for the union or variant `definition` in
+        /// every cell.
+        definition_id(definition: Semantic.Symbols.Classy) -> string =>
+            if _is_built then _identity("{LLVM_NAMES.declared_name(definition)}.$definition") else "$definition" fi
+
+        _descends: LLVM.FUNCTION?
+
+        /// The function `$descends(descriptor, target)`, defined the first
+        /// time it is asked for: whether the class `descriptor` describes is
+        /// the one `target` describes, or derives from it. False where
+        /// `descriptor` is null.
+        descends_function() -> LLVM.FUNCTION is
+            if let found = _descends then
+                return found
+            fi
+
+            let descriptor = LLVM.PARAMETER(Types.pointer, "descriptor")
+            let target = LLVM.PARAMETER(Types.pointer, "target")
+            let function = LLVM.FUNCTION("$descends", Types.i1, [descriptor, target])
+            let entry = function.add_block("entry")
+            let test = function.add_block("test")
+            let up = function.add_block("up")
+            let yes = function.add_block("yes")
+            let no = function.add_block("no")
+
+            let slot = entry.alloca(Types.pointer, 8)
+            let null_pointer = LLVM.Values.null_pointer
+
+            entry.store(descriptor.value, slot, 8)
+            entry.branch(entry.compare(LLVM.IntegerPredicate.EQ, descriptor.value, null_pointer), no, test)
+
+            let current = test.load(Types.pointer, slot, 8)
+
+            test.branch(test.compare(LLVM.IntegerPredicate.EQ, current, target.value), yes, up)
+
+            let prefix = Types.structure([Types.i32, Types.i32, Types.pointer])
+            let parent_field = up.element_pointer(prefix, up.load(Types.pointer, slot, 8), [LLVM.Values.integer(Types.i32, bigint.zero), LLVM.Values.integer(Types.i32, bigint(2))], true)
+            let parent = up.load(Types.pointer, parent_field, 8)
+
+            up.store(parent, slot, 8)
+            up.branch(up.compare(LLVM.IntegerPredicate.EQ, parent, null_pointer), no, test)
+
+            yes.return_value(LLVM.Values.boolean(true))
+            no.return_value(LLVM.Values.boolean(false))
+
+            function.linkage = Linkage.INTERNAL
+
+            _module.add_function(function)
+
+            _descends = function
+
+            return function
+        si
+
+        // A weak byte global named `name`, defined once however many cells
+        // use it, whose address stands for whatever the name names.
+        _identity(name: string) -> string is
+            let ids mut = _trait_ids
+
+            if !ids? then
+                ids = Collections.SET[string]()
+
+                _trait_ids = ids
+            fi
+
+            if ids.add(name) then
+                let identity = GLOBAL_VARIABLE(name, Types.i8, LLVM_TYPES.zero(Types.i8), true)
+
+                identity.linkage = Linkage.WEAK
+
+                _module.add_global(identity)
+            fi
+
+            return name
         si
 
         /// The name of the function that finds the table of a trait\x27s methods.

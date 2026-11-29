@@ -5,7 +5,8 @@
 # what they print with each scenario's run.expected.
 #
 # A scenario is a directory of namespace-less source files, one a cell, in the
-# order of their names. Cell N is compiled against the N-1 before it
+# order of their names. A file named flags in it holds compiler flags every
+# cell is built with. Cell N is compiled against the N-1 before it
 # (--cell-link N-1), written as a shared object by ghul-llvm --emit=cell, and
 # loaded by ghul-host after them, as a session would.
 #
@@ -66,12 +67,17 @@ for scenario in "${scenarios[@]}"; do
     cells=()
     objects=()
     built=true
+    flags=()
+
+    if [ -f "$dir/flags" ]; then
+        read -ra flags < "$dir/flags"
+    fi
 
     for source in $(ls "$dir"/*.ghul | sort); do
         cells+=("$source")
         name="$(basename "$source" .ghul)"
 
-        if ! "${compiler[@]}" --target llvm --cell-link $(( ${#cells[@]} - 1 )) \
+        if ! "${compiler[@]}" --target llvm "${flags[@]}" --cell-link $(( ${#cells[@]} - 1 )) \
                 --llvm-output "$work/$name.ll" --llvm-no-link -o "$work/$name.out" \
                 "${cells[@]}" "@$scratch/libraries.rsp" > "$work/$name.compile" 2>&1 \
             || ! "$tool" --emit=cell -O0 "$work/$name.ll" -o "$work/$name.so" > "$work/$name.emit" 2>&1; then
