@@ -1,0 +1,376 @@
+@@IF.dotnet()
+
+namespace IR.Emitter is
+    use Semantic.Symbols.Classy
+    use Semantic.Symbols.Function
+    use Semantic.Symbols.Field
+
+    // Under `--union-variance` a generic union and each of its variants are
+    // emitted twice on .NET: as the class an object is, and as a covariant
+    // interface, the type's face, that every slot holding the type is
+    // typed as. The runtime applies a face's variance, so an object built
+    // at a narrower instantiation is an instance of a wider face: a
+    // `Box.FULL[Kitten]` is a `Box$[Animal]`.
+    //
+    // The class keeps the union's or the variant's name and its markers.
+    // The face is named after it with a `$` and implements nothing but
+    // getters: one per field a variant declares, and the union's own
+    // property getters for the fields its header shares. A union-level
+    // member is a static on the class taking the receiver as the face, so
+    // it runs at the static type a caller holds the value as.
+    class UNION_FACES is
+        // Whether `classy`, a type definition, has a face: a generic union
+        // or variant, defined here under `--union-variance`, or imported
+        // from an assembly that gave it one.
+        has_face(classy: Classy) -> bool static is
+            if !classy.is_union /\ !classy.is_variant then
+                return false
+            fi
+
+            if classy.argument_names.count == 0 then
+                return false
+            fi
+
+            if classy.is_reflected then
+                return classy.il_face_name?
+            fi
+
+            return IoC.CONTAINER.instance.build_flags.union_variance
+        si
+
+        // The definition behind `type`, where `type` names a class.
+        definition_of(type: Semantic.Types.Type) -> Classy? static =>
+            if let generic: Semantic.Symbols.GENERIC = type.symbol then
+                generic.symbol
+            else
+                cast Classy?(type.symbol)
+            fi
+
+        // Whether `type` is held as a face.
+        is_faced(type: Semantic.Types.Type?) -> bool static =>
+            if let t = type, definition = definition_of(t) then
+                has_face(definition)
+            else
+                false
+            fi
+
+        // The metadata name of the face of a type defined here: its own,
+        // with a `$` ahead of any arity suffix.
+        face_name(classy: Classy) -> string static is
+            let name = classy.il_metadata_name
+            let tick = name.index_of('`')
+
+            if tick >= 0 then
+                return "{name.substring(0, tick)}$`{name.substring(tick)}"
+            fi
+
+            return "{name}$"
+        si
+
+        // The fields a face reads, in declaration order: the instance
+        // fields the union or variant declares itself. A variant's face
+        // extends its union's, so a field of the union's header is read
+        // through the union's face whatever variant holds it.
+        face_fields(classy: Classy) -> Field[] static is
+            let result = Collections.LIST[Field]()
+
+            for `field in SRM_MEMBER_ORDER.fields(SRM_EMITTED_TYPE(classy)) do
+                if isa Semantic.Symbols.INSTANCE_FIELD(`field) \/ isa Semantic.Symbols.VARIANT_FIELD(`field) then
+                    result.add(`field)
+                fi
+            od
+
+            return result
+        si
+
+        // The instance properties of a union or variant with a face whose
+        // getters take the receiver as an argument. Each property row
+        // names an instance getter forwarding to the static, so reflection,
+        // and the display built on it, still finds an instance property.
+        forwarded_properties(classy: Classy) -> Semantic.Symbols.Property[] static is
+            let result = Collections.LIST[Semantic.Symbols.Property]()
+
+            for property in SRM_MEMBER_ORDER.properties(SRM_EMITTED_TYPE(classy)) do
+                if let read = property.read_function /\ takes_self(read) then
+                    result.add(property)
+                fi
+            od
+
+            return result
+        si
+
+        // A union with a face whose `equals` overrides Object's has it
+        // emitted as `$equals_from`, the one member of a second,
+        // non-generic interface the union implements: a one-way test that
+        // the other object is a union of this instantiation, or one this
+        // converts to, with an equal value. The union's Equals asks it both
+        // ways round, so values of two instantiations compare equal
+        // whichever is asked first.
+        has_symmetric_equals(classy: Classy) -> bool static =>
+            classy.is_union /\ has_face(classy) /\ face_equals(classy)?
+
+        // The union's own `equals`, where it overrides Object's.
+        face_equals(classy: Classy) -> Function? static is
+            for method in SRM_MEMBER_ORDER.methods(SRM_EMITTED_TYPE(classy)) do
+                if is_face_equals(method) then
+                    return method
+                fi
+            od
+
+            return null
+        si
+
+        // Whether `method` is a union's `equals` overriding Object's.
+        is_face_equals(method: Function) -> bool static is
+            let owner = owner_definition(method)
+
+            if !owner? \/ !owner.is_union \/ !has_face(owner) \/ !method.is_instance \/ method.arguments.count != 1 then
+                return false
+            fi
+
+            if let target = face_dispatch_target(method) then
+                if let target_owner: Classy = target.owner then
+                    return target_owner.is_object /\ target.name =~ "equals"
+                fi
+            fi
+
+            return false
+        si
+
+        // The name of the one-way equality interface of a union.
+        equality_name(classy: Classy) -> string static is
+            let name = classy.il_metadata_name
+            let tick = name.index_of('`')
+            let bare = if tick >= 0 then name.substring(0, tick) else name fi
+
+            return "{bare}$any$"
+        si
+
+        EQUALS_FROM: string static => "$equals_from"
+
+        // The property a member that takes the receiver as an argument is
+        // the getter of, or null.
+        property_read_by(method: Function) -> Semantic.Symbols.Property? static is
+            if !takes_self(method) then
+                return null
+            fi
+
+            for property in forwarded_properties(owner_definition(method)!) do
+                if property.read_function?.root_specialized_from == method.root_specialized_from then
+                    return property
+                fi
+            od
+
+            return null
+        si
+
+        // The getter name a face gives the field `field`.
+        face_field_getter_name(`field: Field) -> string static => "$field${`field.name}"
+
+        // Whether `function`, a member of a union or variant with a face,
+        // is emitted as a static taking the receiver as its first
+        // argument, typed as the face: a union-level member that neither
+        // overrides nor implements another member, and that nothing
+        // overrides. A constructor, an override of an Object member, a
+        // trait member's implementation, the synthesised `=~` its
+        // variants override, and a property setter stay instance methods
+        // of the class.
+        takes_self(function: Function) -> bool static is
+            if !function.is_instance \/ function.is_constructor then
+                return false
+            fi
+
+            // An imported member is called as its own metadata declares it:
+            // a union's own member arrives as the injected member its static
+            // is marked as, and anything else is an instance method.
+            if (function.root_specialized_from ?? function).is_reflected then
+                return false
+            fi
+
+            let owner = owner_definition(function)
+
+            if !owner? \/ !has_face(owner) then
+                return false
+            fi
+
+            let root = cast Function?(function.root_specialized_from) ?? function
+
+            if root.has_overridees \/ !root.has_no_overriders then
+                return false
+            fi
+
+            if _is_assign_accessor(owner, root) then
+                return false
+            fi
+
+            return true
+        si
+
+        // A setter stores to the field, which only the class can do, and
+        // only a constructor calls it.
+        _is_assign_accessor(owner: Classy, function: Function) -> bool static is
+            for symbol in owner.symbols do
+                if let property: Semantic.Symbols.INSTANCE_PROPERTY = symbol then
+                    if property.assign_function?.root_specialized_from == function then
+                        return true
+                    fi
+                fi
+            od
+
+            return false
+        si
+
+        // The definition of the type `member` is a member of.
+        owner_definition(member: Semantic.Symbols.Symbol) -> Classy? static =>
+            if let generic: Semantic.Symbols.GENERIC = member.owner then
+                generic.symbol
+            else
+                cast Classy?(member.owner)
+            fi
+
+        // The member a call to `function` on a receiver held as a face
+        // dispatches through, where `function` is an instance member of a
+        // union or variant with a face that does not take the receiver as
+        // an argument: the member of Object or of a trait it overrides, as
+        // seen from the instantiation the call names. Null where it
+        // overrides nothing outside the union, which leaves the call to be
+        // made on the class.
+        face_dispatch_target(function: Function) -> Function? static is
+            let root = cast Function?(function.root_specialized_from) ?? function
+
+            if let overridees = root.overridees then
+                for overridee in overridees do
+                    if let base: Function = overridee then
+                        let seen = _as_seen_from(function, base)
+
+                        if !_has_faced_owner(seen) then
+                            return seen
+                        fi
+
+                        if let further = face_dispatch_target(seen) then
+                            return further
+                        fi
+                    fi
+                od
+            fi
+
+            if root.is_reflected then
+                return _imported_dispatch_target(function)
+            fi
+
+            return null
+        si
+
+        // An imported member records nothing it overrides, so the member
+        // of a trait or of Object it implements is found among the owner's
+        // ancestors: the one of the same name whose parameters are the same
+        // types.
+        _imported_dispatch_target(function: Function) -> Function? static is
+            let ancestors =
+                if let generic: Semantic.Symbols.GENERIC = function.owner then
+                    [generic.get_ancestor(i) for i in 0..generic.ancestors.count]
+                elif let classy: Classy = function.owner then
+                    classy.ancestors
+                else
+                    return null
+                fi
+
+            for ancestor in ancestors do
+                if let ancestor_classy: Classy = ancestor.symbol /\ !_is_faced_type(ancestor) then
+                    if let found = _same_signature(ancestor_classy, function) then
+                        return found
+                    fi
+                elif let generic: Semantic.Symbols.GENERIC = ancestor.symbol /\ !_is_faced_type(ancestor) then
+                    if let found = _same_signature(generic, function) then
+                        return found
+                    fi
+                fi
+            od
+
+            if let object_classy: Classy = IoC.CONTAINER.instance.innate_symbol_lookup.get_object_type().symbol then
+                return _same_signature(object_classy, function)
+            fi
+
+            return null
+        si
+
+        _is_faced_type(type: Semantic.Types.Type) -> bool static => is_faced(type)
+
+        _same_signature(scope: Semantic.Scope, function: Function) -> Function? static is
+            let member = scope.find_member(function.name)
+            let candidates = Collections.LIST[Function]()
+
+            if let single: Function = member then
+                candidates.add(single)
+            elif let group: Semantic.Symbols.FUNCTION_GROUP = member then
+                for f in group.functions do
+                    candidates.add(f)
+                od
+            fi
+
+            for candidate in candidates do
+                if candidate.arguments.count != function.arguments.count \/ !candidate.is_instance then
+                    continue
+                fi
+
+                let same mut = true
+
+                for i in 0..function.arguments.count do
+                    if candidate.arguments[i].compare(function.arguments[i]) != Semantic.Types.MATCH.SAME then
+                        same = false
+                        break
+                    fi
+                od
+
+                if same then
+                    return candidate
+                fi
+            od
+
+            return null
+        si
+
+        _has_faced_owner(function: Function) -> bool static =>
+            if let owner = owner_definition(function) then has_face(owner) else false fi
+
+        _as_seen_from(method: Function, overridee: Function) -> Function static is
+            if
+                let owner: Classy = method.owner,
+                    overridee_owner: Classy = overridee.owner,
+                    overridee_type = overridee_owner.type,
+                    ancestor_type = owner.find_ancestor(overridee_type),
+                    ancestor: Semantic.Symbols.GENERIC = ancestor_type.symbol
+            then
+                return overridee.specialize_function(ancestor.type_map, ancestor)
+            fi
+
+            return overridee
+        si
+
+        // The union a variant type belongs to, at the variant's own type
+        // arguments, or null where `type` is not a variant with a face.
+        union_of_variant(type: Semantic.Types.Type) -> Semantic.Types.Type? static is
+            if let generic: Semantic.Symbols.GENERIC = type.symbol /\ generic.symbol.is_variant /\ has_face(generic.symbol) then
+                for i in 0..generic.ancestors.count do
+                    let ancestor = generic.get_ancestor(i)
+
+                    if let definition = definition_of(ancestor) /\ definition.is_union then
+                        return ancestor
+                    fi
+                od
+            fi
+
+            return null
+        si
+
+        // The type a member that takes the receiver as its first argument
+        // receives it as: its owner applied to its own parameters, held
+        // as the face.
+        self_type(function: Function) -> Semantic.Types.Type? static =>
+            if takes_self(function) then
+                owner_definition(function)!.own_instantiation
+            else
+                null
+            fi
+    si
+si
