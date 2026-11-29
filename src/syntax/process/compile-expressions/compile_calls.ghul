@@ -313,6 +313,34 @@ namespace Syntax.Process is
             return result
         si
 
+        // The resolution of a construction at the type its slot expects,
+        // where the type its arguments resolved it at does not convert to
+        // that one, and null otherwise or where its arguments do not fit
+        // the slot's type either.
+        _construction_at_slot(
+            location: LOCATION,
+            function_group: Semantic.Symbols.FUNCTION_GROUP,
+            argument_types: Type[],
+            named_restrict: Semantic.Symbols.Function[]?,
+            resolved: Semantic.Symbols.Function,
+            constraint: Type?
+        ) -> Semantic.OVERLOAD_RESOLVE_RESULT? is
+            let slot = constraint
+
+            if !slot? \/ !Semantic.CONSTRUCTION_AT_SLOT.rebuilds_at(slot, Semantic.CONSTRUCTION_AT_SLOT.constructed_type(resolved)) then
+                return null
+            fi
+
+            let search = if named_restrict? then named_restrict else function_group.functions fi
+            let at_slot = _constructor_constraint_retry.try_specialise_candidates(location, search, slot.as_non_optional())
+
+            if let fitting = Semantic.CONSTRUCTION_AT_SLOT.single_fitting(at_slot, argument_types, slot) then
+                return _overload_resolver.resolve(location, function_group, argument_types, false, true, true, [fitting])
+            fi
+
+            return null
+        si
+
         // Find the single arity- and instance-matching candidate in a
         // function group, or null if there are zero or multiple. Used
         // by `visit_call`'s constraint-push retry: when the first
@@ -853,6 +881,15 @@ namespace Syntax.Process is
             // overload resolution and is checked post-resolution.
             let was_generic_on_entry = isa Semantic.Types.GENERIC(type)
 
+            if let call: Trees.Expressions.CALL = cache_key then
+                call.inferred_construction =
+                    if Semantic.CALL_ARGUMENT_WAIT.is_inferred_construction(type) then
+                        cast Semantic.Symbols.Classy?(type.symbol)
+                    else
+                        null
+                    fi
+            fi
+
             let named_or_null = cast Semantic.Types.NAMED?(type)
 
             // A callee whose type could not be settled was reported where
@@ -1008,6 +1045,33 @@ namespace Syntax.Process is
                     _logger.speculate()
 
                     overload_result = _overload_resolver.resolve(location, function_group, argument_types, false, true, true, pre_specialised)
+
+                    // A construction argument built at a type that does not
+                    // convert to its formal here is built at the formal on
+                    // the next walk, as it is where a call takes it.
+                    if !overload_result? then
+                        if
+                            let candidate = _try_find_single_arity_candidate(function_group, argument_types, true) /\
+                            _type_sequence_arguments_from_formals(
+                                _owner_constraint_specializer.specialize_from_constraint(location, candidate, constraint),
+                                argument_expressions.expressions,
+                                argument_types
+                            )
+                        then
+                            return (cast Value(Load.SYMBOL(null, function_group)), _unresolved_construction(cache_key, location, type, argument_types))
+                        fi
+                    fi
+                fi
+            fi
+
+            // A construction its own arguments resolve at a type that does
+            // not convert to the one its slot expects is built at the slot's
+            // type instead, where its arguments convert to that:
+            // `Option.SOME(Cat("tom"))` where an `Option[Animal]` is
+            // expected is an `Option.SOME[Animal]`.
+            if !was_generic_on_entry then
+                if let resolved = overload_result, at_slot = _construction_at_slot(location, function_group, argument_types, named_restrict, resolved.function, constraint) then
+                    overload_result = at_slot
                 fi
             fi
 
@@ -1866,6 +1930,18 @@ namespace Syntax.Process is
                         sequence.set_expected_type(formal, "{{0}} is not assignable to {{1}}")
 
                         Semantic.OBLIGATIONS.defer("sequence_argument", formal, sequence.location)
+
+                        deferred = true
+                    fi
+                elif let construction: Trees.Expressions.CALL = argument_expressions[index] then
+                    if let formal = Semantic.CONSTRUCTION_AT_SLOT.argument_formal(construction.inferred_construction, candidate.arguments[index], argument_types[index]) then
+                        if let construction.expected_type? /\ expected_type.is_equivalent_to(formal) then
+                            continue
+                        fi
+
+                        construction.set_expected_type(formal, "{{0}} is not assignable to {{1}}")
+
+                        Semantic.OBLIGATIONS.defer("construction_argument", formal, construction.location)
 
                         deferred = true
                     fi
