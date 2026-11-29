@@ -50,7 +50,12 @@ namespace IR.WasmGC is
     /// - type_index: the declaring class's struct type
     /// - field_index: the field's position in that struct
     /// - value_type: the type the field is held in
-    class WASMGC_FIELD(type_index: int, field_index: int, value_type: VALUE_TYPE)
+    /// Where an instance field lives: its struct type and position, the
+    /// type its value has, and the type the struct holds it as. The two
+    /// differ where the struct is shared between instantiations of a
+    /// generic union, which hold a field of a reference type argument as
+    /// the root; a read casts the value back.
+    class WASMGC_FIELD(type_index: int, field_index: int, value_type: VALUE_TYPE, held_type: VALUE_TYPE)
 
     /// The program's classes, unions and variants as WasmGC struct types,
     /// one for each instantiation the program uses, with a box type for each
@@ -167,6 +172,14 @@ namespace IR.WasmGC is
         _type_indices: MAP[CLASS_INSTANCE, int]
         _layouts: MAP[CLASS_INSTANCE, LIST[VALUE_TYPE]]
 
+        // Each instantiation of a generic union or variant that shares its
+        // struct type, to the first instantiation laid out with it.
+        _shares_struct_of: MAP[CLASS_INSTANCE, CLASS_INSTANCE]
+
+        // The type of each field's value in an instantiation whose struct
+        // type is shared, where the layout holds some as the root.
+        _value_layouts: MAP[CLASS_INSTANCE, LIST[VALUE_TYPE]]
+
         // The ghūl type of each field in a class's layout, null for the
         // descriptor, which says where a struct-typed field needs a box.
         _layout_types: MAP[CLASS_INSTANCE, LIST[Type?]]
@@ -282,6 +295,8 @@ namespace IR.WasmGC is
 
             _type_indices = MAP[CLASS_INSTANCE, int]()
             _layouts = MAP[CLASS_INSTANCE, LIST[VALUE_TYPE]]()
+            _shares_struct_of = MAP[CLASS_INSTANCE, CLASS_INSTANCE]()
+            _value_layouts = MAP[CLASS_INSTANCE, LIST[VALUE_TYPE]]()
             _layout_types = MAP[CLASS_INSTANCE, LIST[Type?]]()
             _read_only = MAP[CLASS_INSTANCE, bool]()
             _descriptor_globals = MAP[CLASS_INSTANCE, int]()
@@ -497,9 +512,34 @@ namespace IR.WasmGC is
                 fi
             od
 
-            for i in 0..ordered.count do
-                _type_indices[ordered[i]] = OBJECT_TYPE_INDEX + i
-                _classes_by_index[OBJECT_TYPE_INDEX + i] = ordered[i]
+            // Instantiations of a generic union or variant that differ only
+            // in reference type arguments share one struct type, so a value
+            // of one is usable as the other. Each keeps its own descriptor.
+            let structs = LIST[CLASS_INSTANCE]()
+            let first_by_key = MAP[CLASS_INSTANCE, CLASS_INSTANCE]()
+
+            for type in ordered do
+                if let key = _erasure_key(type) then
+                    let first: CLASS_INSTANCE mut
+
+                    if first_by_key.try_get_value(key, first ref) then
+                        _shares_struct_of[type] = first
+                        continue
+                    fi
+
+                    first_by_key[key] = type
+                fi
+
+                structs.add(type)
+            od
+
+            for i in 0..structs.count do
+                _type_indices[structs[i]] = OBJECT_TYPE_INDEX + i
+                _classes_by_index[OBJECT_TYPE_INDEX + i] = structs[i]
+            od
+
+            for (member, first) in _shares_struct_of do
+                _type_indices[member] = _type_indices[first]
             od
 
             let chars = _module.add_sub_type(SUB_TYPE(ARRAY_TYPE(FIELD_TYPE.of_packed(PackedType.I16, true)), true, []))
@@ -509,7 +549,7 @@ namespace IR.WasmGC is
             // The closure type follows the classes, but a field can hold a
             // function value, so its index is fixed before any class's
             // fields are laid out.
-            _closure_type_index = OBJECT_TYPE_INDEX + ordered.count
+            _closure_type_index = OBJECT_TYPE_INDEX + structs.count
 
             // The array types follow the closure type, and a field can hold
             // an array, so theirs are fixed before any field is laid out too.
@@ -520,7 +560,13 @@ namespace IR.WasmGC is
             group.add(SUB_TYPE(_descriptor_struct(), true, []))
 
             for type in ordered do
-                group.add(_sub_type(type))
+                let first: CLASS_INSTANCE mut
+
+                if _shares_struct_of.try_get_value(type, first ref) then
+                    _lay_out_shared(type, first)
+                else
+                    group.add(_sub_type(type))
+                fi
             od
 
             _ordered = ordered
@@ -1430,6 +1476,8 @@ namespace IR.WasmGC is
 
             let parent = _class_set.superclass_of(type) ?? _object!
             let layout_types = LIST[Type?]()
+            let erasure = _erasure_key(type)
+            let value_layout = if erasure? then LIST[VALUE_TYPE](_value_layout_of(parent)) else null fi
 
             let type_index = _type_indices[type]
             let parent_index = _type_indices[parent]
@@ -1465,8 +1513,17 @@ namespace IR.WasmGC is
                         else
                             layout.add(VALUE_TYPE.of_abstract(AbstractHeapType.STRUCT))
                         fi
+
+                        value_layout?.add(layout[layout.count - 1])
                     else
-                        layout.add(_field_value_type(`field, type))
+                        let value_type = _field_value_type(`field, type)
+
+                        if let key = erasure, values = value_layout then
+                            values.add(value_type)
+                            layout.add(_held_field_type(`field, key, value_type))
+                        else
+                            layout.add(value_type)
+                        fi
                     fi
 
                     layout_types.add(field_type)
@@ -1476,10 +1533,140 @@ namespace IR.WasmGC is
             _layouts[type] = layout
             _layout_types[type] = layout_types
 
+            if let values = value_layout then
+                _value_layouts[type] = values
+            fi
+
             return SUB_TYPE(
                 _struct(layout),
                 !may_gain_children(type),
                 [_type_indices[parent]])
+        si
+
+        // The instantiation `type` of a generic union or variant shares the
+        // struct type of `first`, which differs from it only in reference
+        // type arguments: the same layout, with its own field types.
+        _lay_out_shared(type: CLASS_INSTANCE, first: CLASS_INSTANCE) is
+            let parent = _class_set.superclass_of(type) ?? _object!
+            let layout_types = LIST[Type?](_layout_types_of(parent))
+            let values = LIST[VALUE_TYPE](_value_layout_of(parent))
+
+            for `field in SRM_MEMBER_ORDER.fields(SRM_EMITTED_TYPE(type.definition)) do
+                if `field.is_instance then
+                    layout_types.add(type.specialize(`field.type))
+                    values.add(_field_value_type(`field, type))
+                fi
+            od
+
+            _layouts[type] = _layouts[first]
+            _layout_types[type] = layout_types
+            _value_layouts[type] = values
+        si
+
+        // The types of the values of a class's fields, in layout order.
+        _value_layout_of(type: CLASS_INSTANCE) -> LIST[VALUE_TYPE] is
+            let result: LIST[VALUE_TYPE] mut
+
+            if _value_layouts.try_get_value(type, result ref) then
+                return result
+            fi
+
+            return _layouts[type]
+        si
+
+        // A union or variant instantiated at a reference type argument
+        // shares its struct type with every instantiation that differs from
+        // it only in reference type arguments. The key they share is the
+        // definition with each of those arguments replaced by the root; null
+        // where `type` shares its struct type with nothing.
+        _erasure_key(type: CLASS_INSTANCE) -> CLASS_INSTANCE? is
+            let definition = type.definition
+
+            if !(definition.is_union \/ definition.is_variant) \/ type.type_map.count == 0 then
+                return null
+            fi
+
+            let object_type = IoC.CONTAINER.instance.innate_symbol_lookup.get_object_type()
+            let erased mut = false
+            let arguments = LIST[Type]()
+            let type_map = MAP[Symbol, Type]()
+
+            for argument in type.arguments do
+                arguments.add(if argument.is_value_type then argument else object_type fi)
+            od
+
+            for (parameter, argument) in type.type_map do
+                if argument.is_value_type then
+                    type_map[parameter] = argument
+                else
+                    type_map[parameter] = object_type
+                    erased = true
+                fi
+            od
+
+            return if erased then CLASS_INSTANCE(definition, arguments, type_map) else null fi
+        si
+
+        // How a struct shared between instantiations holds `field`, whose
+        // value in the instantiation being laid out is a `value_type`: as
+        // the root, where its type depends on a reference type argument.
+        _held_field_type(`field: Field, key: CLASS_INSTANCE, value_type: VALUE_TYPE) -> VALUE_TYPE is
+            if !value_type.heap_type()? then
+                return value_type
+            fi
+
+            if let shared = value_type(key.specialize(`field.type)) /\ shared =~ value_type then
+                return value_type
+            fi
+
+            return object_reference
+        si
+
+        /// The instructions that read the field at `location` from the
+        /// struct on the stack, leaving the value at its own type.
+        field_read(location: WASMGC_FIELD) -> INSTRUCTION[] is
+            let result = LIST[INSTRUCTION]()
+
+            result.add(TYPE_FIELD_INSTRUCTION(Opcode.STRUCT_GET, location.type_index, location.field_index))
+
+            if let value_heap = location.value_type.heap_type() /\ !(location.held_type =~ location.value_type) then
+                result.add(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST_NULL, value_heap))
+            fi
+
+            return result
+        si
+
+        /// The instantiation whose layout the struct type of `type` was
+        /// built from: `type` itself unless it shares another's.
+        struct_holder(type: CLASS_INSTANCE) -> CLASS_INSTANCE is
+            let first: CLASS_INSTANCE mut
+
+            if _shares_struct_of.try_get_value(type, first ref) then
+                return first
+            fi
+
+            return type
+        si
+
+        /// Whether `type` shares its struct type with another instantiation
+        /// of its generic definition, so that a struct type test cannot tell
+        /// them apart.
+        shares_struct(type: CLASS_INSTANCE) -> bool =>
+            !discovering /\ _erasure_key(type)? /\ _type_indices.contains_key(type)
+
+        /// The class numbers of `type` and every class derived from it.
+        class_ids_within(type: CLASS_INSTANCE) -> int[] is
+            let result = LIST[int]()
+
+            if discovering then
+                return result
+            fi
+
+            for id in _class_set.numbering.id(type).._class_set.numbering.last_descendant(type) + 1 do
+                result.add(id)
+            od
+
+            return result
         si
 
         // Field 0, the descriptor, never changes; every other field can be
@@ -1968,7 +2155,7 @@ namespace IR.WasmGC is
             let position mut = 0
 
             if discovering then
-                return WASMGC_FIELD(OBJECT_TYPE_INDEX, 0, object_reference)
+                return WASMGC_FIELD(OBJECT_TYPE_INDEX, 0, object_reference, object_reference)
             fi
 
             if !_field_positions.try_get_value(root, position ref) then
@@ -1981,7 +2168,7 @@ namespace IR.WasmGC is
                 return null
             fi
 
-            return WASMGC_FIELD(index, position, _layouts[owner][position])
+            return WASMGC_FIELD(index, position, _value_layout_of(owner)[position], _layouts[owner][position])
         si
 
         /// The global holding the static field `field` of `owner`, or the
@@ -2039,7 +2226,24 @@ namespace IR.WasmGC is
                 return false
             fi
 
-            return is_subclass(derived, base)
+            if base == _object then
+                return true
+            fi
+
+            // A struct type shared between instantiations is held by the
+            // first of them, whose superclass's struct type may be held by
+            // another, so the walk compares struct types rather than classes.
+            let ancestor: CLASS_INSTANCE? mut = derived
+
+            while let a = ancestor do
+                if _type_indices[a] == expected_index then
+                    return true
+                fi
+
+                ancestor = _class_set.superclass_of(a)
+            od
+
+            return false
         si
 
         /// The static constructor of `type`, and the global that records
