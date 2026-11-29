@@ -161,6 +161,38 @@ namespace IR.Program is
                     _plan_slots(type)
                 fi
             od
+
+            if IoC.CONTAINER.instance.build_flags.union_variance then
+                _check_union_slots_agree()
+            fi
+        si
+
+        // A call through one instantiation's slot reads a widened value's
+        // vtable at the same index, so every instantiation of a union or
+        // variant must lay its slots out alike.
+        _check_union_slots_agree() is
+            let first_of = MAP[Classy, CLASS_INSTANCE]()
+
+            for (type, slots) in _slots do
+                if !(type.definition.is_union \/ type.definition.is_variant) then
+                    continue
+                fi
+
+                let first: CLASS_INSTANCE mut
+
+                if !first_of.try_get_value(type.definition, first ref) then
+                    first_of[type.definition] = type
+                    continue
+                fi
+
+                let expected = _slots[first]
+
+                assert slots.count == expected.count else "instantiations of {type.definition} have different numbers of vtable slots"
+
+                for i in 0..slots.count do
+                    assert slots[i].owner.definition == expected[i].owner.definition else "instantiations of {type.definition} have different methods at vtable slot {i}"
+                od
+            od
         si
 
         /// Plans the selectors of every trait instance the program uses, and
@@ -996,11 +1028,29 @@ namespace IR.Program is
         slot_implementation(slot: DISPATCH_SLOT, type: CLASS_INSTANCE) -> FUNCTION_INSTANCE? is
             let slots: LIST[DISPATCH_SLOT] mut
 
-            if !_slots.try_get_value(type, slots ref) \/ slot.index >= slots.count \/ slots[slot.index] != slot then
+            if !_slots.try_get_value(type, slots ref) \/ !_answers_slot(type, slots, slot) then
                 return null
             fi
 
             return _slot_entries[type][slot.index]
+        si
+
+        // Whether a value of `type`, whose vtable's slots are `slots`, answers
+        // a call through `slot`: its vtable holds that slot, or, where `type`
+        // is an instantiation of a union or variant usable by variance as the
+        // slot's owner, the same slot of its own instantiation.
+        _answers_slot(type: CLASS_INSTANCE, slots: LIST[DISPATCH_SLOT], slot: DISPATCH_SLOT) -> bool is
+            if slot.index >= slots.count then
+                return false
+            fi
+
+            let own = slots[slot.index]
+
+            if own == slot then
+                return true
+            fi
+
+            return own.owner.definition == slot.owner.definition /\ UNION_VARIANCE.converts(own.owner, slot.owner)
         si
 
         /// The method a call to `selector` runs on a value of the class
@@ -1044,7 +1094,7 @@ namespace IR.Program is
             for (type, slots) in _slots do
                 // A class whose entry is empty, as an abstract class's is,
                 // has no instance a call could reach.
-                if slot.index < slots.count /\ slots[slot.index] == slot /\ can_exist(type) then
+                if _answers_slot(type, slots, slot) /\ can_exist(type) then
                     if let implementation = _slot_entries[type][slot.index] then
                         implementations.add(implementation)
                     fi
@@ -1157,7 +1207,7 @@ namespace IR.Program is
                     continue
                 fi
 
-                if slot.index < slots.count /\ slots[slot.index] == slot then
+                if _answers_slot(type, slots, slot) then
                     if let implementation = _slot_entries[type][slot.index] then
                         reach(implementation)
                     fi

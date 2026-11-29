@@ -5354,6 +5354,12 @@ namespace IR.LLVMTarget is
             elif let target = objects.class_of(type) ?? objects.box_type(type) ?? objects.struct_of(type) then
                 result.add(objects.class_range(target))
 
+                // Under union variance an instantiation of the same union or
+                // variant can be used as this one, so its values pass too.
+                for other in IR.Program.UNION_VARIANCE.variance_closed(target, objects.classes.classes) do
+                    result.add(objects.class_range(other))
+                od
+
                 return result
             fi
 
@@ -5413,10 +5419,54 @@ namespace IR.LLVMTarget is
             let result mut = LLVM.Values.boolean(false)
 
             for (first, _) in ranges do
-                let descriptor = LLVM.Values.global(objects.descriptor_name(objects.test_class(first)))
-                let fits = _current.call(test, [value, descriptor])!
+                let target = objects.test_class(first)
+                let descriptor = LLVM.Values.global(objects.descriptor_name(target))
+                let fits mut = _current.call(test, [value, descriptor])!
+
+                if Program.UNION_VARIANCE.may_widen(target) then
+                    fits = _current.binary(BinaryOperator.OR, IntegerFlags.NONE, fits, _fits_by_variance(value, target))
+                fi
 
                 result = _current.binary(BinaryOperator.OR, IntegerFlags.NONE, result, fits)
+            od
+
+            return result
+        si
+
+        // Whether `value`, in a build whose cells are loaded into one process,
+        // is an instantiation of `target`'s union or variant whose type
+        // arguments convert to `target`'s by the parameters' variance, read
+        // from the record of its arguments its class keeps among its traits.
+        _fits_by_variance(value: LLVM.Value, target: CLASS_INSTANCE) -> LLVM.Value is
+            let objects = _objects!
+            let count = target.arguments.count
+            let listed = _current.call(objects.trait_table_function(), [value, LLVM.Values.global(objects.definition_id(target.definition))])!
+            let present = _current.compare(IntegerPredicate.NE, listed, LLVM.Values.null_pointer)
+
+            // Where the value lists no record, an empty one is read instead,
+            // whose arguments match nothing.
+            let record = _current.select(present, listed, LLVM.Values.global(objects.empty_argument_record(count)))
+            let record_type = LLVM.Type.ARRAY(count, LLVM_OBJECTS.ARGUMENT_KEY_TYPE)
+            let result mut = present
+
+            for i in 0..count do
+                let tag = _current.load(Types.i64, _current.element_pointer(record_type, record, [_i32(0), _i32(i), _i32(0)], true), 8)
+                let key = _current.load(Types.pointer, _current.element_pointer(record_type, record, [_i32(0), _i32(i), _i32(1)], true), 8)
+                let is_class = _current.compare(IntegerPredicate.EQ, tag, LLVM.Values.integer(Types.i64, bigint.one))
+                let class_key = _current.select(is_class, key, LLVM.Values.null_pointer)
+                let (wanted_is_class, wanted) = objects.argument_key(target.arguments[i])
+                let variance = target.definition.get_structural_argument_variance(i)
+
+                let matches =
+                    if wanted_is_class /\ variance == Semantic.Types.TypeVariance.COVARIANT then
+                        _current.call(objects.descends_function(), [class_key, wanted])!
+                    elif wanted_is_class /\ variance == Semantic.Types.TypeVariance.CONTRAVARIANT then
+                        _current.call(objects.descends_function(), [wanted, class_key])!
+                    else
+                        _current.compare(IntegerPredicate.EQ, key, wanted)
+                    fi
+
+                result = _current.binary(BinaryOperator.AND, IntegerFlags.NONE, result, matches)
             od
 
             return result
