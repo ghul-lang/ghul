@@ -1,0 +1,254 @@
+namespace Semantic.Symbols is
+    use Source.LOCATION
+
+    use Types.Type
+    use Types.TypeVariance
+
+    /// Where a union's declaration uses one of its type parameters, for a
+    /// diagnostic that has to say why the parameter has the variance it has.
+    ///
+    /// - description: the field or trait, as a diagnostic names it
+    /// - location: where it is declared
+    /// - position: the variance of the position the parameter is used in
+    class UNION_VARIANCE_USE(description: string public, location: LOCATION public, position: TypeVariance public) is
+        /// The position, as a diagnostic names it.
+        position_text: string =>
+            if position == TypeVariance.INVARIANT then "an invariant position"
+            elif position == TypeVariance.CONTRAVARIANT then "an input position"
+            else "an output position"
+            fi
+    si
+
+    /// The variance of each of a union's type parameters, as its fields and
+    /// traits use them, and for each parameter the first use in an input
+    /// position and the first in an output position.
+    class UNION_VARIANCE(
+        variances: TypeVariance[] public,
+        input_uses: UNION_VARIANCE_USE?[] public,
+        output_uses: UNION_VARIANCE_USE?[] public
+    ) is
+        /// The variance of the type parameter at `index`, invariant when
+        /// there is no such parameter.
+        variance_of(index: int) -> TypeVariance =>
+            if index >= 0 /\ index < variances.count then variances[index] else TypeVariance.INVARIANT fi
+
+        /// The use that stops the parameter at `index` varying in the
+        /// direction `wanted`: an input use for covariance, an output use
+        /// for contravariance. Null where nothing does.
+        use_against(index: int, wanted: TypeVariance) -> UNION_VARIANCE_USE? =>
+            if index < 0 \/ index >= variances.count then
+                null
+            elif wanted == TypeVariance.COVARIANT then
+                input_uses[index]
+            elif wanted == TypeVariance.CONTRAVARIANT then
+                output_uses[index]
+            else
+                null
+            fi
+    si
+
+    // The variance a union's type parameters get from how its fields use
+    // them. A field is read-only, so a parameter that appears only in
+    // covariant positions of the variants' field types, the union's shared
+    // fields and the traits it implements is covariant: a value of the
+    // union at one argument can be used, unchanged, where the union at a
+    // wider argument is expected. One that appears only in input positions
+    // is contravariant, and one in both, or in an invariant position, is
+    // invariant. A parameter that appears nowhere is covariant.
+    //
+    // Methods are not walked. A union method is not virtual, so it is
+    // always called by the body of the instantiation the receiver is
+    // statically typed at, whatever the value's own instantiation.
+    //
+    // A recursive union reads its own positions from the previous round
+    // until the answer settles. Another union in a field type contributes
+    // its own variance, computed in turn; two unions whose fields refer to
+    // each other see each other as invariant.
+    class UNION_FIELD_VARIANCE is
+        _union: UNION
+        _assumed: Collections.LIST[TypeVariance]
+        _input_uses: Collections.LIST[UNION_VARIANCE_USE?]
+        _output_uses: Collections.LIST[UNION_VARIANCE_USE?]
+        _current_description: string
+        _current_location: LOCATION
+        _complete: bool
+
+        init(`union: UNION) is
+            _union = `union
+            _current_description = ""
+            _current_location = `union.location
+            _assumed = Collections.LIST[TypeVariance]()
+            _input_uses = Collections.LIST[UNION_VARIANCE_USE?]()
+            _output_uses = Collections.LIST[UNION_VARIANCE_USE?]()
+        si
+
+        // The variances, or null when a field type isn't known yet.
+        compute() -> UNION_VARIANCE? is
+            let count = _union.argument_names.count
+
+            for i in 0..count do
+                _assumed.add(TypeVariance.COVARIANT)
+            od
+
+            for round in 0..count + 2 do
+                _input_uses.clear()
+                _output_uses.clear()
+
+                for i in 0..count do
+                    _input_uses.add(null)
+                    _output_uses.add(null)
+                od
+
+                _complete = true
+
+                _walk_fields(_union, null)
+
+                for ancestor in _union.ancestors do
+                    if ancestor.is_trait then
+                        _current_description = "trait '{ancestor}'"
+                        _current_location = _union.location
+                        _walk(ancestor, TypeVariance.COVARIANT)
+                    fi
+                od
+
+                for member in _union.symbols do
+                    if let variant: VARIANT = member then
+                        _walk_fields(variant, variant)
+                    fi
+                od
+
+                if !_complete then
+                    return null
+                fi
+
+                let result = Collections.LIST[TypeVariance]()
+                let changed mut = false
+
+                for i in 0..count do
+                    let v =
+                        if _input_uses[i]? /\ _output_uses[i]? then TypeVariance.INVARIANT
+                        elif _input_uses[i]? then TypeVariance.CONTRAVARIANT
+                        else TypeVariance.COVARIANT
+                        fi
+
+                    if v != _assumed[i] then
+                        changed = true
+                    fi
+
+                    result.add(v)
+                od
+
+                _assumed = result
+
+                if !changed then
+                    return UNION_VARIANCE(result.to_array(), _input_uses.to_array(), _output_uses.to_array())
+                fi
+            od
+
+            return null
+        si
+
+        _walk_fields(scope: Scoped, variant: VARIANT?) is
+            let found mut = 0
+
+            for member in scope.symbols do
+                if let variable: Variable = member /\ variable.is_instance then
+                    found = found + 1
+
+                    // A shared field is a property, walked through its
+                    // backing field, which is named for it with a leading $.
+                    let name = if variable.name.starts_with("$") then variable.name.substring(1) else variable.name fi
+
+                    _current_description = if variant? then "field '{variant.name}.{name}'" else "field '{name}'" fi
+                    _current_location = variable.location
+
+                    _walk(variable.type, TypeVariance.COVARIANT)
+                fi
+            od
+
+            if variant? /\ found < variant.own_field_count then
+                _complete = false
+            fi
+        si
+
+        _walk(type: Type?, position: TypeVariance) is
+            if !type? then
+                _complete = false
+                return
+            fi
+
+            if type.is_type_variable then
+                if let argument: GenericArgument = type.symbol /\ _is_own(argument.owner) then
+                    _record(argument.index, position)
+                fi
+
+                return
+            fi
+
+            if let generic: Types.GENERIC = type then
+                for i in 0..generic.arguments.count do
+                    _walk(generic.arguments[i], _compose(position, _variance_at(generic, i)))
+                od
+            fi
+        si
+
+        _variance_at(generic: Types.GENERIC, index: int) -> TypeVariance is
+            let definition = cast Symbols.GENERIC?(generic.symbol)?.symbol
+
+            if definition? /\ _is_own(definition) then
+                return if index < _assumed.count then _assumed[index] else TypeVariance.INVARIANT fi
+            fi
+
+            let declared = generic.get_argument_type_variance(index)
+
+            if declared != TypeVariance.INVARIANT then
+                return declared
+            fi
+
+            if let other: UNION = definition then
+                return other.union_argument_variance(index)
+            elif let variant: VARIANT = definition /\ variant.owner? /\ isa UNION(variant.owner) then
+                return cast UNION(variant.owner).union_argument_variance(index)
+            fi
+
+            return TypeVariance.INVARIANT
+        si
+
+        _is_own(scope: Scope?) -> bool is
+            if scope == _union then
+                return true
+            fi
+
+            if let variant: VARIANT = scope then
+                return variant.owner == _union
+            fi
+
+            return false
+        si
+
+        _record(index: int, position: TypeVariance) is
+            if index < 0 \/ index >= _input_uses.count then
+                return
+            fi
+
+            if position != TypeVariance.CONTRAVARIANT /\ !_output_uses[index]? then
+                _output_uses[index] = UNION_VARIANCE_USE(_current_description, _current_location, position)
+            fi
+
+            if position != TypeVariance.COVARIANT /\ !_input_uses[index]? then
+                _input_uses[index] = UNION_VARIANCE_USE(_current_description, _current_location, position)
+            fi
+        si
+
+        _compose(outer: TypeVariance, inner: TypeVariance) -> TypeVariance =>
+            if inner == TypeVariance.INVARIANT \/ outer == TypeVariance.INVARIANT then
+                TypeVariance.INVARIANT
+            elif inner == TypeVariance.COVARIANT then
+                outer
+            elif outer == TypeVariance.COVARIANT then
+                TypeVariance.CONTRAVARIANT
+            else
+                TypeVariance.COVARIANT
+            fi
+    si
+si

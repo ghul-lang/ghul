@@ -55,7 +55,24 @@ trait Sink[T: in] is
 si
 ```
 
-The compiler checks how the type parameter is used. A covariant parameter in an input position, such as a method parameter, is an error. A contravariant parameter in an output position, such as a return type, is an error. Only a trait can declare variance, because .NET allows variance only on interfaces. `out` or `in` on a type parameter of a class or struct is an error. The variance of an imported type, a function type or an array comes from .NET.
+The compiler checks how the type parameter is used. A covariant parameter in an input position, such as a method parameter, is an error. A contravariant parameter in an output position, such as a return type, is an error. A class or struct can't declare variance, because .NET allows variance only on interfaces. `out` or `in` on a type parameter of a class or struct is an error. The variance of an imported type, a function type or an array comes from .NET.
+
+A union's type parameters have a variance that comes from its fields. A union's fields are read-only. A parameter used only in output positions of the variants' field types, the union's shared fields and the traits it implements is covariant. One used only in input positions, such as a parameter of a function-typed field, is contravariant. One used in both, or inside an invariant type such as `LIST[T]`, is invariant. A union's methods don't count. The hover on a union lists each parameter that varies, as `T: out` or `T: in`.
+
+A union can also declare its variance, as a trait does. The compiler then checks the declaration against the fields, and reports the field or trait that doesn't keep it:
+
+```ghul
+union Tree[T: out] is
+    LEAF(item: T);
+    NODE(left: Tree[T], right: Tree[T]);
+si
+
+union Feeder[T: out] is
+    FEEDS(feed: (T) -> int);    // error: 'T' is declared covariant, but field 'FEEDS.feed' uses it in an input position
+si
+```
+
+A union's variance doesn't convert one instantiation to another yet: a `Tree[CAT]` can't be assigned to a `Tree[Animal]`. A variant test or type pattern written with type arguments, such as `isa Tree.LEAF[CAT](t)` on a `Tree[Animal]`, takes its type arguments from the value tested.
 
 A type parameter with a trailing `..` is an **argument pack**. The pack stands for the arguments of a call, held as a positional tuple.
 
