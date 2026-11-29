@@ -1138,7 +1138,7 @@ count_lines(path: string) -> Result[int, Failure] =>
 
 Here a `Failure` from `read` is returned from `count_lines` as `Result.ERROR(failure)`. The return leaves from wherever the `!` is, including from inside a call's arguments, a loop or a `try`. A `finally` on the way out runs, and a `catch` does not see the return. Each error must be assignable to the matching field at the function's return type, so a function returning `Result[int, Ghul.Error]` can return a `Failure`. An error that is not assignable is the error `unwrap-error-not-returnable`: widen the function's error type, or convert the error before the `!`. Where the return type is inferred, a failed `!` returns its error when another return of the function is of the same union: a `return`, or the value of an expression body, but not another `!`. The error joins the function's return type as a written `return Result.ERROR(error)` would, so `total(a: string, b: string) => Result.OK(parse(a)! + parse(b)!)` returns a `Result[int, ParseError]`. A function literal returns its error when the slot it is passed or stored in expects the same union: `let f: (string) -> Result[int, ParseError] = s => Result.OK(parse(s)! + 1)`. For now, a literal whose parameter types are written still throws when it is passed as an argument, unless it declares its return type. A returned variant also fixes the error type at the variant for now, so `return Result.ERROR(Failure.DISK_FULL(device))` beside a `!` on a `Result[int, Failure]` is `unwrap-error-not-returnable`: write the type arguments, as in `Result.ERROR[int, Failure](...)`, or declare the return type. Returns whose types do not join at the union, such as a `Result[int, Failure]` and a `Result[int, Fault]`, leave the error nowhere to go, which is also `unwrap-error-not-returnable`. A failed `!` still throws when the function's only other returns are of another type, so `length(s: string) => parse(s)! + 1` returns an `int`, and `xs |> map(s => parse(s)!)` still yields the values. It throws in a generator, in an inferred `async` function, in a file's top-level statements, and in a function that declares any other return type. To keep the throw in a function that returns a matching union, move the `!` into a function that returns some other type and call that.
 
-A value of a type marked `@Ghul.MustUse()` is not meant to be dropped where it is made. `Ghul.Result` is marked, and so is every task: a `Concurrency.Future`, which is a `Task` on .NET, a `ValueTask`, or any other type with an async method builder. A type derived from a marked type is marked too, and so is each variant of a marked union. The warning `discarded-must-use` is given where a marked value is discarded: the value of an expression statement, the value of a function literal whose slot returns void, as in `xs |> each(x => save(x))`, and the call a partial application makes for an action slot, as in `xs |> each(save(*, path))`. A discarded task is one nothing waits for, so a failure in it is never seen: await it, or keep it where something will. A discarded `Result` loses its failure: unwrap it with `!`, or test it with `?`, `if let` or `case`. A marked value that is deliberately ignored is discarded with `let _ = expr`. `--suppress discarded-must-use` turns the warning off.
+A value of a type marked `@Ghul.MustUse()` is not meant to be dropped where it is made. `Ghul.Result` is marked, and so is every task: a `Concurrency.Future`, which is a `Task` on .NET, a `ValueTask`, or any other type with an async method builder. A type derived from a marked type is marked too, and so is each variant of a marked union. The warning `discarded-must-use` is given where a marked value is discarded: the value of an expression statement, the value of a function literal whose slot returns void, as in `xs |> each(x => save(x))`, and the call a partial application makes for an action slot, as in `xs |> each(save(*, path))`. A discarded task is one nothing waits for, so a failure in it is never seen: await it, keep it where something will, or pass it to `Concurrency.detach`, which lets it run unawaited and writes a failure to standard error. A discarded `Result` loses its failure: unwrap it with `!`, or test it with `?`, `if let` or `case`. A marked value that is deliberately ignored is discarded with `let _ = expr`. `--suppress discarded-must-use` turns the warning off.
 
 A union can declare a **primary-constructor header** for state that every variant shares. Each variant includes the shared parameters in its field list with `..`:
 
@@ -2011,6 +2011,45 @@ write_line("{hits.load()}")   // 4
 A program that changes a value while another thread reads or changes it, with nothing ordering the two, has a bug, and what either thread then sees is not defined. `join`, a `Mutex`, and the atomics order memory: what a thread wrote before its body ended is seen after `join` gives, what one thread wrote while holding a `Mutex` is seen by the next thread to take it, and the atomic operations are sequentially consistent, so every thread sees them in one order. Collections, pipes, a `memo` cache, the coroutine scheduler and the prime functions' sieve are not safe to use from more than one thread at a time; a program shares them under a `Mutex`. A static constructor runs once, however many threads reach the type together, and they all see what it set up. The state the library keeps out of the program's sight, such as what an interpolation is rendering and the task scheduler, is kept for each thread or locked, so ordinary code on one thread pays nothing for threads. The `wasm` target runs one thread. There, `Concurrency` has the event loop, `run`, `sleep` and `pause`, and the awaited forms of `Mutex`, `Semaphore` and `Channel`. `start` takes only an asynchronous body, which it runs on the calling thread's loop. There is no `Thread`, no blocking form and no atomics.
 
 *More detail on this section: [threads on llvm](docs/targets.md#threads).*
+
+### network connections
+
+`Net` opens TCP connections on the `dotnet` and `llvm` targets. On `wasm` every operation answers `Net.Error.UNSUPPORTED`, because a program in a browser cannot open a connection. Each operation gives a `Concurrency.Future` of a `Result`, so a failure a program is expected to handle, such as a refused connection, is an `Error` variant: `HOST_NOT_FOUND`, `REFUSED`, `UNREACHABLE`, `TIMED_OUT`, `ADDRESS_IN_USE`, `PERMISSION_DENIED`, `RESET`, `CLOSED`, `UNSUPPORTED` or `OTHER`. `CLOSED` answers an operation on a listener or connection the program has closed, including one that was waiting when it closed, so a server can stop accepting cleanly. A bug, such as starting a second receive while one waits, throws instead.
+
+- `Net.resolve(host)` gives the addresses a name looks up to. An `Address` is version 4 or version 6 (`is_v6`); `Address.parse(text)` reads one written out, and `Address.LOOPBACK`, `LOOPBACK_V6`, `ANY` and `ANY_V6` are the usual ones. An `Endpoint(address, port)` is one end of a connection.
+- `Tcp.connect(host, port)` tries each address `host` looks up to in turn; `Tcp.connect(endpoint)` connects to one endpoint.
+- `Tcp.listen(port)` listens on every interface, version 4 and version 6 where the system has version 6; `Tcp.listen(endpoint)` listens at one address. Port 0 lets the system choose, and the listener's `endpoint` says which it chose. `accept()` gives the next connection a peer makes, and `close()` stops listening.
+- A `Connection` has `local` and `remote` endpoints. `receive_line()` gives the next line, without its line break, and null once the peer has finished sending; `receive()` and `receive_bytes(count)` read bytes. `send(text)`, `send(bytes)` and `send_line(text)` send, `close_sending()` tells the peer nothing more is coming, and `close()` ends the connection. One receive and one send can be waiting at a time.
+
+A `Connection` reads into and writes from two `IO.Bytes` buffers, its `input` and `output`. An `IO.Bytes` is a buffer read from the front and written to the back, with `put`, `put_line`, `take(count)`, `take_line()`, `take_text()` and `index_of(value)`. It never waits and never touches the network, so it works on every target, and code that parses a protocol over one can be tested without a connection.
+
+`Concurrency.detach(future)`, on every target, lets a future go on with nothing waiting for it, which is how a server serves each connection while it accepts the next. A failure in a detached future, or an `Error` that it gives, is written to standard error.
+
+```ghul
+use default
+use Net
+
+echo(connection: Tcp.Connection) -> Concurrency.Future is
+    use connection
+
+    while let line = await connection.receive_line()! do
+        await connection.send_line(line)!
+    od
+si
+
+let listener = use await Tcp.listen(Endpoint(Address.LOOPBACK, 0))!
+let accepting = listener.accept()
+
+let client = use await Tcp.connect(listener.endpoint)!
+let connection = await accepting!
+
+Concurrency.detach(echo(connection))
+
+await client.send_line("hello")!
+write_line("{await client.receive_line()!}")   // hello
+```
+
+A program ends when its entry finishes: its last top-level statement, or the future its `entry` returns. Work still going then, such as a detached future, `Future.run` work or a started thread, is abandoned, on every target.
 
 ### generators
 
