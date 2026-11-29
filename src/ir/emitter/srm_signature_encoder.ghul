@@ -201,6 +201,59 @@ namespace IR.Emitter is
 
         // The same, returning `object`, which has its own element-type
         // code rather than a reference.
+        // The signature of the getter a face declares for `field`: an
+        // instance method of no arguments returning the field's type as
+        // its definition declares it.
+        face_getter_signature(`field: Semantic.Symbols.Field) -> ARRAY[ubyte] is
+            let builder = BlobBuilder(16)
+
+            let return_encoder: ReturnTypeEncoder mut
+            let parameters: ParametersEncoder mut
+
+            BlobEncoder(builder)
+                .method_signature(SignatureCallingConvention.DEFAULT, 0, true)
+                .parameters(0, return_encoder ref, parameters ref)
+
+            let root = cast Semantic.Symbols.Field?(`field.root_specialized_from) ?? `field
+
+            encode_type(return_encoder.`type(false), root.unspecialized_type ?? root.type!)
+
+            return builder.to_array()
+        si
+
+        // An instance method of no arguments returning `type`.
+        nullary_instance_signature_returning(type: Semantic.Types.Type) -> ARRAY[ubyte] is
+            let builder = BlobBuilder(16)
+
+            let return_encoder: ReturnTypeEncoder mut
+            let parameters: ParametersEncoder mut
+
+            BlobEncoder(builder)
+                .method_signature(SignatureCallingConvention.DEFAULT, 0, true)
+                .parameters(0, return_encoder ref, parameters ref)
+
+            encode_type(return_encoder.`type(false), type)
+
+            return builder.to_array()
+        si
+
+        // `bool Equals(object)`, an instance method.
+        object_equals_signature() -> ARRAY[ubyte] is
+            let builder = BlobBuilder(16)
+
+            let return_encoder: ReturnTypeEncoder mut
+            let parameters: ParametersEncoder mut
+
+            BlobEncoder(builder)
+                .method_signature(SignatureCallingConvention.DEFAULT, 0, true)
+                .parameters(1, return_encoder ref, parameters ref)
+
+            return_encoder.`type(false).boolean()
+            parameters.add_parameter().`type(false).object()
+
+            return builder.to_array()
+        si
+
         nullary_instance_signature_returning_object() -> ARRAY[ubyte] is
             let builder = BlobBuilder(16)
 
@@ -341,6 +394,17 @@ namespace IR.Emitter is
             return builder.to_array()
         si
 
+        // The same, naming the class of a union or variant with a face
+        // rather than the face: what a construction, a field or a member
+        // of the class hangs off.
+        class_type_specification_signature(type: Semantic.Types.Type) -> ARRAY[ubyte] is
+            let builder = BlobBuilder(16)
+
+            encode_class_type(BlobEncoder(builder).type_specification_signature(), type)
+
+            return builder.to_array()
+        si
+
         method_signature(function: Semantic.Symbols.Function) -> ARRAY[ubyte] is
             let closure = frame_mapping(function)
 
@@ -393,7 +457,7 @@ namespace IR.Emitter is
                 .method_signature(
                     SignatureCallingConvention.DEFAULT,
                     function.generic_arguments.count,
-                    function.is_emitted_as_instance_method)
+                    is_emitted_as_instance(function))
                 .parameters(arguments.count + (if receiver? then 1 else 0 fi), return_type ref, parameters ref)
 
             encode_return(
@@ -415,12 +479,20 @@ namespace IR.Emitter is
 
         // The receiver type a member a runtime `partial` added to an imported
         // type takes as its first parameter, or null for any other function.
+        //
+        // A union-level member of a union or variant with a face is a
+        // static of the class taking the receiver as the face.
         injected_receiver(function: Semantic.Symbols.Function) -> Semantic.Types.Type? static =>
             if let owner: Semantic.Symbols.Classy = function.owner /\ function.injection_home? /\ function.is_instance then
                 owner.type
             else
-                null
+                UNION_FACES.self_type(function)
             fi
+
+        // Whether the method emitted for `function` is an instance method
+        // of its emitted type.
+        is_emitted_as_instance(function: Semantic.Symbols.Function) -> bool static =>
+            function.is_emitted_as_instance_method /\ !UNION_FACES.takes_self(function)
 
         // What a `T ref` points at, or null when the type is not a
         // reference.
@@ -453,6 +525,16 @@ namespace IR.Emitter is
             type.symbol.built_in_type =~ Semantic.Symbols.BuiltInType.VOID
 
         encode_type(encoder: SignatureTypeEncoder, type: Semantic.Types.Type) is
+            _encode_type(encoder, type, false)
+        si
+
+        // Encodes `type` naming the class of a union or variant with a face
+        // at the top level, and every type argument as a slot holds it.
+        encode_class_type(encoder: SignatureTypeEncoder, type: Semantic.Types.Type) is
+            _encode_type(encoder, type, true)
+        si
+
+        _encode_type(encoder: SignatureTypeEncoder, type: Semantic.Types.Type, as_class: bool) is
             if let array: Semantic.Types.ARRAY = type then
                 encode_type(encoder.szarray(), array.arguments[0])
 
@@ -530,9 +612,14 @@ namespace IR.Emitter is
                 return
             fi
 
-            let handle = _type_handle_for(classy)
-
             let arguments = type.arguments
+
+            let handle =
+                if !as_class /\ arguments.count > 0 /\ UNION_FACES.has_face(classy) then
+                    face_handle_for(classy)
+                else
+                    _type_handle_for(classy)
+                fi
 
             if arguments.count > 0 then
                 let generic_arguments =
@@ -595,6 +682,28 @@ namespace IR.Emitter is
         // not by a reference; every other type resolves to a TypeRef.
         // The TypeDef row need not exist yet — the numbering pass has
         // already fixed which row it will be.
+        // The face of a union or variant with one: its own row where this
+        // assembly defines it, otherwise a reference to the interface its
+        // assembly emitted.
+        face_handle_for(symbol: Semantic.Symbols.Classy) -> EntityHandle is
+            if let definition = _assembly.handles.face_definition(symbol) then
+                return cast EntityHandle(definition)
+            fi
+
+            let face_name = symbol.il_face_name
+            let assembly_name = symbol.il_assembly_name
+
+            assert face_name? /\ assembly_name? else "'{symbol.qualified_name}' has no face to reference"
+
+            let dot = face_name.last_index_of('.')
+
+            return cast EntityHandle(
+                _assembly.add_type_reference_by_name(
+                    assembly_name,
+                    if dot >= 0 then face_name.substring(0, dot) else "" fi,
+                    if dot >= 0 then face_name.substring(dot + 1) else face_name fi))
+        si
+
         _type_handle_for(symbol: Semantic.Symbols.Classy) -> EntityHandle is
             if let definition = _assembly.handles.type_definition(symbol) then
                 return cast EntityHandle(definition)

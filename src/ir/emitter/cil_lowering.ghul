@@ -292,8 +292,23 @@ namespace IR.Emitter is
 
         visit(load: Values.Load.INSTANCE_FIELD) is
             gen(load.from)
-            _body.ldfld(_field(load.symbol))
+
+            if _is_face_field(load.symbol) then
+                _body.call_virtual(_context.resolve_face_getter(cast Semantic.Symbols.Field(load.symbol)))
+            else
+                _body.ldfld(_field(load.symbol))
+            fi
         si
+
+        // Whether a field is read through the face of the union or variant
+        // that declares it: the receiver may be an object of another
+        // instantiation, which only the face's getter can read.
+        _is_face_field(symbol: Semantic.Symbols.Symbol) -> bool =>
+            if let owner = Emitter.UNION_FACES.owner_definition(symbol) then
+                Emitter.UNION_FACES.has_face(owner)
+            else
+                false
+            fi
 
         // `ldflda` takes the containing instance: the reference for a
         // reference-type receiver, a managed pointer for a value-type
@@ -301,6 +316,20 @@ namespace IR.Emitter is
         // field's offset from the local holding the reference.
         visit_address(load: Values.Load.INSTANCE_FIELD) is
             let from = load.from!
+
+            // A face's getter returns the value, which is spilled to a
+            // local to take its address. A variant's fields are never
+            // assigned, so nothing is lost by not addressing the field.
+            if _is_face_field(load.symbol) then
+                let local = IR.LOCAL(".face.{TEMP.get_next_id()}", load.type!)
+
+                _body.declare_local(local)
+                visit(load)
+                _body.stloc(local)
+                _body.ldloca(local)
+
+                return
+            fi
 
             if from.is_value_type then
                 gen_address(from)
@@ -396,6 +425,10 @@ namespace IR.Emitter is
                 constrained_prefix(cast Values.CONSTRAINED(from))
             fi
 
+            if _call_through_face(call) then
+                return
+            fi
+
             let target = _context.resolve_call_target(call.function)
 
             // A constrained call to a function that cannot be overridden
@@ -405,6 +438,52 @@ namespace IR.Emitter is
             else
                 _body.call_virtual(target)
             fi
+        si
+
+        // A call to an instance member of a union or variant with a face,
+        // whose receiver and arguments are already on the stack. A member
+        // that takes the receiver as its first argument is a static of the
+        // class. Any other is reached through the Object or trait member it
+        // overrides, and `=~` through Object's Equals, except on the
+        // class's own `self`, which is an object of the class. False where
+        // the call is not to such a member.
+        _call_through_face(call: Values.Call.INSTANCE) -> bool is
+            let function = call.function
+
+            if Emitter.UNION_FACES.takes_self(function) then
+                _body.call(_context.resolve_call_target(function))
+                return true
+            fi
+
+            let owner = Emitter.UNION_FACES.owner_definition(function)
+
+            if !owner? \/ !Emitter.UNION_FACES.has_face(owner) \/ function.is_constructor then
+                return false
+            fi
+
+            if isa Values.Load.REFERENCE_SELF(call.from) then
+                if let current: Semantic.Symbols.Function = _context.srm_assembly_emitter.current_emission_member then
+                    if !Emitter.UNION_FACES.takes_self(current) then
+                        return false
+                    fi
+                fi
+            fi
+
+            if call.dispatch == IR.Dispatch.DIRECT then
+                return false
+            fi
+
+            if let target = Emitter.UNION_FACES.face_dispatch_target(function) then
+                _body.call_virtual(_context.resolve_call_target(target))
+                return true
+            fi
+
+            if function.name =~ "=~" then
+                _body.call_virtual(_context.resolve_object_equals())
+                return true
+            fi
+
+            throw Ghul.NotImplementedException("the binary back end has no call to '{function.qualified_name}' on a union held as its interface")
         si
 
         // The element type of an array a call reads with its indexer, or
@@ -563,9 +642,13 @@ namespace IR.Emitter is
         si
 
         visit(conversion: Values.CAST) is
-            gen(Values.TYPE_TEST_OPERAND.operand(conversion.value))
+            let operand = Values.TYPE_TEST_OPERAND.operand(conversion.value)
 
-            if conversion.faults_on_failure then
+            gen(operand)
+
+            if UNION_FACES.is_faced(conversion.type) then
+                _test_faced(operand, conversion.type, conversion.faults_on_failure)
+            elif conversion.faults_on_failure then
                 _body.cast_class(_type_token(conversion.type))
             else
                 _body.is_instance(_type_test_token(conversion.type))
@@ -573,15 +656,71 @@ namespace IR.Emitter is
         si
 
         visit(test: Values.ISA) is
-            gen(Values.TYPE_TEST_OPERAND.operand(test.value))
+            let operand = Values.TYPE_TEST_OPERAND.operand(test.value)
 
-            _body.is_instance(_type_test_token(test.isa_type))
+            gen(operand)
+
+            if UNION_FACES.is_faced(test.isa_type) then
+                _test_faced(operand, test.isa_type, false)
+            else
+                _body.is_instance(_type_test_token(test.isa_type))
+            fi
+
             _body.ldnull()
             _body.op(System.Reflection.Metadata.ILOpCode.CGT_UN)
         si
 
+        // Tests the value on the stack against a union or variant held as
+        // its face, leaving it as that type or null, or faulting where
+        // `faults` says to. An object of the exact instantiation named is the
+        // common case, and testing its class is one comparison, so the class
+        // is tried first; the face, whose variance the runtime resolves more
+        // slowly, answers for everything else.
+        _test_faced(operand: Values.Value, type: Semantic.Types.Type, faults: bool) is
+            let held = IR.LOCAL(".face.{TEMP.get_next_id()}", operand.type ?? type)
+            let done = IR.LABEL()
+
+            _body.declare_local(held)
+            _body.stloc(held)
+
+            _body.ldloc(held)
+            _body.is_instance(_context.resolve_class_type_token(type))
+            _body.op(System.Reflection.Metadata.ILOpCode.DUP)
+            _body.branch(System.Reflection.Metadata.ILOpCode.BRTRUE, done)
+
+            _body.pop()
+
+            // An object of the union's class at the same type arguments
+            // that is not of this variant's class is another variant, so
+            // the face would refuse it too.
+            let other_variant = IR.LABEL()
+            let exact_union = if !faults then UNION_FACES.union_of_variant(type) else null fi
+
+            if let u = exact_union then
+                _body.ldloc(held)
+                _body.is_instance(_context.resolve_class_type_token(u))
+                _body.branch(System.Reflection.Metadata.ILOpCode.BRTRUE, other_variant)
+            fi
+
+            _body.ldloc(held)
+
+            if faults then
+                _body.cast_class(_type_token(type))
+            else
+                _body.is_instance(_type_token(type))
+            fi
+
+            if exact_union? then
+                _body.branch(System.Reflection.Metadata.ILOpCode.BR, done)
+                _body.mark_label(other_variant)
+                _body.ldnull()
+            fi
+
+            _body.mark_label(done)
+        si
+
         visit(type_of: Values.TYPEOF) is
-            _body.ldtoken(_type_token(type_of.typeof_type))
+            _body.ldtoken(_context.resolve_class_type_token(type_of.typeof_type))
             _body.call(_context.resolve_get_type_from_handle())
         si
 

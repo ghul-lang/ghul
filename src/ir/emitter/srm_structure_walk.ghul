@@ -223,6 +223,47 @@ namespace IR.Emitter is
 
                 next_method = next_method + _boilerplate_members(type).count
                 next_method = next_method + _trait_bridges(type).count
+
+                // A union or variant with a face implements each of its
+                // face's getters with a method of its own, last in its
+                // run, and the face's row follows its class's.
+                if let declared = type.declared /\ UNION_FACES.has_face(declared) then
+                    let face_fields = UNION_FACES.face_fields(declared)
+
+                    for `field in face_fields do
+                        _handles.set_face_getter_impl(`field, MetadataTokens.method_definition_handle(next_method))
+                        next_method = next_method + 1
+                    od
+
+                    for property in UNION_FACES.forwarded_properties(declared) do
+                        _handles.set_property_forwarder(property.read_function!, MetadataTokens.method_definition_handle(next_method))
+                        next_method = next_method + 1
+                    od
+
+                    let symmetric = UNION_FACES.has_symmetric_equals(declared)
+
+                    if symmetric then
+                        next_method = next_method + 1
+                    fi
+
+                    _handles.set_face_definition(declared, MetadataTokens.type_definition_handle(next_type))
+                    next_type = next_type + 1
+
+                    for `field in face_fields do
+                        _handles.set_face_getter(`field, MetadataTokens.method_definition_handle(next_method))
+                        next_method = next_method + 1
+                    od
+
+                    if symmetric then
+                        _handles.set_equality_definition(
+                            declared,
+                            MetadataTokens.type_definition_handle(next_type),
+                            MetadataTokens.method_definition_handle(next_method))
+
+                        next_type = next_type + 1
+                        next_method = next_method + 1
+                    fi
+                fi
             od
         si
 
@@ -524,6 +565,17 @@ namespace IR.Emitter is
                 let boilerplate = _write_boilerplate(type)
                 let bridges = _write_trait_bridges(type)
 
+                let faced =
+                    if let declared = type.declared /\ UNION_FACES.has_face(declared) then
+                        declared
+                    else
+                        null
+                    fi
+
+                if faced? then
+                    _write_face_getter_implementations(faced)
+                fi
+
                 let handle =
                     _assembly.add_type_definition(
                         _type_attributes(type),
@@ -562,6 +614,16 @@ namespace IR.Emitter is
                             cast EntityHandle(impl_handle),
                             _nullable_slot_attributes(`interface.ancestor_type))
                     od
+
+                    // InterfaceImpl is sorted on the implementing type, so
+                    // the class's face goes in with its other interfaces.
+                    if faced? then
+                        _assembly.add_interface_implementation(handle, _type_token(declared.own_instantiation))
+
+                        if UNION_FACES.has_symmetric_equals(declared) then
+                            _assembly.add_interface_implementation(handle, cast EntityHandle(_handles.equality_definition(declared)))
+                        fi
+                    fi
                 fi
 
                 for bound in boilerplate do
@@ -581,9 +643,201 @@ namespace IR.Emitter is
                 _write_properties(handle, type)
 
                 _write_marker_attributes(cast EntityHandle(handle), type)
+
+                if faced? then
+                    _write_face(handle, faced)
+
+                    if UNION_FACES.has_symmetric_equals(faced) then
+                        _write_equality_interface(faced)
+                    fi
+                fi
             od
 
             _write_type_parameters()
+        si
+
+        // The methods a union or variant with a face implements its face's
+        // getters with: each reads its field, which the class can name.
+        _write_face_getter_implementations(classy: Classy) is
+            let context = IoC.CONTAINER.instance.cil_context
+
+            for `field in UNION_FACES.face_fields(classy) do
+                let body = SRM_METHOD_BODY_EMITTER()
+
+                body.ldarg(0)
+                body.ldfld(context.resolve_field_target(`field))
+                body.ret()
+
+                let definition =
+                    _assembly.add_method_definition(
+                        SRM_FLAGS.explicit_implementation_attributes(false),
+                        cast System.Reflection.MethodImplAttributes(0),
+                        _assembly.get_or_add_string("{UNION_FACES.face_field_getter_name(`field)}$impl"),
+                        _assembly.get_or_add_blob(_signatures.face_getter_signature(`field)),
+                        body.flush(_assembly),
+                        MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+                _mark_compiler_generated(cast EntityHandle(definition))
+            od
+
+            for property in UNION_FACES.forwarded_properties(classy) do
+                let read = property.read_function!
+                let body = SRM_METHOD_BODY_EMITTER()
+
+                body.ldarg(0)
+                body.call(context.resolve_call_target(read))
+                body.ret()
+
+                let definition =
+                    _assembly.add_method_definition(
+                        SRM_FLAGS.property_forwarder_attributes(),
+                        cast System.Reflection.MethodImplAttributes(0),
+                        _assembly.get_or_add_string("{SRM_FLAGS.method_name(read)}$instance"),
+                        _assembly.get_or_add_blob(_signatures.nullary_instance_signature_returning(read.unspecialized_return_type ?? read.return_type!)),
+                        body.flush(_assembly),
+                        MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+                _mark_compiler_generated(cast EntityHandle(definition))
+            od
+
+            if UNION_FACES.has_symmetric_equals(classy) then
+                _write_symmetric_equals(classy)
+            fi
+        si
+
+        // A union's Equals with a face: true where either object's one-way
+        // test accepts the other.
+        _write_symmetric_equals(classy: Classy) is
+            let equals_from = cast EntityHandle(_handles.equality_method(classy))
+            let equality = cast EntityHandle(_handles.equality_definition(classy))
+
+            let body = SRM_METHOD_BODY_EMITTER()
+            let accepted = IR.LABEL()
+            let rejected = IR.LABEL()
+
+            body.ldarg(0)
+            body.ldarg(1)
+            body.call_virtual(equals_from)
+            body.branch(System.Reflection.Metadata.ILOpCode.BRTRUE, accepted)
+
+            body.ldarg(1)
+            body.is_instance(equality)
+            body.branch(System.Reflection.Metadata.ILOpCode.BRFALSE, rejected)
+
+            body.ldarg(1)
+            body.is_instance(equality)
+            body.ldarg(0)
+            body.call_virtual(equals_from)
+            body.ret()
+
+            body.mark_label(rejected)
+            body.ldc_i4(0)
+            body.ret()
+
+            body.mark_label(accepted)
+            body.ldc_i4(1)
+            body.ret()
+
+            let definition =
+                _assembly.add_method_definition(
+                    SRM_FLAGS.object_equals_override_attributes(),
+                    cast System.Reflection.MethodImplAttributes(0),
+                    _assembly.get_or_add_string("Equals"),
+                    _assembly.get_or_add_blob(_signatures.object_equals_signature()),
+                    body.flush(_assembly),
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _mark_compiler_generated(cast EntityHandle(definition))
+        si
+
+        // The non-generic interface a union's one-way equality is reached
+        // through, whatever the other object's instantiation.
+        _write_equality_interface(classy: Classy) is
+            let first_field = MetadataTokens.field_definition_handle(_assembly.next_field_row)
+            let first_method = MetadataTokens.method_definition_handle(_assembly.next_method_row)
+
+            _assembly.add_method_definition(
+                SRM_FLAGS.face_getter_attributes(),
+                cast System.Reflection.MethodImplAttributes(0),
+                _assembly.get_or_add_string(UNION_FACES.EQUALS_FROM),
+                _assembly.get_or_add_blob(_signatures.object_equals_signature()),
+                -1,
+                MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _assembly.add_type_definition(
+                SRM_FLAGS.face_type_attributes(SRM_FLAGS.type_attributes(classy)),
+                _assembly.get_or_add_string(_namespace_name(SRM_EMITTED_TYPE(classy))),
+                _assembly.get_or_add_string(UNION_FACES.equality_name(classy)),
+                _[EntityHandle],
+                first_field,
+                first_method)
+        si
+
+        // The face of a union or variant: an interface of the class's
+        // type parameters, with the union's variance, declaring a getter
+        // per field the class declares. A variant's face extends its
+        // union's, and a union's the traits the union implements. The
+        // class implements its face, binding each getter to the method
+        // written for it.
+        _write_face(class_handle: TypeDefinitionHandle, classy: Classy) is
+            let context = IoC.CONTAINER.instance.cil_context
+            let fields = UNION_FACES.face_fields(classy)
+            let first_field = MetadataTokens.field_definition_handle(_assembly.next_field_row)
+            let first_method = MetadataTokens.method_definition_handle(_assembly.next_method_row)
+
+            for `field in fields do
+                _assembly.add_method_definition(
+                    SRM_FLAGS.face_getter_attributes(),
+                    cast System.Reflection.MethodImplAttributes(0),
+                    _assembly.get_or_add_string(UNION_FACES.face_field_getter_name(`field)),
+                    _assembly.get_or_add_blob(_signatures.face_getter_signature(`field)),
+                    -1,
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+            od
+
+            let handle =
+                _assembly.add_type_definition(
+                    SRM_FLAGS.face_type_attributes(SRM_FLAGS.type_attributes(classy)),
+                    _assembly.get_or_add_string(_namespace_name(SRM_EMITTED_TYPE(classy))),
+                    _assembly.get_or_add_string(UNION_FACES.face_name(classy)),
+                    _[EntityHandle],
+                    first_field,
+                    first_method)
+
+            let names = classy.argument_names
+
+            for i in 0..names.count do
+                _type_parameters.add(
+                    SRM_TYPE_PARAMETER(
+                        cast EntityHandle(handle),
+                        i,
+                        names[i],
+                        SRM_FLAGS.type_parameter_attributes(
+                            classy.get_structural_argument_variance(i),
+                            classy.get_argument_constraint_kind(i),
+                            classy.get_argument_has_constructor_constraint(i)),
+                        classy.get_argument_type_bounds(i),
+                        SRM_SIGNATURE_ENCODER.frame_mapping(classy)))
+            od
+
+            if classy.is_variant then
+                for ancestor in classy.ancestors do
+                    if !ancestor.is_trait then
+                        _assembly.add_interface_implementation(handle, _type_token(ancestor))
+                    fi
+                od
+            else
+                for `interface in _interfaces(classy) do
+                    _assembly.add_interface_implementation(handle, `interface.handle)
+                od
+            fi
+
+            for `field in fields do
+                _assembly.add_method_implementation(
+                    class_handle,
+                    cast EntityHandle(_handles.face_getter_impl(`field)),
+                    context.resolve_face_getter(`field))
+            od
         si
 
         // A type's properties, and the map pointing at the run of rows
@@ -621,7 +875,7 @@ namespace IR.Emitter is
                         _signatures.property_signature(property))
 
                 if let read = property.read_function then
-                    if let accessor = _handles.method_definition(read) then
+                    if let accessor = _handles.property_forwarder(read) ?? _handles.method_definition(read) then
                         _assembly.add_property_accessor(handle, accessor, true)
                     fi
                 fi
@@ -1218,7 +1472,7 @@ namespace IR.Emitter is
             // A member a runtime `partial` added to an imported type is a
             // static here; the marker tells an importer to present it as a
             // member of the type its first parameter names.
-            if method.injection_home? then
+            if method.injection_home? \/ UNION_FACES.takes_self(method) then
                 _attach(
                     cast EntityHandle(handle),
                     "ghul-runtime",
@@ -1291,7 +1545,7 @@ namespace IR.Emitter is
         // How an importer presents an injected member: an instance method,
         // or the getter of the named property.
         _injected_operation(method: Semantic.Symbols.Function) -> string static =>
-            if let property = Semantic.INJECTED_MEMBERS.property_read_by(method) then
+            if let property = Semantic.INJECTED_MEMBERS.property_read_by(method) ?? UNION_FACES.property_read_by(method) then
                 "injected.property.{property.name}"
             else
                 "injected.method"
@@ -1713,6 +1967,10 @@ namespace IR.Emitter is
                     isa Classy(ancestor.symbol) \/
                     isa Semantic.Symbols.GENERIC(ancestor.symbol)
                 then
+                    if ancestor.arguments.count > 0 /\ UNION_FACES.is_faced(ancestor) then
+                        return cast EntityHandle(_assembly.add_class_type_specification(ancestor))
+                    fi
+
                     return _type_token(ancestor)
                 fi
             od
@@ -2164,7 +2422,7 @@ namespace IR.Emitter is
         _call_effect(method: Function) -> SRM_CALL_EFFECT =>
             SRM_CALL_EFFECT(
                 method.arguments.count + (if SRM_SIGNATURE_ENCODER.injected_receiver(method)? then 1 else 0 fi),
-                method.is_emitted_as_instance_method,
+                SRM_SIGNATURE_ENCODER.is_emitted_as_instance(method),
                 method.return_type? /\ !SRM_SIGNATURE_ENCODER.is_void(method.return_type))
 
         // A type named in a row rather than in a signature. A

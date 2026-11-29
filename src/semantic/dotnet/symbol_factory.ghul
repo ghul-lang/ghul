@@ -237,8 +237,19 @@ namespace Semantic.DotNet is
 
                 result = enum_struct
             elif dotnet_type.is_class /\ has_union_attribute(dotnet_type) then
-                result = Symbols.UNION(Source.LOCATION.reflected, Source.LOCATION.reflected, owner, ghul_type_name, arguments, owner)
-                result.mark_overrides_resolved()
+                let `union = Symbols.UNION(Source.LOCATION.reflected, Source.LOCATION.reflected, owner, ghul_type_name, arguments, owner)
+                `union.mark_overrides_resolved()
+
+                // A generic union emitted with a face is read with the
+                // face's variance. One emitted without is an invariant
+                // class, which is what the runtime will hold its values as.
+                if let variances = _read_union_face(dotnet_type, `union) then
+                    `union.declared_union_variances = variances
+                elif arguments.count > 0 /\ IoC.CONTAINER.instance.build_flags.union_variance then
+                    `union.declared_union_variances = [Types.TypeVariance.INVARIANT for _ in 0..arguments.count]
+                fi
+
+                result = `union
             elif dotnet_type.is_class /\ has_variant_attribute(dotnet_type) then
                 result = Symbols.VARIANT(Source.LOCATION.reflected, Source.LOCATION.reflected, owner, ghul_type_name, arguments, owner)
                 result.mark_overrides_resolved()
@@ -363,6 +374,13 @@ namespace Semantic.DotNet is
             let nullable_by_key = _type_source.interface_nullability_bytes(type)
 
             for i in type.get_interfaces() do
+                // A union's or variant's face, and a union's one-way
+                // equality, are how the back end holds and compares its
+                // values, not traits it implements.
+                if i.is_interface /\ UNION_FACE_TYPES.is_face_name(i.name) then
+                    continue
+                fi
+
                 let mapped mut = _type_mapper.get_type(i)
 
                 let bytes: LIST[int] mut
@@ -446,6 +464,13 @@ namespace Semantic.DotNet is
             let methods = LIST()
 
             for p in type.get_properties() do
+                // A union's own property is imported as the injected member
+                // its static getter is marked as; the instance getter its
+                // row names is there for reflection.
+                if let getter = p.get_get_method() /\ getter.name.ends_with("$instance") /\ has_union_attribute(type) then
+                    continue
+                fi
+
                 add_property(result, type, properties, indexers, indexer_accessors, p)
             od
 
@@ -1754,6 +1779,35 @@ namespace Semantic.DotNet is
             return null
         si
 
+        // Finds the face a generic union or variant was emitted with: the
+        // interface it implements named after it with a `$` ahead of the
+        // arity. Records the face on `symbol` and returns the face's
+        // variances, or returns null where there is none.
+        _read_union_face(dotnet_type: TYPE, symbol: Symbols.Classy) -> Types.TypeVariance[]? is
+            if !dotnet_type.is_generic_type then
+                return null
+            fi
+
+            let name = dotnet_type.name
+            let tick = name.index_of('`')
+            let face_name = if tick >= 0 then "{name.substring(0, tick)}${name.substring(tick)}" else "{name}$" fi
+
+            try
+                for `interface in dotnet_type.get_interfaces() do
+                    if `interface.name =~ face_name /\ `interface.`namespace =~ dotnet_type.`namespace /\ `interface.is_generic_type then
+                        let definition = `interface.get_generic_type_definition()
+
+                        symbol.il_face_name = definition.full_name
+
+                        return [_type_mapper.map_type_argument_variance(a) for a in definition.get_generic_arguments()]
+                    fi
+                od
+            catch ex: Ghul.Exception
+            yrt
+
+            return null
+        si
+
         has_union_attribute(type: TYPE) -> bool is
             try
                 for attr in type.get_custom_attributes_data() do
@@ -2129,12 +2183,18 @@ namespace Semantic.DotNet is
                 let argument_names = LIST[string]()
                 let argument_types = LIST[Type]()
 
+                // A union's own member is a static of the union itself, whose
+                // signature names the union's type parameters: the types its
+                // import gave it are the ones the union's instantiations
+                // substitute.
+                let is_own_member = target.owner == owner /\ target.arguments.count == parameters.count
+
                 for i in 1..parameters.count do
                     argument_names.add(parameters[i].name ?? "")
-                    argument_types.add(_type_mapper.get_type(parameters[i].parameter_type))
+                    argument_types.add(if is_own_member then target.arguments[i] else _type_mapper.get_type(parameters[i].parameter_type) fi)
                 od
 
-                let return_type = _type_mapper.get_type(method.return_type)
+                let return_type = if is_own_member /\ target.return_type? then target.return_type else _type_mapper.get_type(method.return_type) fi
 
                 let property_prefix = "injected.property."
 
@@ -2328,6 +2388,8 @@ namespace Semantic.DotNet is
                 )
 
             variant_symbol.mark_overrides_resolved()
+
+            _read_union_face(variant_type, variant_symbol)
 
             if argument_variances.count > 0 then
                 variant_symbol.argument_variances = argument_variances
