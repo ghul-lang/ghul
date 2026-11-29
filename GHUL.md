@@ -1077,6 +1077,8 @@ let n2: Option[int] = Option.NONE[int];
 
 The compiler infers the type arguments of a unit variant from the context: the declared type of the variable, the parameter type of the argument, or the return type. It infers them in the same way as for the parenthesised constructor form. The explicit `[int]` is needed only when there is no context. The parenthesised form (`Color.RED()`, `Option.NONE()`) is also valid, and returns the same shared instance.
 
+A construction of a generic type that leaves out its type arguments is built at the type its context expects, when the type its own arguments give it does not convert to that type and its arguments convert to the expected type's parameters. The context is the declared type of a variable, a return type, the parameter type of an argument, or the field type of another construction the construction is an argument to. So `Option.SOME(Cat("tom"))` passed to a parameter of type `Option[Animal]` is built as an `Option.SOME[Animal]`. On its own it is an `Option.SOME[Cat]`, which does not convert to `Option[Animal]`. `Result.OK(Option.SOME(Shape.CIRCLE(1.0)))` returned as a `Result[Option[Shape], Failure]` builds the inner construction as an `Option.SOME[Shape]`. A generic class is built in the same way: `Box(Cat("rex"))` passed for a `Box[Animal]` is a `Box[Animal]`. Type arguments written on the construction are kept, so `Option.SOME[Cat](Cat("tom"))` is an `Option.SOME[Cat]` wherever it is written.
+
 To test which variant a union value holds, use `isa V(x)` or `if let v: V = x`. Both test the variant at run time. `if let` also declares `v` with the variant type, for use in the then-arm:
 
 ```ghul

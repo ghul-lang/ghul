@@ -313,6 +313,77 @@ namespace Syntax.Process is
             return result
         si
 
+        // The resolution of a construction at the type its slot expects,
+        // where the type its arguments resolved it at does not convert to
+        // that one, and null otherwise or where its arguments do not fit
+        // the slot's type either.
+        _construction_at_slot(
+            location: LOCATION,
+            function_group: Semantic.Symbols.FUNCTION_GROUP,
+            argument_types: Type[],
+            named_restrict: Semantic.Symbols.Function[]?,
+            resolved: Semantic.Symbols.Function,
+            constraint: Type?
+        ) -> Semantic.OVERLOAD_RESOLVE_RESULT? is
+            if !constraint? \/ !constraint.is_settled \/ constraint.is_wild \/ constraint.contains_inferred then
+                return null
+            fi
+
+            let built = _constructed_type(resolved)
+
+            if !built? \/ !built.is_settled \/ constraint.is_assignable_from(built) then
+                return null
+            fi
+
+            let search = if named_restrict? then named_restrict else function_group.functions fi
+            let at_slot = _constructor_constraint_retry.try_specialise_candidates(location, search, constraint.as_non_optional())
+
+            if !at_slot? then
+                return null
+            fi
+
+            let fitting = at_slot |> filter(f => _accepts_arguments(f, argument_types)) |> list()
+
+            if fitting.count != 1 then
+                return null
+            fi
+
+            let rebuilt = _constructed_type(fitting[0])
+
+            if !rebuilt? \/ !constraint.is_assignable_from(rebuilt) then
+                return null
+            fi
+
+            return _overload_resolver.resolve(location, function_group, argument_types, false, true, true, fitting)
+        si
+
+        // Whether every argument converts to the formal it fills.
+        _accepts_arguments(candidate: Semantic.Symbols.Function, argument_types: Type[]) -> bool =>
+            candidate.arguments.count == argument_types.count /\
+            candidate.arguments |> zip(argument_types) |> all(((formal, actual)) => formal.is_settled /\ formal.is_assignable_from(actual))
+
+        // The type a constructor builds.
+        _constructed_type(constructor: Semantic.Symbols.Function) -> Type? =>
+            if let owner: Semantic.Symbols.Symbol = constructor.owner then owner.type else null fi
+
+        // Gives each construction argument the formal it fills, where the
+        // one candidate taking as many arguments as there are is known, as
+        // _type_sequence_arguments_from_formals does, and answers whether
+        // any was given one.
+        _type_construction_arguments_from_candidates(
+            candidates: Semantic.Symbols.Function[],
+            argument_expressions: Trees.Expressions.LIST,
+            argument_types: Type[]
+        ) -> bool is
+            let matching = candidates |> filter(f => f.arguments.count == argument_types.count) |> list()
+
+            if matching.count != 1 then
+                return false
+            fi
+
+            return _type_sequence_arguments_from_formals(matching[0], argument_expressions.expressions, argument_types)
+        si
+
         // Find the single arity- and instance-matching candidate in a
         // function group, or null if there are zero or multiple. Used
         // by `visit_call`'s constraint-push retry: when the first
@@ -853,6 +924,15 @@ namespace Syntax.Process is
             // overload resolution and is checked post-resolution.
             let was_generic_on_entry = isa Semantic.Types.GENERIC(type)
 
+            if let call: Trees.Expressions.CALL = cache_key then
+                call.inferred_construction =
+                    if Semantic.CALL_ARGUMENT_WAIT.is_inferred_construction(type) then
+                        cast Semantic.Symbols.Classy?(type.symbol)
+                    else
+                        null
+                    fi
+            fi
+
             let named_or_null = cast Semantic.Types.NAMED?(type)
 
             // A callee whose type could not be settled was reported where
@@ -1008,6 +1088,27 @@ namespace Syntax.Process is
                     _logger.speculate()
 
                     overload_result = _overload_resolver.resolve(location, function_group, argument_types, false, true, true, pre_specialised)
+
+                    // A construction argument built at a type that does not
+                    // convert to its formal here is built at the formal on
+                    // the next walk, as it is where a call takes it.
+                    if
+                        !overload_result? /\
+                        _type_construction_arguments_from_candidates(pre_specialised, argument_expressions, argument_types)
+                    then
+                        return (cast Value(Load.SYMBOL(null, function_group)), _unresolved_construction(cache_key, location, type, argument_types))
+                    fi
+                fi
+            fi
+
+            // A construction its own arguments resolve at a type that does
+            // not convert to the one its slot expects is built at the slot's
+            // type instead, where its arguments convert to that:
+            // `Option.SOME(Cat("tom"))` where an `Option[Animal]` is
+            // expected is an `Option.SOME[Animal]`.
+            if !was_generic_on_entry then
+                if let resolved = overload_result, at_slot = _construction_at_slot(location, function_group, argument_types, named_restrict, resolved.function, constraint) then
+                    overload_result = at_slot
                 fi
             fi
 
@@ -1869,10 +1970,58 @@ namespace Syntax.Process is
 
                         deferred = true
                     fi
+                elif let construction: Trees.Expressions.CALL = argument_expressions[index] then
+                    if let formal = _construction_argument_formal(construction, candidate.arguments[index], argument_types[index]) then
+                        if let construction.expected_type? /\ expected_type.is_equivalent_to(formal) then
+                            continue
+                        fi
+
+                        construction.set_expected_type(formal, "{{0}} is not assignable to {{1}}")
+
+                        Semantic.OBLIGATIONS.defer("construction_argument", formal, construction.location)
+
+                        deferred = true
+                    fi
                 fi
             od
 
             return deferred
+        si
+
+        // The type a construction argument is to be built at in place of
+        // the one its own arguments gave it, or null where it needs no
+        // other: the formal it fills, where the construction names its
+        // class without type arguments, the class is the formal's class or
+        // derives from it, and the construction as built does not convert
+        // to the formal. `Option.SOME(Cat("tom"))` passed for an
+        // `Option[Animal]` is then built as an `Option.SOME[Animal]`, as it
+        // is where the same construction is returned or assigned.
+        _construction_argument_formal(
+            construction: Trees.Expressions.CALL,
+            formal: Type?,
+            actual: Type?
+        ) -> Type? is
+            let classy = construction.inferred_construction
+
+            if !classy? \/ !formal? \/ !actual? then
+                return null
+            fi
+
+            if !formal.is_settled \/ formal.is_wild \/ formal.contains_function_generic_argument then
+                return null
+            fi
+
+            if actual.is_wild \/ formal.is_assignable_from(actual) then
+                return null
+            fi
+
+            let target = formal.as_non_optional()
+
+            if !classy.find_ancestor(target)? then
+                return null
+            fi
+
+            return formal
         si
 
         // An array literal argument can hold an element whose type is still
