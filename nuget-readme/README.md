@@ -21,7 +21,7 @@ The compiler builds for three targets: .NET 10, WebAssembly and native executabl
 - **WebAssembly** builds a WasmGC module and a JavaScript loader. It runs under Node.js, or in a browser that supports WasmGC. It is built with the `ghul` command-line tool from the [ghul-cli](https://github.com/ghul-lang/ghul-cli) repository, from a `ghul-project.json` manifest, and needs no .NET SDK to build or run on Linux x64 and arm64.
 - **Native** builds a statically linked executable for Linux on x64 or arm64, linked with `ghul-llvm`. It is built with `ghul` and needs no .NET SDK or C compiler.
 
-The WebAssembly and native targets use ghūl's own library, [ghul-runtime](https://github.com/ghul-lang/ghul-runtime), in place of the .NET libraries. It is enough to build the compiler itself and to run most of the Rosetta Code solutions, and it doesn't have everything: there are no regular expressions, no HTTP or sockets, no culture-aware formatting, and no `decimal`, and a program can't call a library that already exists. Native programs can call C with `@extern`. See [WebAssembly](https://ghul.dev/webassembly.html) and [native executables](https://ghul.dev/native.html) for what each supports.
+The WebAssembly and native targets use ghūl's own library, [ghul-runtime](https://github.com/ghul-lang/ghul-runtime), in place of the .NET libraries. The compiler builds itself with it, and most of the Rosetta Code solutions run on it. See [WebAssembly](https://ghul.dev/webassembly.html) and [native executables](https://ghul.dev/native.html) for what each target compiles, and [the runtime library](https://ghul.dev/runtime-library.html) for what the library declares.
 
 ## Prerequisites
 
@@ -38,10 +38,6 @@ If you initialize your project using one of the [ghūl .NET project templates](h
 ### Clone the ghūl GitHub repository template
 
 If you create a new GitHub repo from the [ghūl repository template](https://github.com/ghul-lang/ghul-repository-template), then the compiler will be pre-configured as a local .NET tool in your project folder - run `dotnet tool restore` to restore it.
-
-### Use the ghūl development container image
-
-The compiler is pre-installed globally in the [ghūl development container](https://github.com/users/degory/packages/container/package/ghul%2Fdevcontainer)
 
 ### Install the compiler as a local or global .NET tool
 
