@@ -1,0 +1,244 @@
+namespace IR.Program.UnitTests is
+    use Collections.LIST
+    use Collections.MAP
+
+    use Source.LOCATION
+
+    use Semantic.Symbols.CLASS
+    use Semantic.Symbols.Classy
+    use Semantic.Symbols.Function
+    use Semantic.Symbols.INSTANCE_METHOD
+    use Semantic.Symbols.STRUCT
+    use Semantic.Symbols.Symbol
+    use Semantic.Symbols.UNION
+    use Semantic.Symbols.VARIANT
+
+    use Semantic.Types.Type
+    use Semantic.Types.TypeVariance
+
+    use Assertions
+
+    // Pins which instantiations of a union or variant UNION_VARIANCE lets
+    // a value be used as, and that a call through one instantiation's
+    // vtable slot finds the body of another that converts to it.
+    class UNION_VARIANCE_TESTS is
+        _object: CLASS
+        _animal: CLASS
+        _cat: CLASS
+        _point: STRUCT
+        _holder: CLASS
+        _holder_t: Symbol
+        _box: UNION
+        _box_t: Symbol
+        _full: VARIANT
+        _full_t: Symbol
+        _box_speak: INSTANCE_METHOD
+        _full_speak: INSTANCE_METHOD
+        _methods: MAP[Classy, LIST[Function]]
+
+        init() is
+            _object = declare("object")
+            _object.mark_is_object()
+
+            _animal = declare("animal")
+            _animal.add_ancestor(_object.type!)
+
+            _cat = declare("cat")
+            _cat.add_ancestor(_animal.type!)
+
+            _point = STRUCT(loc(), loc(), Semantic.BLOCK_SCOPE(), "point", LIST[string](), Semantic.BLOCK_SCOPE())
+
+            _holder = CLASS(loc(), loc(), Semantic.BLOCK_SCOPE(), "holder", LIST(["T"]), Semantic.BLOCK_SCOPE())
+            _holder_t = _holder.declare_type(loc(), "T", 0, null)
+            _holder.add_ancestor(_object.type!)
+
+            _box = UNION(loc(), loc(), Semantic.BLOCK_SCOPE(), "box", LIST(["T"]), Semantic.BLOCK_SCOPE())
+            _box_t = _box.declare_type(loc(), "T", 0, null)
+            _box.add_ancestor(_object.type!)
+
+            _full = VARIANT(loc(), loc(), _box, "FULL", LIST(["T"]), _box)
+            _full_t = _full.declare_type(loc(), "T", 0, null)
+            _full.add_ancestor(Semantic.Types.GENERIC(loc(), _box, [_full_t.type!]))
+            _box.add_member(_full)
+
+            _box_speak = INSTANCE_METHOD(loc(), loc(), _box, "speak", Semantic.BLOCK_SCOPE())
+            _full_speak = INSTANCE_METHOD(loc(), loc(), _full, "speak", Semantic.BLOCK_SCOPE())
+
+            _full_speak.add_overridee(_box_speak)
+            _box_speak.add_overrider(_full_speak)
+
+            _methods = MAP[Classy, LIST[Function]]()
+            _methods[_object] = LIST[Function]()
+            _methods[_box] = LIST[Function]([_box_speak])
+            _methods[_full] = LIST[Function]([_full_speak])
+        si
+
+        loc() -> LOCATION => LOCATION("test.ghul", 1, 1, 1, 1)
+
+        declare(name: string) -> CLASS =>
+            CLASS(loc(), loc(), Semantic.BLOCK_SCOPE(), name, LIST[string](), Semantic.BLOCK_SCOPE())
+
+        // Runs `body` with `--union-variance` set, restoring it after.
+        with_union_variance(body: () -> void) is
+            let flags = IoC.CONTAINER.instance.build_flags
+            let was = flags.union_variance
+
+            flags.union_variance = true
+
+            try
+                body()
+            finally
+                flags.union_variance = was
+            yrt
+        si
+
+        at(target: STUB_DISPATCH_TARGET, definition: Classy, parameter: Symbol, argument: Type) -> CLASS_INSTANCE is
+            let map = MAP[Symbol, Type]()
+
+            map[parameter] = argument
+
+            return target.classes.class_of(definition, map)!
+        si
+
+        box_at(target: STUB_DISPATCH_TARGET, argument: Type) -> CLASS_INSTANCE => at(target, _box, _box_t, argument)
+
+        full_at(target: STUB_DISPATCH_TARGET, argument: Type) -> CLASS_INSTANCE => at(target, _full, _full_t, argument)
+
+        target() -> STUB_DISPATCH_TARGET => STUB_DISPATCH_TARGET(_object, _methods)
+
+        declare_variance(variance: TypeVariance) is
+            _box.declared_union_variances = [variance]
+        si
+
+        @test()
+        converts__covariant_parameter__widens_to_the_wider_argument_only() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+
+            with_union_variance(() is
+                is_true(UNION_VARIANCE.converts(box_at(t, _cat.type!), box_at(t, _animal.type!)))
+                is_false(UNION_VARIANCE.converts(box_at(t, _animal.type!), box_at(t, _cat.type!)))
+            si)
+        si
+
+        @test()
+        converts__contravariant_parameter__widens_to_the_narrower_argument_only() is
+            declare_variance(TypeVariance.CONTRAVARIANT)
+            let t = target()
+
+            with_union_variance(() is
+                is_true(UNION_VARIANCE.converts(box_at(t, _animal.type!), box_at(t, _cat.type!)))
+                is_false(UNION_VARIANCE.converts(box_at(t, _cat.type!), box_at(t, _animal.type!)))
+            si)
+        si
+
+        @test()
+        converts__invariant_parameter__converts_only_to_itself() is
+            declare_variance(TypeVariance.INVARIANT)
+            let t = target()
+
+            with_union_variance(() is
+                is_false(UNION_VARIANCE.converts(box_at(t, _cat.type!), box_at(t, _animal.type!)))
+                is_false(UNION_VARIANCE.converts(box_at(t, _animal.type!), box_at(t, _cat.type!)))
+                is_true(UNION_VARIANCE.converts(box_at(t, _cat.type!), box_at(t, _cat.type!)))
+            si)
+        si
+
+        @test()
+        converts__value_type_argument__does_not_convert() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+
+            with_union_variance(() is
+                is_false(UNION_VARIANCE.converts(box_at(t, _point.type!), box_at(t, _object.type!)))
+            si)
+        si
+
+        @test()
+        converts__variant__takes_its_union_s_variance() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+
+            with_union_variance(() is
+                is_true(UNION_VARIANCE.converts(full_at(t, _cat.type!), full_at(t, _animal.type!)))
+                is_false(UNION_VARIANCE.converts(full_at(t, _animal.type!), full_at(t, _cat.type!)))
+            si)
+        si
+
+        @test()
+        converts__generic_class_that_is_not_a_union__does_not_convert() is
+            let t = target()
+
+            with_union_variance(() is
+                is_false(UNION_VARIANCE.converts(at(t, _holder, _holder_t, _cat.type!), at(t, _holder, _holder_t, _animal.type!)))
+            si)
+        si
+
+        @test()
+        converts__without_the_flag__converts_only_to_itself() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+            let cats = box_at(t, _cat.type!)
+
+            is_false(UNION_VARIANCE.converts(cats, box_at(t, _animal.type!)))
+            is_true(UNION_VARIANCE.converts(cats, cats))
+        si
+
+        @test()
+        variance_closed__lists_the_other_instantiations_that_convert() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+            let animals = box_at(t, _animal.type!)
+            let cats = box_at(t, _cat.type!)
+            let full_cats = full_at(t, _cat.type!)
+
+            with_union_variance(() is
+                let closed = UNION_VARIANCE.variance_closed(animals, [animals, cats, full_cats])
+
+                are_equal(1, closed.count)
+                is_true(closed[0] == cats)
+            si)
+        si
+
+        // Plans the root, both boxes and both variants, parents first.
+        planned(t: STUB_DISPATCH_TARGET) -> DISPATCH_PLAN is
+            let ordered = LIST[CLASS_INSTANCE]([t.root!, box_at(t, _animal.type!), box_at(t, _cat.type!), full_at(t, _animal.type!), full_at(t, _cat.type!)])
+
+            t.classes.number()
+
+            let plan = DISPATCH_PLAN(t)
+
+            plan.plan_slots(ordered)
+
+            return plan
+        si
+
+        @test()
+        slot_implementation__variant_that_converts__answers_the_wide_instantiation_s_slot() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+
+            with_union_variance(() is
+                let plan = planned(t)
+                let wide = box_at(t, _animal.type!)
+                let slot = plan.slot_of(FUNCTION_INSTANCE(_box_speak, wide.type_map))!
+
+                let found = plan.slot_implementation(slot, full_at(t, _cat.type!))!
+
+                is_true(found.definition == _full_speak)
+                is_false(plan.slot_implementation(plan.slot_of(FUNCTION_INSTANCE(_box_speak, box_at(t, _cat.type!).type_map))!, full_at(t, _animal.type!))?)
+            si)
+        si
+
+        @test()
+        slot_implementation__without_the_flag__answers_only_its_own_instantiation_s_slot() is
+            declare_variance(TypeVariance.COVARIANT)
+            let t = target()
+            let plan = planned(t)
+            let slot = plan.slot_of(FUNCTION_INSTANCE(_box_speak, box_at(t, _animal.type!).type_map))!
+
+            is_false(plan.slot_implementation(slot, full_at(t, _cat.type!))?)
+            is_true(plan.slot_implementation(slot, full_at(t, _animal.type!))!.definition == _full_speak)
+        si
+    si
+si
