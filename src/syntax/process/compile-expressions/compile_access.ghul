@@ -30,6 +30,7 @@ namespace Syntax.Process is
         _overload_resolver: Semantic.OVERLOAD_RESOLVER
         _function_caller: Semantic.FUNCTION_CALLER
         _unit_variant_constructor: Semantic.UNIT_VARIANT_CONSTRUCTOR
+        _type_arg_placeholder_registry: Semantic.TYPE_ARG_PLACEHOLDER_REGISTRY
         _flow: NARROWING_FLOW
         _condition_analyzer: CONDITION_ANALYZER
         _build_flags: Compiler.GLOBAL_BUILD_FLAGS
@@ -52,6 +53,7 @@ namespace Syntax.Process is
             overload_resolver: Semantic.OVERLOAD_RESOLVER,
             function_caller: Semantic.FUNCTION_CALLER,
             unit_variant_constructor: Semantic.UNIT_VARIANT_CONSTRUCTOR,
+            type_arg_placeholder_registry: Semantic.TYPE_ARG_PLACEHOLDER_REGISTRY,
             flow: NARROWING_FLOW,
             condition_analyzer: CONDITION_ANALYZER,
             build_flags: Compiler.GLOBAL_BUILD_FLAGS,
@@ -67,6 +69,7 @@ namespace Syntax.Process is
             _overload_resolver = overload_resolver
             _function_caller = function_caller
             _unit_variant_constructor = unit_variant_constructor
+            _type_arg_placeholder_registry = type_arg_placeholder_registry
             _flow = flow
             _unreturnable_unwraps = Collections.LIST[Trees.Expressions.UNWRAP]()
             _condition_analyzer = condition_analyzer
@@ -1464,7 +1467,7 @@ namespace Syntax.Process is
                     // to that variant), with single-field projection
                     // so the canonical "unwrap to the sole field"
                     // rule is preserved.
-                    let (propagation, unreturnable) = _build_unwrap_propagation(unwrap.location, unwrap_left_value, classy, default_variant)
+                    let (propagation, unreturnable) = _build_unwrap_propagation(unwrap, unwrap_left_value, classy, default_variant)
 
                     unwrap.propagation = propagation
                     unwrap.unreturnable_error = unreturnable
@@ -1890,20 +1893,35 @@ namespace Syntax.Process is
         // at the return type, so each must be assignable to that variant's
         // field there, and one that is not is reported.
         _build_unwrap_propagation(
-            location: LOCATION,
+            unwrap: Trees.Expressions.UNWRAP,
             operand: Value,
             classy: Semantic.Symbols.Classy,
             default_variant: Semantic.Symbols.VARIANT
         ) -> (propagation: Syntax.Process.UNWRAP_PROPAGATION?, unreturnable: string?) is
+            let location = unwrap.location
             let operand_type = operand.type!
 
             if classy.is_variant \/ operand_type.is_optional then
                 return (null, null)
             fi
 
-            let returned_type = _propagation_return_type()
+            let returned_type mut = _propagation_return_type()
+            let pending: Semantic.Symbols.Variable? mut = null
 
-            if !returned_type? \/ _condition_analyzer.get_classy_for_narrowing(returned_type) != classy then
+            if !returned_type? then
+                if let inferred = _inferred_propagation_target(classy) then
+                    if let joined = inferred.joined_elsewhere then
+                        use IoC.CONTAINER.instance.name_display.qualifying_alike(operand_type, joined)
+
+                        return (null, "cannot return the error of this '{operand_type}': the function's returns join at '{joined}', not at a '{classy.name}'")
+                    fi
+
+                    returned_type = inferred.returned
+                    pending = inferred.pending
+                fi
+            fi
+
+            if !pending? /\ (!returned_type? \/ _condition_analyzer.get_classy_for_narrowing(returned_type) != classy) then
                 return (null, null)
             fi
 
@@ -1941,6 +1959,14 @@ namespace Syntax.Process is
             if errors.count == 0 then
                 return (null, null)
             fi
+
+            if let origin = pending then
+                _join_propagated_errors(unwrap, origin, errors)
+
+                return (null, null)
+            fi
+
+            assert returned_type? else "a propagating unwrap has no return type"
 
             let failures = Collections.LIST[Syntax.Process.UNWRAP_PROPAGATED_FAILURE]()
             let bool_type = _innate_symbol_lookup.get_bool_type()
@@ -2025,6 +2051,120 @@ namespace Syntax.Process is
             fi
 
             return declared
+        si
+
+        // Where the enclosing function's return type is inferred, a failed
+        // `!` returns its error when another of the function's returns is
+        // of the operand's union, or a literal's slot expects that union. Once the
+        // return has settled at that union the error is returned at it;
+        // until then the origin the returns join is given back as pending,
+        // for each error to join it. Where the returns settled at something
+        // other than the union, the error did not join them, and that type
+        // is given back. Null where the `!` throws.
+        _inferred_propagation_target(expected_union: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, joined_elsewhere: Type?)? is
+            let function = _symbol_table.current_function
+
+            if
+                !function? \/
+                function.is_top_level_entry \/
+                Semantic.Symbols.state_machine_for(function)? \/
+                Semantic.Symbols.async_state_machine_for(function)?
+            then
+                return null
+            fi
+
+            // A literal's return is settled afresh by each walk of its body,
+            // so a literal returns its error only where its slot expects
+            // the union, and its return settles there.
+            if function.is_closure then
+                if
+                    let slot = function.slot_return_type /\
+                    function.return_type_was_inferred /\
+                    slot.is_settled /\
+                    _condition_analyzer.get_classy_for_narrowing(slot) == expected_union
+                then
+                    function.propagates_at = slot
+
+                    // A return before this one may already have settled
+                    // the literal's return at a variant.
+                    if let settled = function.return_type /\ settled.is_settled /\ !settled.is_inferred then
+                        function.set_return_type(function.widen_to_propagated(settled))
+                    fi
+
+                    return (slot, null, null)
+                fi
+
+                return null
+            fi
+
+            let origin = function.inferred_return_origin
+
+            if !origin? then
+                return null
+            fi
+
+            let returns_the_union = origin.lower_bounds |> any(bound => _is_of_union(bound, expected_union))
+
+            if !returns_the_union then
+                return null
+            fi
+
+            if let settled = origin.try_get_inferred_type() /\ settled.is_settled then
+                if _condition_analyzer.get_classy_for_narrowing(settled) == expected_union then
+                    return (settled, null, null)
+                fi
+
+                return (null, null, settled)
+            fi
+
+            return (null, origin, null)
+        si
+
+        _is_of_union(type: Type?, expected_union: Semantic.Symbols.Classy) -> bool is
+            let classy = _condition_analyzer.get_classy_for_narrowing(type)
+
+            if !classy? then
+                return false
+            fi
+
+            return classy == expected_union \/ (classy.is_variant /\ expected_union.closed_alternatives |> any(alternative => alternative == classy))
+        si
+
+        // Each error a failed `!` can return joins the inferred return as
+        // a written `return Variant(error)` would: the variant constructed
+        // from the error, with any type argument the error leaves open
+        // standing as a phantom the other returns settle.
+        _join_propagated_errors(
+            unwrap: Trees.Expressions.UNWRAP,
+            origin: Semantic.Symbols.Variable,
+            errors: Collections.LIST[(variant: Semantic.Symbols.VARIANT, field_name: string, error_type: Type)]
+        ) is
+            let location = unwrap.location
+
+            for error in errors do
+                let group = cast Semantic.Symbols.FUNCTION_GROUP?(error.variant.find_member("init"))
+
+                if !group? then
+                    continue
+                fi
+
+                let result =
+                    _overload_resolver.resolve_construction(
+                        location,
+                        group,
+                        Collections.LIST[Type]([error.error_type]),
+                        null,
+                        owner => _type_arg_placeholder_registry.get_or_create(unwrap, location, owner)
+                    )
+
+                if let chosen = result, owner: Semantic.Symbols.GENERIC = chosen.function.owner then
+                    _type_arg_placeholder_registry.settle_bound_slots(unwrap, location, owner)
+
+                    let _ = Semantic.INFERENCE_TRACE.add_lower_bound("unwrap.propagate", origin, owner.type)
+                fi
+            od
+
+            Semantic.OBLIGATIONS.defer(Semantic.OBLIGATIONS.PROPAGATED_ERROR, Semantic.Types.INFERRED_VARIABLE_TYPE(origin), location)
         si
 
         // Reports each unwrap whose error does not fit its function's return
