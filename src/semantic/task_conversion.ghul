@@ -17,13 +17,11 @@ namespace Semantic is
     //   `completes_without_machine`  — a machine-less body returning this completes at fall-through
     //   `builder_completion_for`     — the task-like whose builder that completion drives
     //
-    // Conversion attempts:
-    //   `try_wrap_value_as_task_expression` — wrap bare-T expression as Concurrency.Future.from_result(orig)
-    //   `try_wrap_value_as_task_return`     — same, but applied to a RETURN statement's expression
+    // Conversion:
+    //   `try_wrap_value_as_task`            — a bare-T value as a call to Concurrency.Future.from_result[T]
     //
     // AST builders (static — also callable from parser paths):
     //   `build_completed_task_expression`   — `Concurrency.Future.completed_task` (void async terminator)
-    //   `build_from_result_expression`      — `Concurrency.Future.from_result(arg)`
     //
     // See `docs/claude/let-await-task-conversion.md` for the rule
     // table — when each conversion fires and what shape it produces.
@@ -173,67 +171,38 @@ namespace Semantic is
             return constructed.arguments[0]
         si
 
-        // Attempt to wrap `orig` as `Concurrency.Future.from_result(orig)`.
-        // Fires when `target_type` is a constructed `Task[T]` AND T
-        // is assignable from `orig`'s type. The synthesised wrap
-        // call is walked via `visitor` so its value/type fields get
-        // populated before being returned. Returns the wrap
-        // expression on success; null otherwise (target not Task[?],
-        // element type mismatch, or post-walk resolution failure).
-        try_wrap_value_as_task_expression(
-            orig: Trees.Expressions.Expression?,
-            target_type: Type,
-            visitor: Syntax.Visitor
-        ) -> Trees.Expressions.Expression? is
-            if !orig? then
-                return null
-            fi
-
-            let value = orig.value
-
-            if !value? \/ !value.type? then
+        // `value` as a completed `Concurrency.Future[T]`: a call to
+        // `Concurrency.Future.from_result[T](value)`, where `target_type`
+        // is that Future and `value` is assignable to its `T`. The call is
+        // a value, so the expression `value` came from stays as written.
+        // Null where `target_type` is not a constructed Future, or `value`
+        // does not fit its `T` or has a type still being inferred.
+        try_wrap_value_as_task(location: LOCATION, value: IR.Values.Value?, target_type: Type) -> IR.Values.Value? is
+            if !value? \/ !value.type? \/ !value.type.is_settled then
                 return null
             fi
 
             let element_type = try_get_task_element_type(target_type)
 
-            if !element_type? then
+            if !element_type? \/ !element_type.is_assignable_from(value.type!) then
                 return null
             fi
 
-            if !element_type.is_assignable_from(value.type!) then
+            let from_result =
+                KNOWN_MEMBERS.find(
+                    _innate_symbol_lookup.get_void_task_type(),
+                    "from_result",
+                    KNOWN_SIGNATURE(Collections.LIST[Type?]([null]: Type?), false)
+                )
+
+            if !from_result? then
                 return null
             fi
 
-            let wrap_call = build_from_result_expression(orig.location, orig)
-
-            wrap_call.walk(visitor)
-
-            let wrap_value = wrap_call.value
-
-            if !wrap_value? \/ !wrap_value.type? \/ !target_type.is_assignable_from(wrap_value.type) then
-                return null
-            fi
-
-            return wrap_call
-        si
-
-        // Convenience: attempt the wrap and mutate `r.expression` in
-        // place. Returns true on success.
-        try_wrap_value_as_task_return(
-            r: Trees.Statements.RETURN,
-            target_type: Type,
-            visitor: Syntax.Visitor
-        ) -> bool is
-            let wrapped = try_wrap_value_as_task_expression(r.expression, target_type, visitor)
-
-            if !wrapped? then
-                return false
-            fi
-
-            r.expression = wrapped
-
-            return true
+            return
+                from_result
+                    .specialize([element_type])
+                    .call(location, null, [value], target_type, IoC.CONTAINER.instance.function_caller)
         si
 
         // `Concurrency.Future.completed_task` member-access AST. Used as the
@@ -257,33 +226,6 @@ namespace Semantic is
                 Trees.Expressions.MEMBER(loc, task_member, Trees.Identifiers.Identifier(internal_loc, "completed_task"), loc)
 
             return completed_member
-        si
-
-        // `Concurrency.Future.from_result(arg)` member-access + call AST.
-        // Used internally by `try_wrap_value_as_task_expression`; also
-        // exposed so paths that synthesise the wrap without going
-        // through the assignability check (rare) can share the same
-        // builder shape and hover-suppression conventions.
-        build_from_result_expression(
-            loc: LOCATION,
-            arg: Trees.Expressions.Expression
-        ) -> Trees.Expressions.Expression static is
-            let internal_loc = LOCATION.internal
-
-            let concurrency_id =
-                Trees.Expressions.IDENTIFIER(loc, Trees.Identifiers.Identifier(internal_loc, "Concurrency"))
-            let task_member =
-                Trees.Expressions.MEMBER(loc, concurrency_id, Trees.Identifiers.Identifier(internal_loc, "Future"), loc)
-            let from_result_member =
-                Trees.Expressions.MEMBER(loc, task_member, Trees.Identifiers.Identifier(internal_loc, "from_result"), loc)
-
-            let wrap_args =
-                Trees.Expressions.LIST(
-                    loc,
-                    Collections.LIST[Trees.Expressions.Expression]([arg]: Trees.Expressions.Expression)
-                )
-
-            return Trees.Expressions.CALL(loc, from_result_member, wrap_args)
         si
     si
 si

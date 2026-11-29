@@ -672,7 +672,7 @@ namespace Syntax.Process is
             let pack_marker = expression.expression.compile_expressions_state.pack_marker
             let pack_slot = expression.expression.compile_expressions_state.pack_slot
 
-            expression.expression.set_expected_type(function.return_type, "cannot return value of type {{0}} where {{1}} expected")
+            expression.expression.set_expected_type(_bindings.return_expected_type(function, expression.expression), "cannot return value of type {{0}} where {{1}} expected")
 
             if pack_marker > 0 then
                 // A literal is compiled to the shape the return has. Anything
@@ -798,11 +798,10 @@ namespace Syntax.Process is
                 fi
             elif function.return_type!.is_inferred then
                 if Value.check_is_consumable_allow_void(_logger, expression.expression.location, value) then
-                    // Body contains let-await → wrap the bare-T body
-                    // expression as `Concurrency.Future.from_result(expr)` and
-                    // settle the inferred return as Task[T]. Values
-                    // already typed Task[?] are pinned as-is.
-                    // Mirrors the wrap in visit_return.
+                    // Body contains let-await → complete a Future with
+                    // the bare-T body value and settle the inferred
+                    // return as Task[T]. Values already typed Task[?]
+                    // are pinned as-is. Mirrors the wrap in visit_return.
                     let value_type: Semantic.Types.Type? mut = value.type!
 
                     if
@@ -837,12 +836,12 @@ namespace Syntax.Process is
                         else
                             let task_type = _innate_symbol_lookup.get_task_type(value_type)
 
-                            if task_type? then
-                                let wrapped = _bindings.task_conversion.try_wrap_value_as_task_expression(expression.expression, task_type, self)
-                                if wrapped? then
-                                    expression.expression = wrapped
-                                    value_type = expression.expression.value!.type
-                                fi
+                            if
+                                let target = task_type,
+                                wrapped = _bindings.task_conversion.try_wrap_value_as_task(expression.expression.location, expression.expression.value, target)
+                            then
+                                expression.expression.compile_expressions_state.value = wrapped
+                                value_type = wrapped.type
                             fi
                         fi
                     fi
@@ -918,13 +917,13 @@ namespace Syntax.Process is
             then
                 expression.expression.compile_expressions_state.value = widened
             elif !function.return_type!.is_assignable_from(value.type!) then
-                // Implicit T → TASK[T] widening at expression-body return
-                // position. Same mechanism as visit_return: synthesise
-                // Concurrency.Future.from_result(orig) and re-resolve.
-                let wrapped = _bindings.task_conversion.try_wrap_value_as_task_expression(expression.expression, function.return_type!, self)
-                if wrapped? then
-                    expression.expression = wrapped
+                // A T where a Future[T] is expected completes the Future
+                // with it, as a return does in visit_return.
+                if let wrapped = _bindings.task_conversion.try_wrap_value_as_task(expression.expression.location, expression.expression.value, function.return_type!) then
+                    expression.expression.compile_expressions_state.value = wrapped
                 else
+                    _bindings.expect_future_value(expression.expression, function.return_type!, value.type!)
+
                     use IoC.CONTAINER.instance.name_display.qualifying_alike(value.type, function.return_type)
                     _logger
                         .error(
@@ -1213,21 +1212,16 @@ namespace Syntax.Process is
                 return tail_type
             fi
 
-            let wrapped =
-                _bindings.task_conversion.try_wrap_value_as_task_expression(
-                    se.expression,
-                    task_type,
-                    self
-                )
+            let wrapped = _bindings.task_conversion.try_wrap_value_as_task(se.expression.location, se.expression.value, task_type)
 
             if !wrapped? then
                 return tail_type
             fi
 
-            se.expression = wrapped
-            tail.compile_expressions_state.value = wrapped.value!
+            se.expression.compile_expressions_state.value = wrapped
+            tail.compile_expressions_state.value = wrapped
 
-            return wrapped.value!.type
+            return wrapped.type
         si
 
         visit(list: Trees.Statements.LIST) is
