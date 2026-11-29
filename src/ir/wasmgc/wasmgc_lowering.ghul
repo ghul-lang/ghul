@@ -964,7 +964,9 @@ namespace IR.WasmGC is
                     _check_not_null(VALUE_TYPE.of_type_index(`field.type_index, true))
                 fi
 
-                _emit(TYPE_FIELD_INSTRUCTION(Opcode.STRUCT_GET, `field.type_index, `field.field_index))
+                for instruction in _registry.field_read(`field) do
+                    _emit(instruction)
+                od
 
                 if let (cell_type, value_field, held) = _registry.field_cell_of(`field.type_index, `field.field_index) then
                     if held? then
@@ -2428,7 +2430,7 @@ namespace IR.WasmGC is
                 let value = _temp(_registry.object_reference)
 
                 _emit(INDEX_INSTRUCTION(Opcode.LOCAL_TEE, value))
-                _check_array_store(array, storage.struct_index, value)
+                _check_array_store(array, storage.struct_index, value, _registry.widened_store_ids(_registry.array_element(type)))
                 _emit(INDEX_INSTRUCTION(Opcode.LOCAL_GET, value))
             fi
 
@@ -2472,7 +2474,9 @@ namespace IR.WasmGC is
         // Traps where the non-null `value` is not an instance of the
         // element class `array` records. An array of the root or of a trait
         // records none, and takes any value.
-        _check_array_store(array: int, struct_index: int, value: int) is
+        // Traps where the value is not an instance of the class the array
+        // was made for, nor of a class in `widened`.
+        _check_array_store(array: int, struct_index: int, value: int, widened: int[]) is
             _emit(Opcode.DROP)
 
             let descriptor_type = VALUE_TYPE.of_type_index(WASMGC_TYPE_REGISTRY.DESCRIPTOR_TYPE_INDEX, true)
@@ -2493,6 +2497,27 @@ namespace IR.WasmGC is
             check.add(INDEX_INSTRUCTION(Opcode.LOCAL_GET, id))
             check.add(SIMPLE_INSTRUCTION(Opcode.I32_SUB))
             check.add(SIMPLE_INSTRUCTION(Opcode.I32_GT_U))
+
+            // Under union variance an instantiation that converts to the
+            // element class is stored too.
+            if widened.count > 0 then
+                let value_id = _temp(VALUE_TYPE.of_numeric(NumericType.I32))
+
+                check.add(INDEX_INSTRUCTION(Opcode.LOCAL_GET, value))
+                check.add(TYPE_FIELD_INSTRUCTION(Opcode.STRUCT_GET, WASMGC_TYPE_REGISTRY.OBJECT_TYPE_INDEX, 0))
+                check.add(TYPE_FIELD_INSTRUCTION(Opcode.STRUCT_GET, WASMGC_TYPE_REGISTRY.DESCRIPTOR_TYPE_INDEX, WASMGC_TYPE_REGISTRY.DESCRIPTOR_CLASS_ID))
+                check.add(INDEX_INSTRUCTION(Opcode.LOCAL_SET, value_id))
+
+                for (low, high) in CLASS_ID_RANGES.of(widened) do
+                    check.add(INDEX_INSTRUCTION(Opcode.LOCAL_GET, value_id))
+                    check.add(I32_CONSTANT(low))
+                    check.add(SIMPLE_INSTRUCTION(Opcode.I32_SUB))
+                    check.add(I32_CONSTANT(high - low))
+                    check.add(SIMPLE_INSTRUCTION(Opcode.I32_GT_U))
+                    check.add(SIMPLE_INSTRUCTION(Opcode.I32_AND))
+                od
+            fi
+
             check.add(IF_INSTRUCTION(BLOCK_TYPE(), [SIMPLE_INSTRUCTION(Opcode.UNREACHABLE)]: INSTRUCTION, LIST[INSTRUCTION]()))
 
             _emit(INDEX_INSTRUCTION(Opcode.LOCAL_GET, array))
@@ -3291,6 +3316,12 @@ namespace IR.WasmGC is
                 return
             fi
 
+            if let shared = _shared_struct_target(value, _specialize(conversion.type)) then
+                _cast_to_trait(value, _registry.class_ids_within(shared), conversion.faults_on_failure)
+                _emit(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST_NULL, HEAP_TYPE.of_type_index(_registry.type_index(shared)!)))
+                return
+            fi
+
             let target = _registry.type_index(_specialize(conversion.type)) ?? _optional_box_index(conversion.type) ?? _closure_index_of(conversion.type)
 
             if !target? then
@@ -3488,6 +3519,10 @@ namespace IR.WasmGC is
                 gen(value)
 
                 _test_class_ids(_registry.array_class_ids(array))
+            elif let shared = _shared_struct_target(value, tested) then
+                gen(value)
+
+                _test_class_ids(_registry.class_ids_within(shared))
             elif let target = _registry.type_index(tested) then
                 gen(value)
 
@@ -3499,6 +3534,26 @@ namespace IR.WasmGC is
             else
                 _report("a type test against {test.isa_type}")
             fi
+        si
+
+        // The class a type test or cast against `tested` must tell apart by
+        // class number, or null where the struct type test answers it: a
+        // generic union or variant whose struct type other instantiations
+        // share. A test of a variant against a value of its own union's type
+        // is answered by the struct type, since the value can only be an
+        // instantiation of that variant the union's type holds.
+        _shared_struct_target(value: Value, tested: Type?) -> CLASS_INSTANCE? is
+            let target = _registry.class_of(tested)
+
+            if !target? \/ !_registry.shares_struct(target) then
+                return null
+            fi
+
+            if let from = _registry.class_of(_specialize(value.type)) /\ _registry.superclass_of(target) =~ from then
+                return null
+            fi
+
+            return target
         si
 
         // The numbers of the classes implementing `type`, where it is a
@@ -5290,6 +5345,14 @@ namespace IR.WasmGC is
             _emit(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST, HEAP_TYPE.of_type_index(vtable_type)))
             _emit(TYPE_FIELD_INSTRUCTION(Opcode.STRUCT_GET, vtable_type, slot.index))
             _emit(TYPE_INSTRUCTION(Opcode.CALL_REF, slot.signature))
+
+            // A slot shared between instantiations of a generic union
+            // answers a reference as the root.
+            if dispatch.is_erased_signature(slot.signature) then
+                if let result = _value_type(_instance_of(function).specialize(function.return_type))?.heap_type() /\ !result.matches(_registry.object_reference.heap_type()!) then
+                    _emit(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST_NULL, result))
+                fi
+            fi
         si
 
         // Writes a value for display through the displayer its descriptor

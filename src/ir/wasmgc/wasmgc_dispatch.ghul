@@ -50,6 +50,13 @@ namespace IR.WasmGC is
 
         _vtable_types: MAP[CLASS_INSTANCE, int]
 
+        // The instantiations of a generic union or variant that share a
+        // struct type share their slots' signatures too, which hold every
+        // reference parameter and result as the root, so a widened value's
+        // vtable is the one its static type reads.
+        _shared_signatures: MAP[(owner: CLASS_INSTANCE, method: Function), int]
+        _erased_signatures: SET[int]
+
         _types: LIST[SUB_TYPE]
         _next_type: int
 
@@ -75,6 +82,8 @@ namespace IR.WasmGC is
             _plan = DISPATCH_PLAN(self)
 
             _vtable_types = MAP[CLASS_INSTANCE, int]()
+            _shared_signatures = MAP[(owner: CLASS_INSTANCE, method: Function), int]()
+            _erased_signatures = SET[int]()
 
             _types = LIST[SUB_TYPE]()
 
@@ -123,11 +132,37 @@ namespace IR.WasmGC is
         is_bigint(type: CLASS_INSTANCE) -> bool => _registry.is_bigint(type)
         is_instantiated(type: CLASS_INSTANCE) -> bool => _registry.is_instantiated(type)
 
-        slot_signature(owner: CLASS_INSTANCE, method: FUNCTION_INSTANCE) -> int? =>
-            _signature(VALUE_TYPE.of_type_index(_registry.type_index(owner)!, true), method)
+        slot_signature(owner: CLASS_INSTANCE, method: FUNCTION_INSTANCE) -> int? is
+            let receiver = VALUE_TYPE.of_type_index(_registry.type_index(owner)!, true)
+
+            if !_registry.shares_struct(owner) then
+                return _signature(receiver, method, false)
+            fi
+
+            let key = (owner = _registry.struct_holder(owner), method = method.definition)
+            let shared mut = 0
+
+            if _shared_signatures.try_get_value(key, shared ref) then
+                return shared
+            fi
+
+            if let signature = _signature(receiver, method, true) then
+                _shared_signatures[key] = signature
+                _erased_signatures.add(signature)
+
+                return signature
+            fi
+
+            return null
+        si
+
+        /// Whether the slot signature `signature` holds its reference
+        /// parameters and result as the root, which a call through it and
+        /// the thunks filling it cast back.
+        is_erased_signature(signature: int) -> bool => _erased_signatures.contains(signature)
 
         selector_signature(method: FUNCTION_INSTANCE) -> int? =>
-            _signature(_registry.object_reference, method)
+            _signature(_registry.object_reference, method, false)
 
         _add_type(sub_type: SUB_TYPE) -> int is
             _types.add(sub_type)
@@ -143,14 +178,14 @@ namespace IR.WasmGC is
         // method's own arguments, then its result, at the method's
         // instantiation. Null where one of them is a type the target cannot
         // hold yet.
-        _signature(receiver: VALUE_TYPE, method: FUNCTION_INSTANCE) -> int? is
+        _signature(receiver: VALUE_TYPE, method: FUNCTION_INSTANCE, erased: bool) -> int? is
             let parameters = LIST[VALUE_TYPE]()
 
             parameters.add(receiver)
 
             for argument in method.definition.arguments do
                 if let value_type = _registry.value_type(method.specialize(argument)) then
-                    parameters.add(value_type)
+                    parameters.add(_held(value_type, erased))
                 else
                     return null
                 fi
@@ -161,7 +196,7 @@ namespace IR.WasmGC is
 
             if !WASMGC_TYPES.is_void(return_type) then
                 if let value_type = _registry.value_type(return_type) then
-                    results.add(value_type)
+                    results.add(_held(value_type, erased))
                 else
                     return null
                 fi
@@ -175,6 +210,10 @@ namespace IR.WasmGC is
 
             return signature
         si
+
+        // A reference held as the root where the signature is shared.
+        _held(value_type: VALUE_TYPE, erased: bool) -> VALUE_TYPE =>
+            if erased /\ value_type.heap_type()? then _registry.object_reference else value_type fi
 
         /// Asks the registry, while it is discovering, for the cells and
         /// boxes the by-reference parameters of the slots and selectors
@@ -213,6 +252,17 @@ namespace IR.WasmGC is
         si
 
         _add_vtable_type(type: CLASS_INSTANCE) is
+            let holder = _registry.struct_holder(type)
+
+            if holder != type then
+                let shared mut = 0
+
+                if _vtable_types.try_get_value(holder, shared ref) then
+                    _vtable_types[type] = shared
+                    return
+                fi
+            fi
+
             let fields = LIST[FIELD_TYPE]()
 
             for slot in _plan.slots(type) do
@@ -448,8 +498,16 @@ namespace IR.WasmGC is
                     fi
                 fi
 
+                let erased = _erased_signatures.contains(signature)
+
                 for i in 0..implementation.definition.arguments.count do
                     body.add(INDEX_INSTRUCTION(Opcode.LOCAL_GET, i + 1))
+
+                    if erased then
+                        if let heap_type = registry.value_type(implementation.specialize(implementation.definition.arguments[i]))?.heap_type() /\ !heap_type.matches(registry.object_reference.heap_type()!) then
+                            body.add(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST_NULL, heap_type))
+                        fi
+                    fi
                 od
 
                 body.add(INDEX_INSTRUCTION(Opcode.CALL, numbering.indexed(implementation)!))
