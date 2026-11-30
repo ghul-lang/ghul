@@ -3767,8 +3767,28 @@ namespace Syntax.Process is
             let left_value = binary.left.value!
             let right_value = binary.right.value!
 
-            if _diverging_fallbacks.contains(binary) /\ _visit_diverging_coalesce(binary, left_value, right_value) then
-                return
+            if _diverging_fallbacks.contains(binary) then
+                if _visit_diverging_coalesce(binary, left_value, right_value) then
+                    return
+                fi
+
+                // A union with a default variant: the fallback runs only
+                // for its exit, and the result is the default variant's
+                // field.
+                let diverging_left = left_value.type
+
+                if diverging_left? /\ !diverging_left.is_optional /\ !diverging_left.contains_inferred then
+                    let left_classy = _condition_analyzer.get_classy_for_narrowing(diverging_left)
+
+                    if let union_classy = _visitor.compile_access.union_with_default_variant(left_classy) then
+                        left_value.check_is_consumable(_logger, binary.left.location)
+                        _build_result_coalesce(binary, left_value, right_value, union_classy, true)
+
+                        if binary.compile_expressions_state.value? then
+                            return
+                        fi
+                    fi
+                fi
             fi
 
             left_value.check_is_consumable(_logger, binary.left.location)
@@ -3813,8 +3833,10 @@ namespace Syntax.Process is
             // — degrade to just emitting `left` instead, matching how
             // `?.` falls back to `.` when the receiver is non-optional.
             if !left_type.is_optional then
-                if let result_union = IR.Program.CORE_LIBRARY.result_union_class() then
-                    _build_result_coalesce(binary, left_value, right_value, result_union)
+                let left_classy = _condition_analyzer.get_classy_for_narrowing(left_type)
+
+                if let union_classy = _visitor.compile_access.union_with_default_variant(left_classy) then
+                    _build_result_coalesce(binary, left_value, right_value, union_classy, false)
 
                     if binary.compile_expressions_state.value? then
                         return
@@ -3951,42 +3973,65 @@ namespace Syntax.Process is
                 )
         si
 
-        // Builds the collapse lowering for `??` whose left operand
-        // holds the runtime's Result union: a present default variant
-        // contributes its payload, an absent one is replaced by the
-        // right operand, and the right operand's type is the answer's
-        // exactly — the error variant is discarded and nothing widens.
-        // Handles the two shapes — Result[T, E] ?? Result[X, F] and
-        // Result[T, E] ?? U with the payload fitting U — and reports
-        // the shape error when the right operand fits neither. Returns
-        // without building anything when the left is not the runtime's
-        // Result union, or the union declares no default variant,
-        // leaving the ordinary coalesce to handle the operands.
+        // `type` as `union_classy` at the same type arguments: the type
+        // itself where it is the union, the union where it is one of its
+        // variants. Null where the type arguments don't line up.
+        _union_type_of(type: Type, union_classy: Semantic.Symbols.UNION) -> Type? is
+            let classy = _condition_analyzer.get_classy_for_narrowing(type)
+
+            if classy == union_classy then
+                return type
+            fi
+
+            if union_classy.argument_names.count == 0 then
+                return union_classy.type
+            fi
+
+            if type.arguments.count != union_classy.argument_names.count then
+                return null
+            fi
+
+            return Semantic.Types.GENERIC(LOCATION.internal, union_classy, type.arguments)
+        si
+
+        // Builds the collapse lowering for `??` whose left operand is a
+        // union with a default variant, or a variant of one: holding the
+        // default variant it contributes that variant's field (the variant
+        // itself where it has several), holding any other variant it is
+        // replaced by the right operand, and the right operand's type is the
+        // answer's exactly; the other variant is discarded and nothing
+        // widens. Handles the two shapes, U[T] ?? V with the field fitting V,
+        // and otherwise U[T] ?? U[X], and reports the shape error when the
+        // right operand fits neither. A right operand that is a variant of
+        // the same union counts as the union. A `diverging` right operand
+        // runs only for its exit, and the answer is the field's type.
         _build_result_coalesce(
             binary: Trees.Expressions.BINARY,
             left_value: Value,
             right_value: Value,
-            result_union: Semantic.Symbols.Classy
+            union_classy: Semantic.Symbols.UNION,
+            diverging: bool
         ) is
-            let union_classy = cast Semantic.Symbols.UNION?(result_union)
-
-            if !union_classy? then
-                return
-            fi
-
             let default_variant = union_classy.default_variant
 
             if !default_variant? then
                 return
             fi
 
-            let left_classy = _condition_analyzer.get_classy_for_narrowing(left_value.type!)
+            let left_type = _union_type_of(left_value.type!, union_classy)
 
-            if !left_classy? \/ left_classy != result_union then
+            if !left_type? then
                 return
             fi
 
-            let left_type = left_value.type!
+            // A left operand narrowed to one of the variants is held as the
+            // union, so the test for the default variant reads it as one.
+            let receiver =
+                if left_value.type! == left_type then
+                    left_value
+                else
+                    IR.Values.CAST(left_type, left_value, true)
+                fi
             let right_type = right_value.type!
             let access = _visitor.compile_access
             let bool_type = _innate_symbol_lookup.get_bool_type()
@@ -4010,7 +4055,7 @@ namespace Syntax.Process is
             let value_extract = access.build_default_variant_unwrap(
                 binary.left.location,
                 IR.Values.STACK_TOP(left_type),
-                result_union,
+                union_classy,
                 default_variant
             )
 
@@ -4022,6 +4067,27 @@ namespace Syntax.Process is
 
             let payload_local = IR.LOCAL(".result.payload.{IR.TEMP.get_next_id()}", payload_type)
 
+            if diverging then
+                // The default after the exit is never reached; it gives the
+                // arm the value every target needs to see at the join.
+                let absent_arm = IR.Values.BLOCK(payload_type)
+
+                absent_arm.add(right_value)
+                absent_arm.add(IR.Values.DEFAULT(payload_type))
+
+                binary.compile_expressions_state.value = IR.Values.RESULT_COALESCE(
+                    receiver,
+                    presence_test,
+                    value_extract,
+                    payload_local.load(),
+                    absent_arm,
+                    payload_local,
+                    payload_type
+                )
+
+                return
+            fi
+
             let right_classy =
                 if !right_type.is_optional then
                     _condition_analyzer.get_classy_for_narrowing(right_type)
@@ -4029,24 +4095,23 @@ namespace Syntax.Process is
                     null
                 fi
 
-            if right_classy? /\ right_classy == result_union then
-                // Result[T, E] ?? Result[X, F] → Result[X, F]: the
-                // present payload is rebuilt as the right's OK, its
-                // error argument discarded.
-                let right_union = cast Semantic.Symbols.UNION?(right_classy)
-
-                if !right_union? then
-                    return
+            // A right operand the field fits is the answer's type as it
+            // stands; only otherwise does one of the same union take the
+            // field rebuilt as its default variant.
+            let right_union_type =
+                if right_type.is_assignable_from(payload_type) then
+                    null
+                elif right_classy? /\ (right_classy == union_classy \/ right_classy.owner == union_classy) then
+                    _union_type_of(right_type, union_classy)
+                else
+                    null
                 fi
 
-                let right_variant = right_union.default_variant
-
-                if !right_variant? then
-                    _logger.error(binary.location, "coalesce-operand-mismatch", "right operand has no 'default' variant")
-                    binary.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), binary.location)
-
-                    return
-                fi
+            if let right_type = right_union_type then
+                // U[T] ?? U[X] → U[X]: the present field is rebuilt as the
+                // right's default variant, the left's other variants
+                // discarded.
+                let right_variant = default_variant
 
                 let right_ok_type = _condition_analyzer.try_get_variant_type_for_classy(
                     right_type,
@@ -4066,6 +4131,10 @@ namespace Syntax.Process is
                 let argument_types = Collections.LIST[Type]()
                 argument_types.add(payload_type)
 
+                // The shape error below says why it doesn't fit; the
+                // resolver's own report would say it again.
+                _logger.speculate()
+
                 let resolved = _overload_resolver.resolve(
                     binary.left.location,
                     init_group,
@@ -4075,8 +4144,10 @@ namespace Syntax.Process is
                     true
                 )
 
+                _logger.roll_back()
+
                 if !resolved? then
-                    _logger.error(binary.location, "coalesce-operand-mismatch", "the right operand's OK cannot hold the left's payload '{payload_type}'")
+                    _logger.error(binary.location, "coalesce-operand-mismatch", "'{right_variant.name}' of the right operand cannot hold '{payload_type}'")
                     binary.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), binary.location)
 
                     return
@@ -4088,7 +4159,7 @@ namespace Syntax.Process is
                 let present_arm = _function_caller.call_constructor(resolved.function, arguments, right_ok_type)
 
                 binary.compile_expressions_state.value = IR.Values.RESULT_COALESCE(
-                    left_value,
+                    receiver,
                     presence_test,
                     value_extract,
                     present_arm,
@@ -4099,7 +4170,7 @@ namespace Syntax.Process is
             else
                 // Result[T, E] ?? U → U, where the payload fits U.
                 if !right_type.is_assignable_from(payload_type) then
-                    _logger.error(binary.location, "coalesce-operand-mismatch", "right operand of '??' over '{left_type}' must fit the OK payload '{payload_type}' or be a Result")
+                    _logger.error(binary.location, "coalesce-operand-mismatch", "right operand of '??' over '{left_type}' must fit '{payload_type}', the field of '{default_variant.name}', or be a '{union_classy.name}'")
                     binary.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), binary.location)
 
                     return
@@ -4108,7 +4179,7 @@ namespace Syntax.Process is
                 let present_arm = _coerce_coalesce_arm(payload_local.load(), right_type)
 
                 binary.compile_expressions_state.value = IR.Values.RESULT_COALESCE(
-                    left_value,
+                    receiver,
                     presence_test,
                     value_extract,
                     present_arm,
