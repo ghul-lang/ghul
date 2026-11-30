@@ -1,0 +1,164 @@
+namespace Syntax.Process is
+    use IR
+    use IR.Values
+    use Trees
+
+    use Ghul.Pipes
+
+    use Semantic.Symbols.Classy
+
+    // The regions a case over a union with a tag dispatches into, each
+    // ending at the first arm a value can match: the arm a variant's
+    // values are sent to, or past the last arm for no match.
+    class CASE_TAG_DISPATCH is
+        _regions: Collections.MAP[int, REGION]
+
+        init(regions: Collections.MAP[int, REGION]) is
+            _regions = regions
+        si
+
+        // The region that ends where arm `position` starts, if one does.
+        ending_at(position: int) -> REGION? =>
+            if _regions.contains_key(position) then _regions[position] else null fi
+    si
+
+    partial GENERATE_IL is
+        // The most variants a union can have for a case to test an exact
+        // value's class against each variant before reading its tag. A
+        // class test is cheaper than the tag's call until there are enough
+        // variants that their tests together cost more than one call.
+        _CASE_TAG_EXACT_LIMIT: int static => 8
+
+        // Sends the case's value to the first arm it can match, by its
+        // variant, before any arm is tested: past every arm testing for a
+        // different variant. Each arm still tests the value itself, so a
+        // guard that fails moves on to the arms after it as before. Null
+        // where the case's value is not a union with a tag or no arm
+        // tests for a variant.
+        _open_case_tag_dispatch(`case: Statements.CASE, scrutinee: Value) -> CASE_TAG_DISPATCH? is
+            let scrutinee_type = `case.expression.value?.type
+
+            if !scrutinee_type? \/ scrutinee_type.is_optional then
+                return null
+            fi
+
+            let tagged = _definition_of(scrutinee_type)
+
+            if !tagged? \/ !tagged.is_union \/ tagged.argument_names.count == 0 \/ !_backend.has_variant_tag(tagged) then
+                return null
+            fi
+
+            let variants = Collections.LIST[Classy](tagged.closed_alternatives)
+            let arm_count = `case.matches.count
+            let first_arm = Collections.MAP[Classy, int]()
+            let exact_type = Collections.MAP[Classy, Semantic.Types.Type]()
+            let first_open mut = arm_count
+
+            for j in 0..arm_count do
+                let m = `case.matches[j]
+
+                if let tested = _variant_tested(m, tagged, scrutinee_type) then
+                    let (variant, type) = tested
+
+                    if !first_arm.contains_key(variant) then
+                        first_arm[variant] = j
+                        exact_type[variant] = type
+                    fi
+                elif first_open == arm_count then
+                    first_open = j
+                fi
+            od
+
+            if first_arm.count == 0 then
+                return null
+            fi
+
+            let target = (variant: Classy) -> int =>
+                if first_arm.contains_key(variant) /\ first_arm[variant] < first_open then
+                    first_arm[variant]
+                else
+                    first_open
+                fi
+
+            let positions = Collections.SET[int]()
+
+            positions.add(first_open)
+
+            for variant in variants do
+                positions.add(target(variant))
+            od
+
+            let regions = Collections.MAP[int, REGION]()
+
+            for position in positions |> sort((a, b) => b - a) do
+                regions[position] = _open_region(LABEL())
+            od
+
+            add(BREAK(regions[first_open], BRANCH.Z, scrutinee))
+
+            if variants.count <= _CASE_TAG_EXACT_LIMIT then
+                for variant in variants do
+                    if exact_type.contains_key(variant) then
+                        add(BREAK(regions[target(variant)], BRANCH.NZ, CAST.exact_class(exact_type[variant], scrutinee)))
+                    fi
+                od
+            fi
+
+            let int_type = _innate_symbol_lookup.get_int_type()
+            let tag = TEMP(current_block, "case_tag", cast Value(VARIANT_TAG(int_type, tagged, scrutinee)))
+
+            // Every object's tag is one of its union's variants, so the
+            // default is never taken; it is the last variant's target
+            // rather than past the arms, where a case with a value has
+            // none to leave.
+            add(SWITCH(tag.load(), [cast Breakable(regions[target(variant)]) for variant in variants], regions[target(variants[variants.count - 1])]))
+
+            return CASE_TAG_DISPATCH(regions)
+        si
+
+        // The variant arm `m` tests for and the type it tests at, where
+        // its pattern is a type test for a variant of `union`.
+        _variant_tested(m: Statements.CASE_MATCH, tagged: Classy, scrutinee_type: Semantic.Types.Type) -> (Classy, Semantic.Types.Type)? is
+            if m.expressions? \/ !m.pattern? then
+                return null
+            fi
+
+            let pattern = m.pattern
+
+            if
+                (_variable_left_state.get(pattern.left)?.is_spread ?? false) \/
+                !pattern.is_explicit_type \/
+                !pattern.type_expression.type?
+            then
+                return null
+            fi
+
+            let type = pattern.type_expression.type
+
+            if PATTERN_CHECKER.is_lifted_test(type, scrutinee_type) then
+                return null
+            fi
+
+            let variant = _definition_of(type)
+
+            if !variant? \/ !variant.is_variant then
+                return null
+            fi
+
+            let owner = cast Classy?(variant.owner)
+
+            if !owner? \/ owner != tagged then
+                return null
+            fi
+
+            return (variant, PATTERN_CHECKER.runtime_test_type(type, scrutinee_type, _innate_symbol_lookup))
+        si
+
+        _definition_of(type: Semantic.Types.Type) -> Classy? =>
+            if let generic: Semantic.Symbols.GENERIC = type.symbol then
+                generic.symbol
+            else
+                cast Classy?(type.symbol)
+            fi
+    si
+si

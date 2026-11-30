@@ -357,8 +357,12 @@ namespace Semantic.DotNet is
 
             let result = symbol
 
-            if type.base_type? then
-                result.add_ancestor(_type_mapper.get_type(type.base_type!))
+            if let base = type.base_type then
+                // A generic union's class extends the base its tag is carried
+                // in, which is the back end's, not an ancestor of the union.
+                let ancestor = if UNION_FACE_TYPES.is_tag_base(base) then base.base_type ?? base else base fi
+
+                result.add_ancestor(_type_mapper.get_type(ancestor))
             elif type.is_interface then
                 result.add_ancestor(_type_mapper.get_type(_type_source.get_type("System.Object")))
             fi
@@ -2359,6 +2363,59 @@ namespace Semantic.DotNet is
             for variant_type in variants do
                 materialize_variant(union_symbol, variant_type)
             od
+
+            _read_union_tag(union_symbol, union_type, variants)
+        si
+
+        // Records the base an imported union's variants carry their tag
+        // through, where each variant's tag is its position among the
+        // union's variants as this compilation sees them. A case compares
+        // those positions with the tags the variants return, so a union
+        // whose tags cannot be read, or read differently, is left untagged.
+        _read_union_tag(union_symbol: Symbols.UNION, union_type: TYPE, variants: Collections.Iterable[TYPE]) is
+            let base = union_type.base_type
+
+            if !base? \/ !UNION_FACE_TYPES.is_tag_base(base) then
+                return
+            fi
+
+            let base_name = base.full_name
+
+            if !base_name? then
+                return
+            fi
+
+            let by_name = Collections.MAP[string, TYPE]()
+
+            for variant_type in variants do
+                if let full_name = variant_type.full_name then
+                    by_name[full_name] = variant_type
+                fi
+            od
+
+            let position mut = 0
+
+            try
+                for alternative in union_symbol.closed_alternatives do
+                    let full_name = alternative.dotnet_full_name
+
+                    if !full_name? \/ !by_name.contains_key(full_name) then
+                        return
+                    fi
+
+                    let tag = by_name[full_name].get_method("$tag", cast BindingFlags(2 + 4 + 16))
+
+                    if !tag? \/ (UNION_FACE_TYPES.constant_returned(tag) ?? -1) != position then
+                        return
+                    fi
+
+                    position = position + 1
+                od
+            catch ex: Ghul.Exception
+                return
+            yrt
+
+            union_symbol.il_tag_base_name = base_name
         si
 
         materialize_variant(union_symbol: Symbols.UNION, variant_type: TYPE) is

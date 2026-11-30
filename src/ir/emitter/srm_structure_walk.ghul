@@ -246,6 +246,10 @@ namespace IR.Emitter is
                         next_method = next_method + 1
                     fi
 
+                    if UNION_FACES.has_tag_override(declared) then
+                        next_method = next_method + 1
+                    fi
+
                     _handles.set_face_definition(declared, MetadataTokens.type_definition_handle(next_type))
                     next_type = next_type + 1
 
@@ -259,6 +263,21 @@ namespace IR.Emitter is
                             declared,
                             MetadataTokens.type_definition_handle(next_type),
                             MetadataTokens.method_definition_handle(next_method))
+
+                        next_type = next_type + 1
+                        next_method = next_method + 1
+                    fi
+
+                    if UNION_FACES.has_tag(declared) then
+                        _handles.set_tag_base(
+                            declared,
+                            MetadataTokens.type_definition_handle(next_type),
+                            MetadataTokens.method_definition_handle(next_method))
+
+                        // Called on the object, taking nothing, answering an int.
+                        _assembly.call_effects.record(
+                            cast EntityHandle(MetadataTokens.method_definition_handle(next_method)),
+                            SRM_CALL_EFFECT(0, true, true))
 
                         next_type = next_type + 1
                         next_method = next_method + 1
@@ -650,6 +669,10 @@ namespace IR.Emitter is
                     if UNION_FACES.has_symmetric_equals(faced) then
                         _write_equality_interface(faced)
                     fi
+
+                    if UNION_FACES.has_tag(faced) then
+                        _write_tag_base(faced)
+                    fi
                 fi
             od
 
@@ -703,10 +726,38 @@ namespace IR.Emitter is
             if UNION_FACES.has_symmetric_equals(classy) then
                 _write_symmetric_equals(classy)
             fi
+
+            if UNION_FACES.has_tag_override(classy) then
+                _write_tag_override(classy)
+            fi
         si
 
+        // A variant's answer to its union's tag: its own index.
+        _write_tag_override(variant: Classy) is
+            let body = SRM_METHOD_BODY_EMITTER()
+
+            body.ldc_i4(UNION_FACES.variant_index(variant))
+            body.ret()
+
+            let definition =
+                _assembly.add_method_definition(
+                    SRM_FLAGS.tag_override_attributes(),
+                    cast System.Reflection.MethodImplAttributes(0),
+                    _assembly.get_or_add_string(UNION_FACES.TAG),
+                    _assembly.get_or_add_blob(_tag_signature()),
+                    body.flush(_assembly),
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _mark_compiler_generated(cast EntityHandle(definition))
+        si
+
+        _tag_signature() -> ARRAY[ubyte] =>
+            _signatures.nullary_instance_signature_returning(IoC.CONTAINER.instance.innate_symbol_lookup.get_int_type())
+
         // A union's Equals with a face: true where either object's one-way
-        // test accepts the other.
+        // test accepts the other. Objects of different variants are never
+        // equal, so where the union has a tag, comparing the two objects'
+        // tags first turns them away without either test.
         _write_symmetric_equals(classy: Classy) is
             let equals_from = cast EntityHandle(_handles.equality_method(classy))
             let equality = cast EntityHandle(_handles.equality_definition(classy))
@@ -715,9 +766,39 @@ namespace IR.Emitter is
             let accepted = IR.LABEL()
             let rejected = IR.LABEL()
 
+            if UNION_FACES.has_tag(classy) then
+                let tag_base = cast EntityHandle(_handles.tag_base(classy))
+                let tag = cast EntityHandle(_handles.tag_method(classy))
+
+                let tagged = IR.LABEL()
+
+                body.ldarg(1)
+                body.is_instance(tag_base)
+                body.op(System.Reflection.Metadata.ILOpCode.DUP)
+                body.branch(System.Reflection.Metadata.ILOpCode.BRTRUE, tagged)
+                body.pop()
+                body.branch(System.Reflection.Metadata.ILOpCode.BR, rejected)
+
+                body.mark_label(tagged)
+                body.call_virtual(tag)
+                body.ldarg(0)
+                body.call_virtual(tag)
+                body.branch(System.Reflection.Metadata.ILOpCode.BNE_UN, rejected)
+            fi
+
+            // This object's own test is a method of its class, reached
+            // through the class rather than the interface, whose dispatch
+            // is slower; only the other object's needs the interface.
+            let own_equals_from =
+                if let function = UNION_FACES.face_equals(classy) then
+                    IoC.CONTAINER.instance.cil_context.resolve_call_target(function)
+                else
+                    equals_from
+                fi
+
             body.ldarg(0)
             body.ldarg(1)
-            body.call_virtual(equals_from)
+            body.call_virtual(own_equals_from)
             body.branch(System.Reflection.Metadata.ILOpCode.BRTRUE, accepted)
 
             body.ldarg(1)
@@ -769,6 +850,32 @@ namespace IR.Emitter is
                 _assembly.get_or_add_string(_namespace_name(SRM_EMITTED_TYPE(classy))),
                 _assembly.get_or_add_string(UNION_FACES.equality_name(classy)),
                 _[EntityHandle],
+                first_field,
+                first_method)
+        si
+
+        // A generic union's tag base: a non-generic abstract class its
+        // class extends, declaring the tag each variant answers with its
+        // index, so a case can ask for it whatever the object's type
+        // arguments. The tag is a method rather than a field so that it
+        // adds nothing to the size of an object.
+        _write_tag_base(tagged: Classy) is
+            let first_field = MetadataTokens.field_definition_handle(_assembly.next_field_row)
+            let first_method = MetadataTokens.method_definition_handle(_assembly.next_method_row)
+
+            _assembly.add_method_definition(
+                SRM_FLAGS.tag_declaration_attributes(),
+                cast System.Reflection.MethodImplAttributes(0),
+                _assembly.get_or_add_string(UNION_FACES.TAG),
+                _assembly.get_or_add_blob(_tag_signature()),
+                -1,
+                MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _assembly.add_type_definition(
+                SRM_FLAGS.tag_base_type_attributes(SRM_FLAGS.type_attributes(tagged)),
+                _assembly.get_or_add_string(_namespace_name(SRM_EMITTED_TYPE(tagged))),
+                _assembly.get_or_add_string(UNION_FACES.tag_base_name(tagged)),
+                cast EntityHandle(_assembly.add_type_reference_by_name("System.Runtime", "System", "Object")),
                 first_field,
                 first_method)
         si
@@ -1946,6 +2053,10 @@ namespace IR.Emitter is
             if isa Semantic.Symbols.ENUM_STRUCT(type) then
                 return cast EntityHandle(
                     _assembly.add_type_reference_by_name("System.Runtime", "System", "Enum"))
+            fi
+
+            if UNION_FACES.has_tag(type) then
+                return cast EntityHandle(_handles.tag_base(type))
             fi
 
             for ancestor in type.ancestors do

@@ -33,6 +33,12 @@ namespace IR.LLVMTarget is
         _module: MODULE
         _function: FUNCTION
         _instance: FUNCTION_INSTANCE?
+
+        // The union's `=~`, where this is the `equals` of a union whose
+        // instantiations convert to one another, which must ask the other
+        // object too.
+        _reverse_equality: Function?
+
         _type_map: Collections.Map[Semantic.Symbols.Symbol, Type]
         _return_type: Type?
         _await_structures: MAP[Values.AWAIT_SUSPEND, Values.REGION]
@@ -167,6 +173,7 @@ namespace IR.LLVMTarget is
             _module = module
             _function = function
             _instance = instance
+            _reverse_equality = _reverse_equality_of(instance)
             _type_map = if let i = instance then TYPE_MAPS.body_map(i) else MAP[Semantic.Symbols.Symbol, Type]() fi
             _return_type = return_type
             _callee = callee
@@ -676,6 +683,12 @@ namespace IR.LLVMTarget is
                 let is_default = _stack.count == 0
                 let value = if _stack.count > 0 then _pop()! else LLVM_TYPES.zero(type) fi
 
+                if let reverse = _reverse_equality /\ !is_default then
+                    _return_either_way(value, reverse)
+                    _is_terminated = true
+                    return
+                fi
+
                 if let objects = _objects, instance = _instance /\ !objects.is_built /\ !is_default /\ !_is_null(value) then
                     objects.exact.note_return(instance, _source_of(value))
                 fi
@@ -687,6 +700,134 @@ namespace IR.LLVMTarget is
             fi
 
             _is_terminated = true
+        si
+
+        // The `=~` a union's `equals` calls, where the union's instantiations
+        // convert to one another: one instantiation's test turns away a
+        // value of a wider one, so `equals` asks the other object as well.
+        _reverse_equality_of(instance: FUNCTION_INSTANCE?) -> Function? static is
+            if !instance? \/ !IoC.CONTAINER.instance.build_flags.union_variance then
+                return null
+            fi
+
+            let definition = instance.definition
+
+            if !IR.UNION_VARIANTS.is_union_equals(definition) then
+                return null
+            fi
+
+            if let owner: Semantic.Symbols.Classy = definition.owner then
+                return Semantic.KNOWN_MEMBERS.declared(owner, "=~", Semantic.KNOWN_SIGNATURE([cast Type?(owner.own_instantiation)]))
+            fi
+
+            return null
+        si
+
+        // A `=~` on a union whose instantiations convert to one another, made
+        // as a call to Object's `equals`, which the union's own asks both
+        // ways round, as .NET's Equals is called for it. Null for any other
+        // call, and for `=~` on the class's own `self`, which `equals` itself
+        // makes.
+        _symmetric_equality(call: Values.Call.INSTANCE) -> Values.Call.INSTANCE? is
+            let function = call.function
+
+            if
+                !IoC.CONTAINER.instance.build_flags.union_variance \/
+                call.dispatch == IR.Dispatch.DIRECT \/
+                isa Values.Load.REFERENCE_SELF(call.from) \/
+                !(function.name =~ "=~")
+            then
+                return null
+            fi
+
+            let owner = IR.UNION_VARIANTS.owner_definition(function)
+
+            if !owner? \/ !IR.UNION_VARIANTS.converts(owner) then
+                return null
+            fi
+
+            let object_type = IoC.CONTAINER.instance.innate_symbol_lookup.get_object_type()
+
+            if let equals = Semantic.KNOWN_MEMBERS.find(object_type, "equals", [cast Type?(object_type.as_optional())]) then
+                return Values.Call.INSTANCE(call.from, equals, call.arguments, function.return_type)
+            fi
+
+            return null
+        si
+
+        // Returns true where this object's own test accepted the other;
+        // otherwise, where the other is an instantiation of the same union,
+        // returns what its `=~` makes of this one. Every instantiation lays
+        // its slots out alike, so that call goes through this one's slot.
+        _return_either_way(accepted: LLVM.Value, reverse: Function) is
+            let owner = cast Semantic.Symbols.Classy(reverse.owner)
+            let own_type = owner.own_instantiation
+
+            let yes = _new_block()
+            let ask = _new_block()
+
+            _current.branch(accepted, yes, ask)
+
+            _start(yes)
+            _current.return_value(LLVM.Values.boolean(true))
+
+            _start(ask)
+            _load_argument(_receiver_offset)
+
+            let other = _pop()!
+            let ranges = LIST[(first: int, last: int)]()
+
+            if let objects = _objects then
+                for type in objects.classes.classes do
+                    let definition = type.definition
+
+                    if definition == owner \/ (definition.is_variant /\ definition.owner == owner) then
+                        ranges.add(objects.class_range(type))
+                    fi
+                od
+            fi
+
+            let call = _new_block()
+            let no = _new_block()
+
+            let is_union = _in_ranges(_class_id(other), ranges)
+
+            _current.branch(is_union, call, no)
+
+            _start(no)
+            _current.return_value(LLVM.Values.boolean(false))
+
+            _start(call)
+
+            let reverse_call =
+                Values.Call.INSTANCE(
+                    LLVM_VALUE(other, own_type),
+                    reverse,
+                    LIST[Value]([cast Value(Values.Load.REFERENCE_SELF(owner, own_type))]),
+                    IoC.CONTAINER.instance.innate_symbol_lookup.get_bool_type())
+
+            // The other object's `=~` is its one-way test, not a call to be
+            // made symmetric again, and it is read from the other object's
+            // own vtable: the slot's implementations at this instantiation
+            // need not include the other's class, so no call is made direct.
+            if let objects = _objects /\ objects.is_built then
+                if let slot = objects.slot_of(_instance_of(reverse)), values = _arguments_for(reverse, reverse_call.arguments) then
+                    let descriptor = _strings!.load_descriptor(_current, other)
+                    let entry = _current.element_pointer(Types.i8, descriptor, [_i32(LLVM_OBJECTS.DESCRIPTOR_VTABLE + 8 * slot.index)], true)
+
+                    _call_through(reverse_call, other, values, entry)
+                else
+                    _report("a virtual call to {reverse.name}")
+                fi
+            else
+                _call_virtual(reverse_call)
+            fi
+
+            if _stack.count > 0 then
+                _current.return_value(_pop()!)
+            else
+                _current.return_value(LLVM.Values.boolean(false))
+            fi
         si
 
         // Brings a value of a narrow kind back into its range: sign-extended
@@ -2209,6 +2350,18 @@ namespace IR.LLVMTarget is
 
         /// The type object of a type named in the program: the one its
         /// descriptor stands for: a scalar's box's, or a struct's own.
+        // The tag is the entry for the object's class in the table of
+        // variant positions, read by the class number its descriptor holds.
+        visit(tag: Values.VARIANT_TAG) is
+            if let value = _value_of(_type_test_operand(tag.value)) then
+                let descriptor = _strings!.load_descriptor(_current, value)
+                let class_id = _current.load(Types.i32, descriptor, 8)
+                let entry = _current.element_pointer(Types.i32, LLVM.Values.global(LLVM_OBJECTS.VARIANT_TAGS_NAME), [class_id], true)
+
+                _push(_current.load(Types.i32, entry, 4))
+            fi
+        si
+
         visit(type_of: Values.TYPEOF) is
             let objects = _objects!
             let named = _specialize(type_of.typeof_type)
@@ -2794,6 +2947,54 @@ namespace IR.LLVMTarget is
         si
 
         visit(exit: Values.Exit) is _route(exit, false) si
+
+        // A switch branches to its targets' blocks by the index it is
+        // given; the block after it is reached by nothing.
+        visit(selection: Values.SWITCH) is
+            let index = _value_of(selection.index)
+
+            if !index? then
+                return
+            fi
+
+            let cases = LIST[(LLVM.Value, BLOCK)]()
+
+            for i in 0..selection.targets.count do
+                if let target = _switch_target(selection.targets[i]) then
+                    cases.add((LLVM.Values.integer(index.type, bigint(i)), target))
+                else
+                    return
+                fi
+            od
+
+            if let otherwise = _switch_target(selection.otherwise) then
+                _current.switch(index, otherwise, cases.to_array())
+                _is_terminated = true
+
+                _start(_new_block())
+            fi
+        si
+
+        _switch_target(target: Values.Breakable) -> BLOCK? is
+            let i mut = _labels.count - 1
+
+            while i >= 0 do
+                let label = _labels[i]
+
+                if _finally_exits.contains_key(i) then
+                    _report("a switch out of a try with a finally")
+                    return null
+                elif label.node == target /\ !label.is_loop_head then
+                    return label.target
+                fi
+
+                i = i - 1
+            od
+
+            _report("a switch out of a construct the lowering does not handle")
+
+            return null
+        si
 
         // An exit goes to its target's block, unless it leaves the protected
         // body of a try with a finally on the way. Where `is_taken`, the
@@ -4916,6 +5117,11 @@ namespace IR.LLVMTarget is
 
             if !_objects? then
                 _report("an instance method")
+                return
+            fi
+
+            if let symmetric = _symmetric_equality(call) then
+                _call_virtual(symmetric)
                 return
             fi
 

@@ -57,6 +57,7 @@ namespace IR.Emitter is
             !isa Values.BLOCK(value) /\
             !isa Values.Breakable(value) /\
             !isa Values.Exit(value) /\
+            !isa Values.SWITCH(value) /\
             !isa Values.RET(value) /\
             !isa CilValue(value)
 
@@ -564,6 +565,10 @@ namespace IR.Emitter is
             STRUCTURED_LOWERING.gen(dispatch, _context)
         si
 
+        visit(selection: Values.SWITCH) is
+            STRUCTURED_LOWERING.gen(selection, _context)
+        si
+
         visit(resume: Values.RESUME_POINT) is
             STRUCTURED_LOWERING.gen(resume, _context)
         si
@@ -646,7 +651,9 @@ namespace IR.Emitter is
 
             gen(operand)
 
-            if UNION_FACES.is_faced(conversion.type) then
+            if conversion.is_exact_class then
+                _body.is_instance(_context.resolve_class_type_token(conversion.type))
+            elif UNION_FACES.is_faced(conversion.type) then
                 _test_faced(operand, conversion.type, conversion.faults_on_failure)
             elif conversion.faults_on_failure then
                 _body.cast_class(_type_token(conversion.type))
@@ -717,6 +724,36 @@ namespace IR.Emitter is
             fi
 
             _body.mark_label(done)
+        si
+
+        // A union's tag base is not generic, so the tag is the same call
+        // whatever the object's type arguments.
+        visit(tag: Values.VARIANT_TAG) is
+            let emitter = _context.srm_assembly_emitter
+            let tagged = cast Semantic.Symbols.Classy?(tag.tagged.root_specialized_from) ?? tag.tagged
+
+            gen(Values.TYPE_TEST_OPERAND.operand(tag.value))
+
+            if let base_name = tagged.il_tag_base_name /\ tagged.is_reflected then
+                let dot = base_name.last_index_of('.')
+                let base = cast System.Reflection.Metadata.EntityHandle(
+                    emitter.add_type_reference_by_name(
+                        tagged.il_assembly_name!,
+                        if dot >= 0 then base_name.substring(0, dot) else "" fi,
+                        if dot >= 0 then base_name.substring(dot + 1) else base_name fi))
+
+                let signature = Emitter.SRM_SIGNATURE_ENCODER(emitter)
+                    .nullary_instance_signature_returning(IoC.CONTAINER.instance.innate_symbol_lookup.get_int_type())
+
+                _body.cast_class(base)
+                _body.call_virtual(cast System.Reflection.Metadata.EntityHandle(
+                    emitter.add_named_member_reference(base, Emitter.UNION_FACES.TAG, "{base_name}::{Emitter.UNION_FACES.TAG}", signature)))
+            else
+                let handles = emitter.handles
+
+                _body.cast_class(cast System.Reflection.Metadata.EntityHandle(handles.tag_base(tagged)))
+                _body.call_virtual(cast System.Reflection.Metadata.EntityHandle(handles.tag_method(tagged)))
+            fi
         si
 
         visit(type_of: Values.TYPEOF) is
