@@ -1907,6 +1907,7 @@ namespace Syntax.Process is
 
             let returned_type mut = _propagation_return_type()
             let pending: Semantic.Symbols.Variable? mut = null
+            let widenable: Semantic.Symbols.Variable? mut = null
 
             if !returned_type? then
                 if let inferred = _inferred_propagation_target(classy) then
@@ -1918,6 +1919,7 @@ namespace Syntax.Process is
 
                     returned_type = inferred.returned
                     pending = inferred.pending
+                    widenable = inferred.widenable
                 fi
             fi
 
@@ -1961,6 +1963,20 @@ namespace Syntax.Process is
             fi
 
             if let origin = pending then
+                _join_propagated_errors(unwrap, origin, errors)
+
+                return (null, null)
+            fi
+
+            // The function's returns have settled at the union without
+            // these errors. Where union variance lets that join widen, the
+            // errors join it too, as they would have had this return come
+            // first, and the join is taken again.
+            if
+                let origin = widenable /\
+                IoC.CONTAINER.instance.build_flags.union_variance /\
+                !(errors |> all(error => _returns_error_at(returned_type, error.variant, error.field_name, error.error_type)))
+            then
                 _join_propagated_errors(unwrap, origin, errors)
 
                 return (null, null)
@@ -2061,7 +2077,9 @@ namespace Syntax.Process is
         // for each error to join it. Where the returns settled at something
         // other than the union, the error did not join them, and that type
         // is given back. Null where the `!` throws.
-        _inferred_propagation_target(expected_union: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, joined_elsewhere: Type?)? is
+        // `widenable` is the function's return origin where its returns
+        // have settled at the union, and so can take further errors.
+        _inferred_propagation_target(expected_union: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, joined_elsewhere: Type?, widenable: Semantic.Symbols.Variable?)? is
             let function = _symbol_table.current_function
 
             if
@@ -2091,7 +2109,7 @@ namespace Syntax.Process is
                         function.set_return_type(function.widen_to_propagated(settled))
                     fi
 
-                    return (slot, null, null)
+                    return (slot, null, null, null)
                 fi
 
                 return null
@@ -2111,13 +2129,13 @@ namespace Syntax.Process is
 
             if let settled = origin.try_get_inferred_type() /\ settled.is_settled then
                 if _condition_analyzer.get_classy_for_narrowing(settled) == expected_union then
-                    return (settled, null, null)
+                    return (settled, null, null, origin)
                 fi
 
-                return (null, null, settled)
+                return (null, null, settled, null)
             fi
 
-            return (null, origin, null)
+            return (null, origin, null, null)
         si
 
         _is_of_union(type: Type?, expected_union: Semantic.Symbols.Classy) -> bool is
@@ -2134,6 +2152,18 @@ namespace Syntax.Process is
         // a written `return Variant(error)` would: the variant constructed
         // from the error, with any type argument the error leaves open
         // standing as a phantom the other returns settle.
+        // Whether `returned`'s instantiation of `variant` holds `error_type`
+        // in its field `field_name`.
+        _returns_error_at(returned: Type?, variant: Semantic.Symbols.VARIANT, field_name: string, error_type: Type) -> bool is
+            if !returned? then
+                return false
+            fi
+
+            let declared = _condition_analyzer.try_get_variant_type_for_classy(returned, variant)?.find_member(field_name)?.type
+
+            return declared? /\ declared.is_assignable_from(error_type)
+        si
+
         _join_propagated_errors(
             unwrap: Trees.Expressions.UNWRAP,
             origin: Semantic.Symbols.Variable,
