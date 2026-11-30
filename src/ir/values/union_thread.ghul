@@ -1,0 +1,106 @@
+namespace IR.Values is
+    use Semantic.Types.Type
+
+    // `subject ~> call` where the subject is a union with a default variant.
+    // Holding the default variant, its field is threaded into the call and
+    // the present arm (usually the call's result wrapped in the default
+    // variant at the result's type) is the value. Otherwise the call is
+    // skipped and the value is the absent arm for the variant the subject
+    // holds: that variant carried along at the result's type. Each of
+    // `absent_tests` picks the arm at its index; the last arm takes what
+    // no test picked, so there is one test fewer than arms. The subject is
+    // held in `held`, which the tests and absent arms read; the field is
+    // held in `payload_local`, which the present arm reads. A void result
+    // has no absent arms and runs the call only when the subject holds the
+    // default variant.
+    class UNION_THREAD: Composite is
+        receiver: Value
+        held: LOCAL
+        presence_test: Value
+        value_extract: Value
+        payload_local: LOCAL
+        present_arm: Value
+        absent_tests: Collections.List[Value]
+        absent_arms: Collections.List[Value]
+        _result_type: Type
+
+        type: Type => _result_type
+        is_lightweight_pure: bool => false
+
+        init(
+            receiver: Value,
+            held: LOCAL,
+            presence_test: Value,
+            value_extract: Value,
+            payload_local: LOCAL,
+            present_arm: Value,
+            absent_tests: Collections.List[Value],
+            absent_arms: Collections.List[Value],
+            result_type: Type
+        ) is
+            super.init()
+
+            self.receiver = receiver
+            self.held = held
+            self.presence_test = presence_test
+            self.value_extract = value_extract
+            self.payload_local = payload_local
+            self.present_arm = present_arm
+            self.absent_tests = absent_tests
+            self.absent_arms = absent_arms
+            self._result_type = result_type
+        si
+
+        expand() -> BLOCK is
+            let expansion = IR.EXPANSION(type)
+
+            expansion.declare(held)
+            expansion.store(held, receiver)
+            expansion.declare(payload_local)
+
+            let is_void = absent_arms.count == 0
+            let result = if is_void then null else expansion.temp("threaded", type) fi
+
+            let done = expansion.region()
+            let absent = expansion.region()
+
+            expansion.exit_if(absent, IR.BRANCH.Z, STEPS([held.load(), presence_test]:Value))
+            expansion.store(payload_local, STEPS([held.load(), value_extract]:Value))
+
+            if let r = result then
+                expansion.store(r, present_arm)
+            else
+                expansion.add(present_arm)
+            fi
+
+            expansion.exit(done)
+            expansion.close(absent)
+
+            if let r = result then
+                for i in 0..absent_arms.count do
+                    if i < absent_tests.count then
+                        let next = expansion.region()
+
+                        expansion.exit_if(next, IR.BRANCH.Z, STEPS([held.load(), absent_tests[i]]:Value))
+                        expansion.store(r, absent_arms[i])
+                        expansion.exit(done)
+                        expansion.close(next)
+                    else
+                        expansion.store(r, absent_arms[i])
+                    fi
+                od
+            fi
+
+            expansion.close(done)
+
+            if let r = result then
+                expansion.add(r.load())
+            fi
+
+            return expansion.result
+        si
+
+        to_string() -> string =>
+            "union-thread:[{type}]({receiver})"
+    si
+si
