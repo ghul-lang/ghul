@@ -1449,6 +1449,23 @@ namespace Syntax.Process is
                 return
             fi
 
+            // `u ||> f()!`: the error passes through `f` and leaves, with
+            // no new union built on the way.
+            if let thread: IR.Values.UNION_THREAD = unwrap_left_value /\ thread.converted_error? then
+                let (propagation, unreturnable) = _build_fused_error_unwrap(unwrap, thread)
+
+                if let message = unreturnable then
+                    unwrap.unreturnable_error = message
+                    _unreturnable_unwraps.add(unwrap)
+                    unwrap.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), unwrap.location)
+                    return
+                elif let fused = propagation then
+                    unwrap.propagation = fused
+                    unwrap.compile_expressions_state.value = IR.Values.BLOCK(fused.value_extract.type!)
+                    return
+                fi
+            fi
+
             if unwrap_left_value.type!.is_ref then
                 // is_ref implies element type per the runtime invariant
                 let element_type = unwrap_left_value.type!.get_element_type()!
@@ -1922,23 +1939,15 @@ namespace Syntax.Process is
                 return (null, null)
             fi
 
-            let returned_type mut = _propagation_return_type()
-            let pending: Semantic.Symbols.Variable? mut = null
-            let widenable: Semantic.Symbols.Variable? mut = null
+            let exit = _unwrap_exit(operand_type, classy)
 
-            if !returned_type? then
-                if let inferred = _inferred_propagation_target(classy) then
-                    if let joined = inferred.joined_elsewhere then
-                        use IoC.CONTAINER.instance.name_display.qualifying_alike(operand_type, joined)
-
-                        return (null, "cannot return the error of this '{operand_type}': the function's returns join at '{joined}', not at a '{classy.name}'")
-                    fi
-
-                    returned_type = inferred.returned
-                    pending = inferred.pending
-                    widenable = inferred.widenable
-                fi
+            if let message = exit.unreturnable then
+                return (null, message)
             fi
+
+            let returned_type = exit.returned
+            let pending = exit.pending
+            let widenable = exit.widenable
 
             if !pending? /\ (!returned_type? \/ _condition_analyzer.get_classy_for_narrowing(returned_type) != classy) then
                 return (null, null)
@@ -2047,6 +2056,134 @@ namespace Syntax.Process is
                 )
 
             return (propagation, null)
+        si
+
+        // Where a failed `!` on a value of the union `classy` can return
+        // its error: the type it returns, the origin of an inferred return
+        // the error joins until it settles, and the origin of an inferred
+        // return that has settled at the union but can widen. Where the
+        // function's returns joined at something other than the union,
+        // what to report instead. All null where a failure throws.
+        _unwrap_exit(operand_type: Type, classy: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, widenable: Semantic.Symbols.Variable?, unreturnable: string?) is
+            if let returned = _propagation_return_type() then
+                return (returned, null, null, null)
+            fi
+
+            if let inferred = _inferred_propagation_target(classy) then
+                if let joined = inferred.joined_elsewhere then
+                    use IoC.CONTAINER.instance.name_display.qualifying_alike(operand_type, joined)
+
+                    return (null, null, null, "cannot return the error of this '{operand_type}': the function's returns join at '{joined}', not at a '{classy.name}'")
+                fi
+
+                return (inferred.returned, inferred.pending, inferred.widenable, null)
+            fi
+
+            return (null, null, null, null)
+        si
+
+        // `u ||> f()!`, where `thread` is the `||>`: holding the default
+        // variant, its field; holding the other variant, the error passes
+        // through `f` and leaves as a failed `!` on the converted union
+        // would, returned in that variant at the function's return type,
+        // or thrown, with nothing built where the default variant is held.
+        // Null where the converted error is not a `Ghul.Error`, and the `!`
+        // then acts on the converted union as it is.
+        _build_fused_error_unwrap(
+            unwrap: Trees.Expressions.UNWRAP,
+            thread: IR.Values.UNION_THREAD
+        ) -> (propagation: Syntax.Process.UNWRAP_PROPAGATION?, unreturnable: string?) is
+            let converted = thread.converted_error
+            let error_variant = thread.error_variant
+            let default_test = thread.default_test
+            let default_extract = thread.default_extract
+            let converted_type = converted?.type
+            let result_type = thread.type
+            let union_classy = _condition_analyzer.get_classy_for_narrowing(result_type)
+            let error_trait = _innate_symbol_lookup.find_error_trait_type()
+            let error_exception = _innate_symbol_lookup.find_error_exception_type()
+            let field_name = error_variant?.get_destructure_member_name(0)
+
+            if
+                !converted? \/ !error_variant? \/ !default_test? \/ !default_extract? \/
+                !converted_type? \/ !union_classy? \/ union_classy.is_variant \/
+                !error_trait? \/ !error_exception? \/ !field_name? \/
+                !error_trait.is_assignable_from(converted_type)
+            then
+                return (null, null)
+            fi
+
+            let exit = _unwrap_exit(result_type, union_classy)
+
+            if let message = exit.unreturnable then
+                return (null, message)
+            fi
+
+            let returned = exit.returned
+
+            let constructed_type: Type mut = error_exception
+            let constructor: Semantic.Symbols.Function? mut = null
+            let throws mut = true
+
+            if let origin = exit.pending then
+                _join_propagated_errors(unwrap, origin, _one_error(error_variant, field_name, converted_type))
+            elif
+                let origin = exit.widenable /\
+                IoC.CONTAINER.instance.build_flags.union_variance /\
+                !_returns_error_at(returned, error_variant, field_name, converted_type)
+            then
+                _join_propagated_errors(unwrap, origin, _one_error(error_variant, field_name, converted_type))
+            elif returned? /\ _condition_analyzer.get_classy_for_narrowing(returned) == union_classy then
+                let returned_variant_type = _condition_analyzer.try_get_variant_type_for_classy(returned, error_variant)
+                let declared = returned_variant_type?.find_member(field_name)?.type
+
+                if !returned_variant_type? \/ !declared? then
+                    return (null, null)
+                fi
+
+                if !declared.is_assignable_from(converted_type) then
+                    use IoC.CONTAINER.instance.name_display.qualifying_alike(converted_type, declared)
+
+                    return (null, "cannot return this '{converted_type}' error from a function returning '{returned}', whose '{error_variant.name}' holds '{declared}'")
+                fi
+
+                constructed_type = returned_variant_type
+                constructor = Semantic.KNOWN_MEMBERS.find(returned_variant_type, "init", [declared])
+                throws = false
+            fi
+
+            if throws then
+                constructor = Semantic.KNOWN_MEMBERS.find(error_exception, "init", [error_trait])
+            fi
+
+            if !constructor? then
+                return (null, null)
+            fi
+
+            let failure =
+                Syntax.Process.UNWRAP_PROPAGATED_FAILURE(
+                    thread.presence_test,
+                    thread.value_extract,
+                    thread.payload_local.type,
+                    constructor,
+                    constructed_type
+                )
+
+            failure.convert_local = thread.payload_local
+            failure.converted = converted
+            failure.throws = throws
+
+            let failures = Collections.LIST[Syntax.Process.UNWRAP_PROPAGATED_FAILURE]()
+            failures.add(failure)
+
+            return (Syntax.Process.UNWRAP_PROPAGATION(thread.receiver, default_test, default_extract, failures), null)
+        si
+
+        _one_error(variant: Semantic.Symbols.VARIANT, field_name: string, error_type: Type) -> Collections.LIST[(variant: Semantic.Symbols.VARIANT, field_name: string, error_type: Type)] is
+            let errors = Collections.LIST[(variant: Semantic.Symbols.VARIANT, field_name: string, error_type: Type)]()
+            errors.add((variant, field_name, error_type))
+
+            return errors
         si
 
         // The type a failed `!` can return its error as: the enclosing

@@ -389,6 +389,236 @@ namespace Syntax.Process is
             return IR.Values.UNION_THREAD(receiver, held, presence_test, value_extract, payload_local, present_arm, absent_tests, absent_arms, result_type)
         si
 
+        // The variant `||>` threads: the one variant of `shape`'s union
+        // other than the default, with its one field. Reports, and gives
+        // null, where the union has any other number of variants or that
+        // variant holds other than one field.
+        union_error_side(shape: UNION_THREAD_SHAPE, subject: Trees.Expressions.Expression) -> UNION_ERROR_SIDE? is
+            if shape.others.count != 1 then
+                _logger.error(subject.location, "thread-error-variants", "cannot use '||>' on '{shape.subject_type}': it has {shape.others.count} variants besides '{shape.default_variant.name}'")
+                return null
+            fi
+
+            let variant = shape.others[0]
+
+            if variant.field_count != 1 \/ variant.own_field_count != 1 then
+                _logger.error(subject.location, "thread-error-variants", "cannot use '||>' on '{shape.subject_type}': its '{variant.name}' does not hold exactly one field")
+                return null
+            fi
+
+            let field_name = variant.get_destructure_member_name(0)
+            let variant_type = _condition_analyzer.try_get_variant_type_for_classy(shape.subject_type, variant)
+            let error_field = if field_name? /\ variant_type? then variant_type.find_member(field_name) else null fi
+            let error_type = error_field?.type
+
+            if !field_name? \/ !variant_type? \/ !error_field? \/ !error_type? \/ error_type.is_error then
+                return null
+            fi
+
+            let declared_type = variant.find_member(field_name)?.type
+            let parameter_index mut = UNION_THREAD_SHAPE.FIXED
+
+            if declared_type? then
+                if declared_type.is_type_variable then
+                    parameter_index = UNION_THREAD_SHAPE.COMPOUND
+
+                    for i in 0..shape.union_classy.argument_names.count do
+                        if variant.type_parameter_at(i) == declared_type.symbol then
+                            parameter_index = i
+                        fi
+                    od
+                elif declared_type.arguments.count > 0 then
+                    parameter_index = UNION_THREAD_SHAPE.COMPOUND
+                fi
+            fi
+
+            return UNION_ERROR_SIDE(variant, variant_type, error_field!, error_type, declared_type, parameter_index)
+        si
+
+        // The type `||>`'s call is checked against: what the subject's
+        // error side holds. Reports, and gives null, where the subject
+        // can't be threaded with `||>`.
+        error_thread_argument_type(subject: Trees.Expressions.Expression, subject_type: Type) -> Type? is
+            if subject_type.is_optional then
+                _logger.error(
+                    subject.location,
+                    "thread-error-optional",
+                    "cannot use '||>' on '{subject_type}': it is optional, and has no error to pass on",
+                    subject.location,
+                    "help: '??' gives a fallback where the value is absent"
+                )
+
+                return null
+            fi
+
+            let shape = union_thread_shape_of(subject)
+
+            if !shape? then
+                _logger.error(subject.location, "thread-error-not-union", "cannot use '||>' on '{subject_type}': it is not a union with a default variant")
+                return null
+            fi
+
+            return union_error_side(shape, subject)?.error_type
+        si
+
+        // `subject ||> call` where the subject is a union with a default
+        // variant and one other variant holding one field: holding that
+        // variant, the call runs on its field, and the result is the call's
+        // own where it returns the same union, or else wrapped in that
+        // variant at the result's type; holding the default variant, the
+        // call is skipped and the default variant is carried along.
+        build_error_thread_wrap(
+            subject: Trees.Expressions.Expression,
+            location: LOCATION,
+            build_value: (Value) -> Value?
+        ) -> Value? is
+            let spelling = "||>"
+
+            if let waiting = awaited_thread(subject, location, spelling) then
+                return DUMMY(waiting, location)
+            fi
+
+            let receiver = subject.value
+            let shape = union_thread_shape_of(subject)
+            let failed = () -> Value => DUMMY(Semantic.Types.ERROR(), location)
+
+            if !receiver? \/ !shape? then
+                return null
+            fi
+
+            let side = union_error_side(shape, subject)
+
+            if !side? then
+                return failed()
+            fi
+
+            let subject_type = shape.subject_type
+            let error_variant = side.variant
+
+            if shape.is_proved_present then
+                _logger.warn(location, "redundant-default-variant", "'{spelling}' is redundant here: the value always holds '{shape.default_variant.name}'")
+            elif shape.is_proved_absent then
+                _logger.warn(location, "default-variant-never-present", "the left side of '{spelling}' never holds '{shape.default_variant.name}' here")
+            fi
+
+            let bool_type = _innate_symbol_lookup.get_bool_type()
+            let id = IR.TEMP.get_next_id()
+            let held = IR.LOCAL(".thread.held.{id}", subject_type)
+            let error_local = IR.LOCAL(".thread.error.{id}", side.error_type)
+
+            let error_test = build_default_variant_isa(location, IR.Values.STACK_TOP(subject_type), error_variant, bool_type)
+            let error_extract = side.error_field.load(location, IR.Values.CAST(side.variant_type, IR.Values.STACK_TOP(subject_type), true), _symbol_loader)
+
+            let built = build_value(error_local.load())
+
+            if !built? then
+                return failed()
+            fi
+
+            let built_type = built.type
+
+            if !built_type? \/ built_type.is_error then
+                return failed()
+            fi
+
+            if built_type.is_void then
+                return IR.Values.UNION_THREAD(receiver, held, error_test, error_extract, error_local, built, Collections.LIST[Value](), Collections.LIST[Value](), built_type)
+            fi
+
+            let result_type: Type mut
+            let error_arm: Value mut
+
+            let built_shape = union_thread_shape(built_type)
+
+            if built_shape? /\ built_shape.union_classy == shape.union_classy /\ !built_shape.classy.is_variant then
+                // The call returns the same union: the outcome as it is,
+                // with the default variant carried into it.
+                error_arm = built
+                result_type = built_type
+
+                let default_from = _condition_analyzer.try_get_variant_type_for_classy(subject_type, shape.default_variant)
+
+                if default_from? /\ !built_type.is_assignable_from(default_from) /\ built_shape.payload_type? /\ shape.payload_type? /\ !built_shape.payload_type.is_assignable_from(shape.payload_type) then
+                    let lub = Semantic.LEAST_UPPER_BOUND_MAP()
+
+                    lub.add(built_type)
+                    lub.add(subject_type)
+
+                    let joined = lub.get_result()
+
+                    if !joined? \/ union_thread_shape(joined)?.union_classy != shape.union_classy then
+                        _logger.error(location, "thread-result-mismatch", "cannot carry '{subject_type}' into '{built_type}'")
+                        return failed()
+                    fi
+
+                    result_type = joined
+                fi
+            else
+                let constructed: Type? mut = null
+
+                if side.parameter_index >= 0 then
+                    constructed = _union_with(shape.union_classy, subject_type, side.parameter_index, built_type)
+                elif side.parameter_index == UNION_THREAD_SHAPE.FIXED then
+                    if !side.error_type.is_assignable_from(built_type) then
+                        _logger.error(location, "thread-result-mismatch", "cannot convert '{built_type}' to '{side.error_type}', the field of '{error_variant.name}'")
+                        return failed()
+                    fi
+
+                    constructed = subject_type
+                else
+                    _logger.error(subject.location, "thread-default-variant-fields", "cannot use '{spelling}' on '{subject_type}': the field of '{error_variant.name}' is '{side.declared_type}', not one of its type parameters")
+                    return failed()
+                fi
+
+                if !constructed? then
+                    return failed()
+                fi
+
+                result_type = constructed
+
+                let wrapped = _construct_variant(location, result_type, error_variant, [built]:Value)
+
+                if !wrapped? then
+                    return failed()
+                fi
+
+                error_arm = wrapped
+            fi
+
+            let carried = _carry_variant(location, subject_type, result_type, shape.default_variant, held)
+
+            if !carried? then
+                return failed()
+            fi
+
+            let thread = IR.Values.UNION_THREAD(receiver, held, error_test, error_extract, error_local, error_arm, Collections.LIST[Value](), Collections.LIST[Value]([carried]:Value), result_type)
+
+            thread.converted_error = built
+            thread.error_variant = error_variant
+            thread.default_extract = build_default_variant_unwrap(location, IR.Values.STACK_TOP(subject_type), shape.union_classy, shape.default_variant)
+            thread.default_test = build_default_variant_isa(location, IR.Values.STACK_TOP(subject_type), shape.default_variant, bool_type)
+
+            return thread
+        si
+
+        // The union `union_classy` at the type arguments of `subject_type`,
+        // with the one at `index` replaced by `replacement`.
+        _union_with(union_classy: Semantic.Symbols.Classy, subject_type: Type, index: int, replacement: Type) -> Type? is
+            let actual = subject_type.arguments
+
+            if actual.count != union_classy.argument_names.count then
+                return null
+            fi
+
+            let arguments = Collections.LIST[Type]()
+
+            for i in 0..actual.count do
+                arguments.add(if i == index then replacement else actual[i] fi)
+            od
+
+            return Semantic.Types.GENERIC(LOCATION.internal, union_classy, arguments)
+        si
+
         // `subject ~> f(...)` passes the default variant's field, which
         // overload resolution over the field chose `chosen` for. Warns where
         // another overload in `group` takes the union itself and not the
@@ -501,6 +731,28 @@ namespace Syntax.Process is
             od
 
             return _construct_variant(location, result_type, variant, fields)
+        si
+    si
+
+    // What `||>` threads: the variant other than the default, its type at
+    // the subject's type arguments, its one field and that field's type
+    // there, the field's declared type, and which of the union's type
+    // parameters that is (or UNION_THREAD_SHAPE.FIXED or COMPOUND).
+    class UNION_ERROR_SIDE is
+        variant: Semantic.Symbols.VARIANT
+        variant_type: Type
+        error_field: Semantic.Symbols.Symbol
+        error_type: Type
+        declared_type: Type?
+        parameter_index: int
+
+        init(variant: Semantic.Symbols.VARIANT, variant_type: Type, error_field: Semantic.Symbols.Symbol, error_type: Type, declared_type: Type?, parameter_index: int) is
+            self.variant = variant
+            self.variant_type = variant_type
+            self.error_field = error_field
+            self.error_type = error_type
+            self.declared_type = declared_type
+            self.parameter_index = parameter_index
         si
     si
 
