@@ -1879,7 +1879,71 @@ namespace Syntax.Process is
                 )
             fi
 
-            memberwise.compile_expressions_state.value = ALL_OF(operands, bool_type)
+            memberwise.compile_expressions_state.value =
+                _exact_variant_equals(memberwise, owner_classy, self_value, other_value, inherited, ALL_OF(operands, bool_type), location)
+        si
+
+        // A variant whose instantiations convert to one another is handed
+        // an object of any instantiation, held as its union's interface, so
+        // its comparison tests and reads the other object through that
+        // interface. Where the other object is exactly this instantiation's
+        // class, as it is wherever the two values were built at the same
+        // type, it is narrowed once and its fields are read as the class's
+        // own; `through_interface` answers for any other object.
+        _exact_variant_equals(
+            memberwise: Trees.Expressions.MEMBERWISE_EQUALS,
+            owner: Semantic.Symbols.Classy,
+            self_value: Value,
+            other_value: Value,
+            inherited: Semantic.Symbols.Function?,
+            through_interface: Value,
+            location: Source.LOCATION
+        ) -> Value is
+            if !owner.is_variant \/ !IR.UNION_VARIANTS.converts(owner) then
+                return through_interface
+            fi
+
+            let exact_type = _own_instance_type(owner, location)
+
+            if !exact_type? then
+                return through_interface
+            fi
+
+            let bool_type = _innate_symbol_lookup.get_bool_type()
+            let narrowed = IR.LOCAL(".exact_other.{IR.TEMP.get_next_id()}", exact_type)
+
+            narrowed.holds_exact_class = true
+
+            let operands = Collections.LIST[Value]()
+
+            for i in 0..memberwise.members.count do
+                let member = memberwise.members[i]
+                let member_location = memberwise.member_locations[i]
+
+                let left = _load_member(self_value, owner, member, member_location)
+                let right = _load_member(narrowed.load(), owner, member, member_location)
+
+                if !left? \/ !right? then
+                    continue
+                fi
+
+                // Reported, where it is, by the comparison through the
+                // interface, which compares the same members.
+                operands.add(_compile_field_equals(left, right, member_location, false))
+            od
+
+            if inherited? then
+                operands.add(
+                    IR.Values.Call.INSTANCE(
+                        IR.Values.Load.SUPER(owner),
+                        inherited,
+                        Collections.LIST[Value]([other_value]),
+                        bool_type
+                    )
+                )
+            fi
+
+            return IR.Values.EXACT_CLASS_OR(other_value, narrowed, ALL_OF(operands, bool_type), through_interface, bool_type)
         si
 
         // `self`, at the owner's own type. A value type is loaded by

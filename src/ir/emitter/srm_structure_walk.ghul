@@ -250,6 +250,10 @@ namespace IR.Emitter is
                         next_method = next_method + 1
                     fi
 
+                    if UNION_FACES.has_variant_equals(declared) then
+                        next_method = next_method + 1
+                    fi
+
                     _handles.set_face_definition(declared, MetadataTokens.type_definition_handle(next_type))
                     next_type = next_type + 1
 
@@ -730,6 +734,111 @@ namespace IR.Emitter is
             if UNION_FACES.has_tag_override(classy) then
                 _write_tag_override(classy)
             fi
+
+            if UNION_FACES.has_variant_equals(classy) then
+                _write_variant_object_equals(classy)
+            fi
+        si
+
+        // A variant's Equals: where the other object is of the variant's
+        // own class, the variant's operator answers directly; an object of
+        // another variant is not equal; any other object, the same variant
+        // at other type arguments, goes to its union's Equals.
+        _write_variant_object_equals(variant: Classy) is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let context = IoC.CONTAINER.instance.cil_context
+            let object_type = lookup.get_object_type()
+
+            let `union = UNION_FACES.union_of(variant)!
+            let union_type: Semantic.Types.Type? mut = null
+
+            for ancestor in variant.ancestors do
+                let definition =
+                    if let generic: Semantic.Symbols.GENERIC = ancestor.symbol then
+                        generic.symbol
+                    else
+                        ancestor.symbol
+                    fi
+
+                if definition == `union then
+                    union_type = ancestor
+                fi
+            od
+
+            assert union_type? else "variant {variant} does not name its union {`union} as an ancestor"
+
+            // A variant whose own operator takes something other than its
+            // union leaves every comparison to the union.
+            let operator = Semantic.KNOWN_MEMBERS.declared(variant, "=~", Semantic.KNOWN_SIGNATURE([cast Semantic.Types.Type?(union_type)]))
+            let get_type = Semantic.KNOWN_MEMBERS.find(object_type, "get_type", Semantic.KNOWN_SIGNATURE(Collections.LIST[Semantic.Types.Type?]()))!
+
+            let body = SRM_METHOD_BODY_EMITTER()
+            let other = IR.LABEL()
+            let rejected = IR.LABEL()
+            let tagged = IR.LABEL()
+            let runtime_type = context.resolve_call_target(get_type)
+
+            body.ldarg(1)
+            body.branch(System.Reflection.Metadata.ILOpCode.BRFALSE, rejected)
+
+            if operator? then
+                body.ldarg(1)
+                body.call(runtime_type)
+                body.ldarg(0)
+                body.call(runtime_type)
+                body.branch(System.Reflection.Metadata.ILOpCode.BNE_UN, other)
+
+                body.ldarg(0)
+                body.ldarg(1)
+                body.cast_class(context.resolve_class_type_token(variant.own_instantiation))
+                body.call(context.resolve_call_target(operator))
+                body.ret()
+
+                body.mark_label(other)
+            fi
+
+            // An object of another variant is turned away by its tag,
+            // which this variant knows without asking itself.
+            body.ldarg(1)
+            body.is_instance(cast EntityHandle(_handles.tag_base(`union)))
+            body.op(System.Reflection.Metadata.ILOpCode.DUP)
+            body.branch(System.Reflection.Metadata.ILOpCode.BRTRUE, tagged)
+            body.pop()
+            body.branch(System.Reflection.Metadata.ILOpCode.BR, rejected)
+
+            body.mark_label(tagged)
+            body.call_virtual(cast EntityHandle(_handles.tag_method(`union)))
+            body.ldc_i4(UNION_FACES.variant_index(variant))
+            body.branch(System.Reflection.Metadata.ILOpCode.BNE_UN, rejected)
+
+            // The union's Equals is written by the compiler with no symbol
+            // behind it, so it is reached by name and signature.
+            let union_equals =
+                _assembly.add_named_member_reference(
+                    context.resolve_class_type_token(union_type),
+                    "Equals",
+                    "Equals {union_type}",
+                    _signatures.object_equals_signature())
+
+            body.ldarg(0)
+            body.ldarg(1)
+            body.call(cast EntityHandle(union_equals))
+            body.ret()
+
+            body.mark_label(rejected)
+            body.ldc_i4(0)
+            body.ret()
+
+            let definition =
+                _assembly.add_method_definition(
+                    SRM_FLAGS.object_equals_override_attributes(),
+                    cast System.Reflection.MethodImplAttributes(0),
+                    _assembly.get_or_add_string("Equals"),
+                    _assembly.get_or_add_blob(_signatures.object_equals_signature()),
+                    body.flush(_assembly),
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _mark_compiler_generated(cast EntityHandle(definition))
         si
 
         // A variant's answer to its union's tag: its own index.
@@ -767,6 +876,7 @@ namespace IR.Emitter is
             let rejected = IR.LABEL()
 
             if UNION_FACES.has_tag(classy) then
+
                 let tag_base = cast EntityHandle(_handles.tag_base(classy))
                 let tag = cast EntityHandle(_handles.tag_method(classy))
 
