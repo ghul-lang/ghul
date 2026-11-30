@@ -534,6 +534,14 @@ namespace Syntax.Process is
         si
 
         _visit_binary(binary: Trees.Expressions.BINARY) is
+            _visit_binary(binary, false)
+        si
+
+        // `formals_pushed` is set on the walk that follows pushing the
+        // chosen operator's formals into operands naming a function, so
+        // that an operand no formal made a function value of is reported
+        // rather than pushed again.
+        _visit_binary(binary: Trees.Expressions.BINARY, formals_pushed: bool) is
             binary.compile_expressions_state.value = null
 
             // An operand with no type - a reference to a local variable
@@ -561,8 +569,19 @@ namespace Syntax.Process is
 
             let left_value mut = binary.left.value
             let right_value mut = binary.right.value
-            let left_is_consumable = left_value.check_is_consumable(_logger, binary.left.location)
-            let right_is_consumable = right_value.check_is_consumable(_logger, binary.right.location)
+
+            // An operand naming a type, a variant or an overloaded function
+            // is a function value only once a formal gives it the
+            // parameters to pick a constructor or an overload by, as a
+            // call argument naming one is. Until resolution has chosen the
+            // operator it is offered as an error-typed argument, which
+            // every formal accepts, and checked once the formal has been
+            // pushed into it.
+            let left_names_function = _names_function(binary.left)
+            let right_names_function = _names_function(binary.right)
+
+            let left_is_consumable = left_names_function \/ left_value.check_is_consumable(_logger, binary.left.location)
+            let right_is_consumable = right_names_function \/ right_value.check_is_consumable(_logger, binary.right.location)
 
             // Neither operand settled: an operand whose type is a
             // placeholder offers no candidates of its own, so with
@@ -603,12 +622,15 @@ namespace Syntax.Process is
             // takes only the right operand (left is the receiver). The
             // retry helper updates the lists in place when it re-walks,
             // so the two paths can't share storage.
-            let binary_argument_values = Collections.LIST[Value]([left_value, right_value])
-            let binary_argument_types = Collections.LIST[Type]([left_value.type!, right_value.type!])
+            let left_argument = _operand_argument(binary.left, left_value, left_names_function)
+            let right_argument = _operand_argument(binary.right, right_value, right_names_function)
+
+            let binary_argument_values = Collections.LIST[Value]([left_argument, right_argument])
+            let binary_argument_types = Collections.LIST[Type]([left_argument.type!, right_argument.type!])
             let binary_argument_expressions = Collections.LIST[Trees.Expressions.Expression]([binary.left, binary.right])
 
-            let member_argument_values = Collections.LIST[Value]([right_value])
-            let member_argument_types = Collections.LIST[Type]([right_value.type!])
+            let member_argument_values = Collections.LIST[Value]([right_argument])
+            let member_argument_types = Collections.LIST[Type]([right_argument.type!])
             let member_argument_expressions = Collections.LIST[Trees.Expressions.Expression]([binary.right])
 
             let binary_function_group: Semantic.Symbols.FUNCTION_GROUP mut
@@ -667,7 +689,7 @@ namespace Syntax.Process is
             // diagnostic, which says what is actually wrong.
             let declined_absent_receiver mut = false
 
-            if let binary.left.value?, value.type? then
+            if let binary.left.value?, value.type? /\ !left_names_function then
                 let member_candidates =
                     _instance_operator_candidates(
                         binary.operation.location,
@@ -743,13 +765,57 @@ namespace Syntax.Process is
                 fi
             fi
 
+            // The chosen operator's formal picks the constructor or the
+            // overload an operand naming a function stands for, as a
+            // call's formal does for an argument naming one. Everything
+            // read off the operands above is stale once one has been
+            // walked again, so resolve the whole operator afresh.
+            if function? /\ !formals_pushed /\ _push_formals_into_named_functions(binary, function, left_names_function, right_names_function) then
+                _visit_binary(binary, true)
+
+                return
+            fi
+
+            // An operand naming a function that no formal turned into a
+            // function value is reported as the value it still is.
+            if
+                (left_names_function /\ !(binary.left.value?.is_consumable ?? false)) \/
+                (right_names_function /\ !(binary.right.value?.is_consumable ?? false))
+            then
+                // A placeholder operand leaves the formal open, so nothing
+                // has picked a constructor or an overload yet: wait for the
+                // walk that settles it.
+                if
+                    _defer_on_unsettled_operand(
+                        binary,
+                        binary.operation.location,
+                        binary.left.value?.type,
+                        binary.right.value?.type
+                    )
+                then
+                    return
+                fi
+
+                if left_names_function then
+                    Value.check_is_consumable(_logger, binary.left.location, binary.left.value)
+                fi
+
+                if right_names_function then
+                    Value.check_is_consumable(_logger, binary.right.location, binary.right.value)
+                fi
+
+                binary.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), binary.location)
+
+                return
+            fi
+
             if function? then
                 // An operand that was waiting for a type now has the
                 // resolved formal to take one from. Everything read off
                 // the operands above is stale once it has been walked
                 // again, so resolve the whole operator afresh.
                 if _resolve_deferred_operands(binary, function) then
-                    _visit_binary(binary)
+                    _visit_binary(binary, formals_pushed)
 
                     return
                 fi
@@ -1002,6 +1068,86 @@ namespace Syntax.Process is
                 binary.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), binary.location)
             fi
         si
+
+        // Push the formal `function` takes each operand naming a function
+        // at into that operand and walk it again, where the formal is a
+        // function type to pick a constructor or an overload by. True when
+        // an operand was walked again.
+        _push_formals_into_named_functions(
+            binary: Trees.Expressions.BINARY,
+            function: Semantic.Symbols.Function,
+            left_names_function: bool,
+            right_names_function: bool
+        ) -> bool is
+            let left_formal =
+                if left_names_function /\ !function.is_instance then _function_formal(function, 0) else null fi
+
+            let right_formal =
+                if right_names_function then _function_formal(function, if function.is_instance then 0 else 1 fi) else null fi
+
+            let pushed mut = false
+
+            if let formal = left_formal then
+                binary.left.set_expected_type(formal, "{{0}} is not assignable to {{1}}")
+                _visitor.rewalk(binary.left)
+
+                pushed = true
+            fi
+
+            if let formal = right_formal then
+                binary.right.set_expected_type(formal, "{{0}} is not assignable to {{1}}")
+                _visitor.rewalk(binary.right)
+
+                pushed = true
+            fi
+
+            return pushed
+        si
+
+        // The function type `function` takes at `index`, or null. Unlike
+        // _formal_type, a formal naming the operator's own type parameters
+        // is kept: the parameters pick the constructor or the overload, and
+        // what it returns binds them.
+        _function_formal(function: Semantic.Symbols.Function, index: int) -> Type? is
+            if index >= function.arguments.count then
+                return null
+            fi
+
+            let formal = function.arguments[index]
+
+            return if formal.is_function then formal else null fi
+        si
+
+        // Whether `operand` names a type, a variant or an overloaded
+        // function, which has no value until a formal picks a constructor
+        // or an overload for it.
+        _names_function(operand: Trees.Expressions.Expression) -> bool is
+            let value = operand.value
+
+            if !value? \/ value.is_consumable then
+                return false
+            fi
+
+            if value.is_type_expression then
+                return true
+            fi
+
+            if let load: Load.SYMBOL = value then
+                return load.symbol.is_function_group
+            fi
+
+            return false
+        si
+
+        // What overload resolution is offered for an operand: its value,
+        // or, for one naming a function, an error-typed stand-in that
+        // every formal accepts until the chosen formal is pushed into it.
+        _operand_argument(operand: Trees.Expressions.Expression, value: Value, names_function: bool) -> Value =>
+            if names_function then
+                DUMMY(Semantic.Types.ERROR(), operand.location)
+            else
+                value
+            fi
 
         // No operator resolves against an operand whose type is still an
         // inference placeholder, and the walk that settles it has not
