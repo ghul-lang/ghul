@@ -2266,6 +2266,53 @@ namespace Syntax.Process is
                     return (slot, null, null, null)
                 fi
 
+                // With no slot that settles the literal's return, a failed
+                // `!` returns its error where the literal's own return is of
+                // the union, as in a named function. That return is known
+                // only once the body has produced it, so the first walk
+                // waits for the next.
+                if
+                    let literal_origin = function.literal_return_origin /\
+                    function.return_type_was_inferred /\
+                    _slot_leaves_return_to_literal(function.slot_return_type, expected_union)
+                then
+                    function.unwrap_waits_on_union = expected_union
+
+                    if literal_origin.lower_bounds.count == 0 then
+                        Semantic.OBLIGATIONS.defer(Semantic.OBLIGATIONS.UNWRAP_LITERAL_RETURN, Semantic.Types.INFERRED_VARIABLE_TYPE(literal_origin), function.location)
+
+                        return null
+                    fi
+
+                    // The walk before settled the return at what the body
+                    // produced, a variant of the union, which the error
+                    // joins to make the union.
+                    if
+                        let settled = literal_origin.try_get_inferred_type() /\
+                        settled.is_settled /\
+                        _condition_analyzer.get_classy_for_narrowing(settled) != expected_union /\
+                        _is_of_union(settled, expected_union)
+                    then
+                        function.unwrap_joins_return = true
+
+                        return (null, literal_origin, null, null)
+                    fi
+
+                    if let target = _inferred_target_from_returns(literal_origin, expected_union) then
+                        function.unwrap_joins_return = true
+
+                        if let returned = target.returned then
+                            function.propagates_at = returned
+
+                            if let settled = function.return_type /\ settled.is_settled /\ !settled.is_inferred then
+                                function.set_return_type(function.widen_to_propagated(settled))
+                            fi
+                        fi
+
+                        return target
+                    fi
+                fi
+
                 return null
             fi
 
@@ -2275,6 +2322,26 @@ namespace Syntax.Process is
                 return null
             fi
 
+            return _inferred_target_from_returns(origin, expected_union)
+        si
+
+        // Whether a literal's slot leaves what the literal returns to the
+        // literal: it has none, or none settled yet, or it settled at a
+        // variant of the union, as a generic function's type argument does
+        // from the literal's own return, which the error then widens.
+        _slot_leaves_return_to_literal(slot: Type?, expected_union: Semantic.Symbols.Classy) -> bool is
+            if !slot? \/ !slot.is_settled then
+                return true
+            fi
+
+            let classy = _condition_analyzer.get_classy_for_narrowing(slot)
+
+            return classy? /\ classy != expected_union /\ _is_of_union(slot, expected_union)
+        si
+
+        // As `_inferred_propagation_target`, for a return whose origin
+        // `origin` the function's returns join.
+        _inferred_target_from_returns(origin: Semantic.Symbols.Variable, expected_union: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, joined_elsewhere: Type?, widenable: Semantic.Symbols.Variable?)? is
             let returns_the_union = origin.lower_bounds |> any(bound => _is_of_union(bound, expected_union))
 
             if !returns_the_union then
