@@ -5,9 +5,6 @@ namespace Syntax.Process is
     @IF.not.dotnet()
     use IFileSystem = SOURCE_CORE_FILE_SYSTEM
 
-    @IF.not.dotnet()
-    use IDirectoryInfo = SOURCE_CORE_DIRECTORY_INFO
-
     use Source
     use Trees
 
@@ -17,19 +14,10 @@ namespace Syntax.Process is
         _file_system: IFileSystem
         _depth: int
 
-        // The namespace name each folder answered, by full path. Finding it
-        // tests every folder up to the project root for a project marker,
-        // which costs file-system calls on every edit of a file with
-        // top-level statements. A marker added or removed changes the
-        // project, and the analyser is started again for a new project, so
-        // a name stays good for as long as this instance lives.
-        _folder_names: Collections.MAP[string, string]
-
         init(file_system: IFileSystem) is
             super.init()
 
             _file_system = file_system
-            _folder_names = Collections.MAP[string, string]()
         si
 
         apply(node: Node) is
@@ -64,37 +52,35 @@ namespace Syntax.Process is
             elif seen_any_other_definitions then
                 let root_namespace_name: string mut
 
-                let is_root = IoC.CONTAINER.instance.build_flags.want_global_namespace
+                let build_flags = IoC.CONTAINER.instance.build_flags
+
+                // A session's cells and submissions each keep a namespace of
+                // their own, named for the cell, so a later one can redefine
+                // what an earlier one defined. Any other file's global
+                // definitions go in the root namespace itself, visible from
+                // every other file, namespaced or not.
+                let is_root = !build_flags.submission_name? /\ !build_flags.want_cells
 
                 if is_root then
-                    // A block of the root namespace itself, so every
-                    // file's global definitions are visible from every
-                    // other file, namespaced or not.
                     root_namespace_name = ""
+                elif let submission_name = build_flags.submission_name then
+                    root_namespace_name = submission_name
                 else
-                    // The per-file name keeps each file's global
-                    // definitions private to that file.
                     let first_node = list |> first()
                     let path = first_node!.location.file_name
 
-                    root_namespace_name =
-                        IoC.CONTAINER.instance.build_flags.submission_name ??
-                        if IoC.CONTAINER.instance.build_flags.want_cells then
-                            let stem = convert_file_name_to_identifier(
-                                _file_system.path.get_file_name_without_extension(_local_path(path)) ?? "")
+                    let stem = convert_file_name_to_identifier(
+                        _file_system.path.get_file_name_without_extension(_local_path(path)) ?? "")
 
-                            // The session's cells, in the order their files
-                            // are walked, which is the order they were given:
-                            // a cell's closed-hierarchy decisions are made
-                            // over the cells up to and including its own.
-                            if !IoC.CONTAINER.instance.build_flags.session_cell_names.contains(stem) then
-                                IoC.CONTAINER.instance.build_flags.session_cell_names.add(stem)
-                            fi
+                    // The session's cells, in the order their files are
+                    // walked, which is the order they were given: a cell's
+                    // closed-hierarchy decisions are made over the cells up
+                    // to and including its own.
+                    if !build_flags.session_cell_names.contains(stem) then
+                        build_flags.session_cell_names.add(stem)
+                    fi
 
-                            stem
-                        else
-                            get_namespace_name(path)
-                        fi
+                    root_namespace_name = stem
                 fi
 
                 let new_definitions = Collections.LIST[Definitions.Definition](
@@ -147,12 +133,6 @@ namespace Syntax.Process is
             return result
         si
 
-        is_root_directory(info: IDirectoryInfo) -> bool is
-            let root_path = _file_system.path.get_path_root(info.full_name)
-
-            return root_path =~ info.full_name
-        si
-
         convert_file_name_to_identifier(name: string mut) -> string static is
             if name.length == 0 then
                 return name
@@ -164,14 +144,8 @@ namespace Syntax.Process is
                     .replace('.', '_') |>
                     filter(c => c.is_letter_or_digit \/ c == '_') |> join("")
 
-            // Filesystem root names ("/", "C:\\") and any other input
-            // whose characters are all dropped by the filter reduce to
-            // empty here. The post-parse pass walks up parent
-            // directories when no project or test marker marks the
-            // project root, so a file opened from a path with no
-            // upstream marker can deliver such a name. Earlier versions
-            // crashed on the index below, taking down the whole
-            // build pipeline (hover, completion, …) for the file.
+            // A name whose characters are all dropped by the filter,
+            // such as "/" or "+++", reduces to empty here.
             if name.length == 0 then
                 return name
             fi
@@ -181,21 +155,6 @@ namespace Syntax.Process is
             fi
 
             return name
-        si
-
-        get_namespace_name(path: string) -> string is
-            let local_path = _local_path(path)
-
-            let result mut =
-                convert_file_name_to_identifier(
-                    _file_system.path.get_file_name_without_extension(local_path) ?? ""
-                )
-
-            let folder = _file_system.path.get_directory_name(local_path) ?? ""
-
-            result = "{get_namespace_name_for_folder(folder)}{result}"
-
-            return result
         si
 
         // A file named by a file: URI, as an editor names one, is read from
@@ -240,56 +199,6 @@ namespace Syntax.Process is
             fi
 
             return decoded
-        si
-
-        get_namespace_name_for_folder(path: string? mut) -> string is
-            let original_path = path
-
-            if !path? \/ path =~ "" then
-                path = _file_system.directory.get_current_directory()
-            fi
-
-            let info = _file_system.directory_info.`new(path)
-
-            let result = get_namespace_name_for_folder(info)
-
-            return result
-        si
-
-        get_namespace_name_for_folder(info: IDirectoryInfo) -> string is
-            let cached: string mut
-
-            if _folder_names.try_get_value(info.full_name, cached ref) then
-                return cached
-            fi
-
-            let result = _find_namespace_name_for_folder(info)
-
-            _folder_names[info.full_name] = result
-
-            return result
-        si
-
-        // A folder that is not on disk holds no marker, so a source whose path
-        // names folders that do not exist - one an editor holds only in memory
-        // - is named as it would be if they existed and were empty.
-        _find_namespace_name_for_folder(info: IDirectoryInfo) -> string is
-            let result mut = "{convert_file_name_to_identifier(info.name)}__"
-
-            if
-                _file_system.directory.exists(info.full_name) /\
-                (_file_system.file.exists(_file_system.path.combine(info.full_name, "test.json")) \/
-                _file_system.file.exists(_file_system.path.combine(info.full_name, "ghul-project.json")) \/
-                _file_system.directory.get_files(info.full_name, "*.ghulproj").count > 0)
-            then
-                return result
-            fi
-
-            if info.parent? /\ !is_root_directory(info) then
-                result = "{get_namespace_name_for_folder(info.parent!)}{result}"
-            fi
-
-            return result
         si
 
         pre(`namespace: Definitions.NAMESPACE) -> bool is
