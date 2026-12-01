@@ -2266,7 +2266,7 @@ let e = 5 |> $();                // the same call, written out
 
 Separate the operator name from `|>` with a space. The scanner reads a sequence of operator characters as one token, so `5 |>$` is one operator named `|>$`, not two operators.
 
-The propagating thread-first operator `&|>` is `|>` with absence propagation, in the same way that `?.` is member access with absence propagation. The left value must be optional. When the left value is absent, `&|>` does not make the call, does not evaluate the argument expressions (as `?.` does not), and gives the absent value. When the left value is present, `&|>` passes its unwrapped value, exactly as `|>` passes a value. The result is always optional. A callee that returns a non-optional `U` gives `U?`, as `?.` does with a member's type. `~>` is an earlier spelling of `&|>` and means exactly the same. A void callee is not called when the value is absent:
+The propagating thread-first operator `&|>` is `|>` with absence propagation, in the same way that `?.` is member access with absence propagation. The left value must be optional. When the left value is absent, `&|>` does not make the call, does not evaluate the argument expressions (as `?.` does not), and gives the absent value. When the left value is present, `&|>` passes its unwrapped value, exactly as `|>` passes a value. The result is always optional. A callee that returns a non-optional `U` gives `U?`, as `?.` does with a member's type. `~>` is an earlier spelling of `&|>` and means exactly the same; the formatter writes it as `&|>`. A void callee is not called when the value is absent:
 
 ```ghul
 parse_port(s: string) -> int?;
