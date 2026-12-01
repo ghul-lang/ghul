@@ -27,39 +27,13 @@ namespace Syntax.Process is
             let target = _visitor.try_get_narrowing_target(subject)
             let declared = if target? then _flow.declared_type_of(target) else null fi
 
-            if declared? /\ declared.is_optional then
-                return null
-            fi
-
-            let declared_shape = if declared? then union_thread_shape(declared) else null fi
-            let shape = union_thread_shape(subject_type)
-
-            if shape? then
-                // Statically the default variant, or narrowed to it by flow:
-                // the test can't fail.
-                if shape.classy.is_variant then
-                    shape.is_proved_present =
-                        !declared_shape? \/
-                        declared_shape.classy.is_variant \/
-                        !target? \/
-                        _flow.symbol_fact_validated(target)
-                fi
-
-                return shape
-            fi
-
-            // Narrowed by flow to another variant: the union's meaning,
-            // over the declared type, and the call never runs.
-            if declared_shape? then
-                let classy = _condition_analyzer.get_classy_for_narrowing(subject_type)
-
-                if classy? /\ classy.is_variant /\ classy.owner == declared_shape.union_classy then
-                    declared_shape.is_proved_absent = true
-                    return declared_shape
-                fi
-            fi
-
-            return null
+            return UNION_THREAD_SHAPE.choose_meaning(
+                declared? /\ declared.is_optional,
+                if declared? /\ !declared.is_optional then union_thread_shape(declared) else null fi,
+                union_thread_shape(subject_type),
+                () => _condition_analyzer.get_classy_for_narrowing(subject_type),
+                () => !target? \/ _flow.symbol_fact_validated(target)
+            )
         si
 
         // The type of a `~>` or `?.` whose subject is the result of a rule
@@ -195,23 +169,8 @@ namespace Syntax.Process is
             // union's type parameters, the result is the union with that
             // parameter replaced.
             let declared_type = default_variant.find_member(field_name)?.type
-            let parameter_index mut = UNION_THREAD_SHAPE.FIXED
 
-            if declared_type? then
-                if declared_type.is_type_variable then
-                    parameter_index = UNION_THREAD_SHAPE.COMPOUND
-
-                    for i in 0..union_classy.argument_names.count do
-                        if default_variant.type_parameter_at(i) == declared_type.symbol then
-                            parameter_index = i
-                        fi
-                    od
-                elif declared_type.arguments.count > 0 then
-                    parameter_index = UNION_THREAD_SHAPE.COMPOUND
-                fi
-            fi
-
-            shape.set_field(field_name, payload_type, declared_type, parameter_index)
+            shape.set_field(field_name, payload_type, declared_type, UNION_THREAD_SHAPE.parameter_index_of(default_variant, union_classy, declared_type))
 
             return shape
         si
@@ -394,17 +353,12 @@ namespace Syntax.Process is
         // null, where the union has any other number of variants or that
         // variant holds other than one field.
         union_error_side(shape: UNION_THREAD_SHAPE, subject: Trees.Expressions.Expression) -> UNION_ERROR_SIDE? is
-            if shape.others.count != 1 then
-                _logger.error(subject.location, "thread-error-variants", "cannot use '||>' on '{shape.subject_type}': it has {shape.others.count} variants besides '{shape.default_variant.name}'")
+            if let reason = UNION_ERROR_SIDE.unthreadable_reason(shape) then
+                _logger.error(subject.location, "thread-error-variants", "cannot use '||>' on '{shape.subject_type}': {reason}")
                 return null
             fi
 
             let variant = shape.others[0]
-
-            if variant.field_count != 1 \/ variant.own_field_count != 1 then
-                _logger.error(subject.location, "thread-error-variants", "cannot use '||>' on '{shape.subject_type}': its '{variant.name}' does not hold exactly one field")
-                return null
-            fi
 
             let field_name = variant.get_destructure_member_name(0)
             let variant_type = _condition_analyzer.try_get_variant_type_for_classy(shape.subject_type, variant)
@@ -416,23 +370,8 @@ namespace Syntax.Process is
             fi
 
             let declared_type = variant.find_member(field_name)?.type
-            let parameter_index mut = UNION_THREAD_SHAPE.FIXED
 
-            if declared_type? then
-                if declared_type.is_type_variable then
-                    parameter_index = UNION_THREAD_SHAPE.COMPOUND
-
-                    for i in 0..shape.union_classy.argument_names.count do
-                        if variant.type_parameter_at(i) == declared_type.symbol then
-                            parameter_index = i
-                        fi
-                    od
-                elif declared_type.arguments.count > 0 then
-                    parameter_index = UNION_THREAD_SHAPE.COMPOUND
-                fi
-            fi
-
-            return UNION_ERROR_SIDE(variant, variant_type, error_field!, error_type, declared_type, parameter_index)
+            return UNION_ERROR_SIDE(variant, variant_type, error_field!, error_type, declared_type, UNION_THREAD_SHAPE.parameter_index_of(variant, shape.union_classy, declared_type))
         si
 
         // The type `||>`'s call is checked against: what the subject's
@@ -755,6 +694,23 @@ namespace Syntax.Process is
             self.declared_type = declared_type
             self.parameter_index = parameter_index
         si
+
+        // Why `||>` can't thread `shape`'s error side, or null when it can:
+        // there must be exactly one variant besides the default one, and
+        // it must hold exactly one field of its own.
+        unthreadable_reason(shape: UNION_THREAD_SHAPE) -> string? static is
+            if shape.others.count != 1 then
+                return "it has {shape.others.count} variants besides '{shape.default_variant.name}'"
+            fi
+
+            let variant = shape.others[0]
+
+            if variant.field_count != 1 \/ variant.own_field_count != 1 then
+                return "its '{variant.name}' does not hold exactly one field"
+            fi
+
+            return null
+        si
     si
 
     // What `~>` and `?.` act on when the subject is a union with a default
@@ -796,6 +752,81 @@ namespace Syntax.Process is
             self.payload_type = payload_type
             self.declared_type = declared_type
             self.parameter_index = parameter_index
+        si
+
+        // Which of `union_classy`'s type parameters `variant`'s field is
+        // declared as: its index, FIXED for a type that isn't built from
+        // the parameters, or COMPOUND for one built from them without
+        // being one.
+        parameter_index_of(variant: Semantic.Symbols.VARIANT, union_classy: Semantic.Symbols.Classy, declared_type: Type?) -> int static is
+            if !declared_type? then
+                return FIXED
+            fi
+
+            if declared_type.is_type_variable then
+                for i in 0..union_classy.argument_names.count do
+                    if variant.type_parameter_at(i) == declared_type.symbol then
+                        return i
+                    fi
+                od
+
+                return COMPOUND
+            fi
+
+            if declared_type.arguments.count > 0 then
+                return COMPOUND
+            fi
+
+            return FIXED
+        si
+
+        // The meaning of a thread on a subject whose declared type has
+        // `declared_shape` and whose flow-narrowed type has `shape`; either
+        // is null where that type is not a union with a default variant.
+        // Null keeps the optional meaning, which a subject declared
+        // optional always has, whatever flow has narrowed it to.
+        //
+        // - `narrowed_classy` gives the classy the narrowed type was
+        //   narrowed to, asked only when `shape` is null.
+        // - `fact_validated` says whether flow's fact about the subject
+        //   holds, asked only when the default variant can be proved only
+        //   by flow.
+        choose_meaning(
+            declared_optional: bool,
+            declared_shape: UNION_THREAD_SHAPE?,
+            shape: UNION_THREAD_SHAPE?,
+            narrowed_classy: () -> Semantic.Symbols.Classy?,
+            fact_validated: () -> bool
+        ) -> UNION_THREAD_SHAPE? static is
+            if declared_optional then
+                return null
+            fi
+
+            if shape? then
+                // Statically the default variant, or narrowed to it by flow:
+                // the test can't fail.
+                if shape.classy.is_variant then
+                    shape.is_proved_present =
+                        !declared_shape? \/
+                        declared_shape.classy.is_variant \/
+                        fact_validated()
+                fi
+
+                return shape
+            fi
+
+            // Narrowed by flow to another variant: the union's meaning,
+            // over the declared type, and the call never runs.
+            if declared_shape? then
+                let classy = narrowed_classy()
+
+                if classy? /\ classy.is_variant /\ classy.owner == declared_shape.union_classy then
+                    declared_shape.is_proved_absent = true
+                    return declared_shape
+                fi
+            fi
+
+            return null
         si
     si
 si

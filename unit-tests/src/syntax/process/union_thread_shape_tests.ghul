@@ -1,0 +1,265 @@
+namespace Syntax.Process.UnitTests is
+    use Collections.LIST
+
+    use Source.LOCATION
+
+    use Semantic.Symbols.CLASS
+    use Semantic.Symbols.Classy
+    use Semantic.Symbols.UNION
+    use Semantic.Symbols.VARIANT
+    use Semantic.Types.Type
+
+    use Assertions
+
+    // Tests for the decisions behind `&|>`, `?.` and `||>` on a union with
+    // a default variant: which meaning a thread takes from the declared and
+    // the flow-narrowed type, which of the union's type parameters a
+    // variant's field is, and whether `||>` can thread the error side.
+    // Each fixture is `union Outcome[T, E] is DONE(value: T) default; ...`
+    // built from symbols, with the variants' fields declared directly.
+    class UNION_THREAD_SHAPE_TESTS is
+        init() is si
+
+        loc() -> LOCATION => LOCATION("test.ghul", 1, 1, 1, 1)
+
+        names(values: string[]) -> LIST[string] => LIST[string](values)
+
+        make_union(name: string) -> UNION =>
+            UNION(loc(), loc(), Semantic.BLOCK_SCOPE(), name, names(["T", "E"]), Semantic.BLOCK_SCOPE())
+
+        // A variant of `owner` declaring the union's two type parameters,
+        // as a variant of a generic union does.
+        make_variant(owner: UNION, name: string) -> VARIANT is
+            let variant = VARIANT(loc(), loc(), owner, name, names(["T", "E"]), owner)
+            variant.declare_type(loc(), "T", 0, null)
+            variant.declare_type(loc(), "E", 1, null)
+            return variant
+        si
+
+        with_fields(variant: VARIANT, count: int) -> VARIANT is
+            for i in 0..count do
+                variant.declare_variable(loc(), "f{i}", false, null)
+            od
+
+            return variant
+        si
+
+        parameter_type(variant: VARIANT, index: int) -> Type => variant.type_parameter_at(index)!.type!
+
+        class_type(name: string) -> Type is
+            let c = CLASS(loc(), loc(), Semantic.BLOCK_SCOPE(), name, names([]), Semantic.BLOCK_SCOPE())
+            c.set_type(Semantic.Types.NAMED(c))
+            return c.type!
+        si
+
+        generic_class_type(name: string, argument: Type) -> Type is
+            let c = CLASS(loc(), loc(), Semantic.BLOCK_SCOPE(), name, names(["X"]), Semantic.BLOCK_SCOPE())
+            return Semantic.Types.GENERIC(loc(), c, LIST[Type]([argument]))
+        si
+
+        // The shape of a thread on a value whose type is `classy`: the
+        // union itself, or one of its variants.
+        shape(owner: UNION, classy: Classy, default_variant: VARIANT) -> UNION_THREAD_SHAPE =>
+            UNION_THREAD_SHAPE(owner, classy, default_variant, Semantic.Types.NAMED(classy))
+
+        never_classy() -> Classy? is
+            fail("the narrowed classy was asked for")
+            return null
+        si
+
+        never_validated() -> bool is
+            fail("flow's fact was asked about")
+            return false
+        si
+
+        // === parameter_index_of ===
+
+        @test()
+        Parameter_index_of__a_field_declared_as_the_unions_first_parameter__is_0() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+
+            are_equal(0, UNION_THREAD_SHAPE.parameter_index_of(done, owner, parameter_type(done, 0)))
+        si
+
+        @test()
+        Parameter_index_of__a_field_declared_as_the_unions_second_parameter__is_1() is
+            let owner = make_union("Outcome")
+            let failed = make_variant(owner, "FAILED")
+
+            are_equal(1, UNION_THREAD_SHAPE.parameter_index_of(failed, owner, parameter_type(failed, 1)))
+        si
+
+        @test()
+        Parameter_index_of__a_field_of_a_fixed_type__is_FIXED() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+
+            are_equal(UNION_THREAD_SHAPE.FIXED, UNION_THREAD_SHAPE.parameter_index_of(done, owner, class_type("string")))
+        si
+
+        @test()
+        Parameter_index_of__a_field_with_no_declared_type__is_FIXED() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+
+            are_equal(UNION_THREAD_SHAPE.FIXED, UNION_THREAD_SHAPE.parameter_index_of(done, owner, null))
+        si
+
+        @test()
+        Parameter_index_of__a_field_built_from_a_parameter_without_being_one__is_COMPOUND() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let list_of_t = generic_class_type("LIST", parameter_type(done, 0))
+
+            are_equal(UNION_THREAD_SHAPE.COMPOUND, UNION_THREAD_SHAPE.parameter_index_of(done, owner, list_of_t))
+        si
+
+        @test()
+        Parameter_index_of__a_type_variable_that_is_not_one_of_the_unions_parameters__is_COMPOUND() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let elsewhere = Semantic.Symbols.CLASSY_GENERIC_ARGUMENT(loc(), make_union("Other"), "T", 0)
+
+            are_equal(UNION_THREAD_SHAPE.COMPOUND, UNION_THREAD_SHAPE.parameter_index_of(done, owner, elsewhere.type!))
+        si
+
+        // === UNION_ERROR_SIDE.unthreadable_reason ===
+
+        @test()
+        Unthreadable_reason__one_other_variant_holding_one_field__is_null() is
+            let owner = make_union("Outcome")
+            let done = with_fields(make_variant(owner, "DONE"), 1)
+            let s = shape(owner, owner, done)
+            s.others.add(with_fields(make_variant(owner, "FAILED"), 1))
+
+            is_null(UNION_ERROR_SIDE.unthreadable_reason(s))
+        si
+
+        @test()
+        Unthreadable_reason__two_other_variants__counts_them() is
+            let owner = make_union("Outcome")
+            let done = with_fields(make_variant(owner, "DONE"), 1)
+            let s = shape(owner, owner, done)
+            s.others.add(with_fields(make_variant(owner, "FAILED"), 1))
+            s.others.add(with_fields(make_variant(owner, "TIMED_OUT"), 1))
+
+            are_equal("it has 2 variants besides 'DONE'", UNION_ERROR_SIDE.unthreadable_reason(s))
+        si
+
+        @test()
+        Unthreadable_reason__no_other_variant__counts_none() is
+            let owner = make_union("Outcome")
+            let done = with_fields(make_variant(owner, "DONE"), 1)
+
+            are_equal("it has 0 variants besides 'DONE'", UNION_ERROR_SIDE.unthreadable_reason(shape(owner, owner, done)))
+        si
+
+        @test()
+        Unthreadable_reason__an_other_variant_holding_two_fields__names_it() is
+            let owner = make_union("Outcome")
+            let done = with_fields(make_variant(owner, "DONE"), 1)
+            let s = shape(owner, owner, done)
+            s.others.add(with_fields(make_variant(owner, "FAILED"), 2))
+
+            are_equal("its 'FAILED' does not hold exactly one field", UNION_ERROR_SIDE.unthreadable_reason(s))
+        si
+
+        @test()
+        Unthreadable_reason__an_other_variant_holding_no_field__names_it() is
+            let owner = make_union("Outcome")
+            let done = with_fields(make_variant(owner, "DONE"), 1)
+            let s = shape(owner, owner, done)
+            s.others.add(make_variant(owner, "FAILED"))
+
+            are_equal("its 'FAILED' does not hold exactly one field", UNION_ERROR_SIDE.unthreadable_reason(s))
+        si
+
+        // === choose_meaning ===
+
+        @test()
+        Choose_meaning__declared_optional__keeps_the_optional_meaning_even_where_flow_narrowed_to_the_union() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+
+            is_null(UNION_THREAD_SHAPE.choose_meaning(true, null, shape(owner, owner, done), never_classy, never_validated))
+        si
+
+        @test()
+        Choose_meaning__declared_as_the_union__takes_the_union_meaning_without_proving_a_variant() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let s = shape(owner, owner, done)
+
+            let chosen = UNION_THREAD_SHAPE.choose_meaning(false, shape(owner, owner, done), s, never_classy, never_validated)
+
+            are_same(s, chosen)
+            is_false(s.is_proved_present)
+            is_false(s.is_proved_absent)
+        si
+
+        @test()
+        Choose_meaning__statically_the_default_variant__is_proved_present_without_asking_flow() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let s = shape(owner, done, done)
+
+            let chosen = UNION_THREAD_SHAPE.choose_meaning(false, null, s, never_classy, never_validated)
+
+            are_same(s, chosen)
+            is_true(s.is_proved_present)
+        si
+
+        @test()
+        Choose_meaning__narrowed_to_the_default_variant_by_a_fact_that_holds__is_proved_present() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let s = shape(owner, done, done)
+
+            UNION_THREAD_SHAPE.choose_meaning(false, shape(owner, owner, done), s, never_classy, () => true)
+
+            is_true(s.is_proved_present)
+        si
+
+        @test()
+        Choose_meaning__narrowed_to_the_default_variant_by_a_fact_that_does_not_hold__is_not_proved_present() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let s = shape(owner, done, done)
+
+            let chosen = UNION_THREAD_SHAPE.choose_meaning(false, shape(owner, owner, done), s, never_classy, () => false)
+
+            are_same(s, chosen)
+            is_false(s.is_proved_present)
+        si
+
+        @test()
+        Choose_meaning__narrowed_to_another_variant__keeps_the_declared_unions_meaning_and_is_proved_absent() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let failed = make_variant(owner, "FAILED")
+            let declared = shape(owner, owner, done)
+
+            let chosen = UNION_THREAD_SHAPE.choose_meaning(false, declared, null, () => failed, never_validated)
+
+            are_same(declared, chosen)
+            is_true(declared.is_proved_absent)
+        si
+
+        @test()
+        Choose_meaning__narrowed_to_a_variant_of_another_union__keeps_the_optional_meaning() is
+            let owner = make_union("Outcome")
+            let done = make_variant(owner, "DONE")
+            let stranger = make_variant(make_union("Other"), "FAILED")
+            let declared = shape(owner, owner, done)
+
+            is_null(UNION_THREAD_SHAPE.choose_meaning(false, declared, null, () => stranger, never_validated))
+            is_false(declared.is_proved_absent)
+        si
+
+        @test()
+        Choose_meaning__neither_type_a_union_with_a_default_variant__keeps_the_optional_meaning() is
+            is_null(UNION_THREAD_SHAPE.choose_meaning(false, null, null, never_classy, never_validated))
+        si
+    si
+si
