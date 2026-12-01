@@ -45,7 +45,7 @@ A `let` among the top-level statements declares a global variable:
 - A `let` inside a nested block among the top-level statements is an ordinary local of that block.
 - A top-level `let` is a global, like the file's other definitions. So a top-level `let` and a global function, global variable or type with the same name, in any file, is a redefinition error. Only its own file can read or assign it.
 
-A program has at most one file of top-level statements, and those statements are its entry point. Top-level statements in more than one file are an error, and so are top-level statements beside a function with an `@entry` pragma, or beside a function that the `--entry` name matches (`entry` when the flag is not given). Each error names both places.
+A program has at most one file of top-level statements, and those statements are its entry point. Top-level statements in more than one file are an error, and so are top-level statements beside a function that the `--entry` name matches (`entry` when the flag is not given). Each error names both places. A function of another name marked with an `@entry` pragma is where the program starts even beside top-level statements: they compile, so it can call the functions their file declares, but they don't run, and they get a `top-level-statements-not-run` warning.
 
 The run-time checks that a `--submission` build adds (see [sessions and submissions](sessions.md#namespaces-and-use)) report what went wrong. They do not make the earlier step correct. The earlier step's compiled code still assumes the hierarchy that it was compiled against. To make it correct again, run that step again against the hierarchy as it is now.
 
