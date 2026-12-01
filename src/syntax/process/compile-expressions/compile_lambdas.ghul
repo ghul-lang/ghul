@@ -1468,7 +1468,7 @@ namespace Syntax.Process is
             fi
 
             closure.propagates_at = null
-            closure.unwrap_waits_on_return = false
+            closure.unwrap_waits_on_union = null
             closure.literal_return_origin = if closure.return_type_was_inferred then _return_origin(function) else null fi
 
             // A formal that wrote the pack marker past its own function
@@ -1687,12 +1687,23 @@ namespace Syntax.Process is
             fi
 
             // What a literal whose `!` waits on its return arrived at bounds
-            // that return, for the next walk's `!` to read.
+            // that return, for the next walk's `!` to read. A variant of the
+            // union the `!` waits on is that union already: the `!` returns
+            // its error there, so what the literal is passed to sees the
+            // union from the first walk rather than the variant.
             if
-                let origin = closure.literal_return_origin, arrived = closure.return_type /\
-                closure.unwrap_waits_on_return /\ arrived.is_settled /\ !arrived.is_error
+                let origin = closure.literal_return_origin, waited = closure.unwrap_waits_on_union, arrived = closure.return_type /\
+                !arrived.is_error
             then
-                _logger.mark_consumed_any_if(Semantic.INFERENCE_TRACE.add_lower_bound("lambdas.unwrap_literal_return", origin, arrived))
+                let widened = _as_waited_union(arrived, waited)
+
+                if let union_type = widened then
+                    closure.set_return_type(union_type)
+                fi
+
+                if widened? \/ arrived.is_settled then
+                    _logger.mark_consumed_any_if(Semantic.INFERENCE_TRACE.add_lower_bound("lambdas.unwrap_literal_return", origin, closure.return_type!))
+                fi
             fi
 
             // The return this walk arrived at bounds the origin the self-call
@@ -1814,6 +1825,39 @@ namespace Syntax.Process is
             fi
 
             return origin
+        si
+
+        // `type` as `waited` at the same type arguments, where `type` is one
+        // of that union's variants. Null where it isn't, or where the type
+        // arguments don't line up.
+        _as_waited_union(type: Type, waited: Semantic.Symbols.Classy) -> Type? is
+            if !isa Semantic.Types.NAMED(type) then
+                return null
+            fi
+
+            let symbol mut = type.symbol
+
+            if let generic: Semantic.Symbols.GENERIC = symbol then
+                symbol = generic.symbol
+            fi
+
+            if
+                !(isa Semantic.Symbols.Classy(symbol)) \/
+                symbol == waited \/
+                !(waited.closed_alternatives |> any(alternative => alternative == symbol))
+            then
+                return null
+            fi
+
+            if waited.argument_names.count == 0 then
+                return waited.type
+            fi
+
+            if type.arguments.count != waited.argument_names.count then
+                return null
+            fi
+
+            return Semantic.Types.GENERIC(Source.LOCATION.internal, waited, type.arguments)
         si
 
         // Whether a type is the unsettled result of another expression a
