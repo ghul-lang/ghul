@@ -30,6 +30,16 @@ If a test fails a `failed` file is left behind. You can rerun only the failed te
 ./integration-tests/run-failed.sh
 ```
 
+### Walking every body more than once
+
+The compiler walks a function body again while a walk leaves something to settle, so most bodies take one walk and some take several. Every walk must give the same result. `GHUL_MIN_WALKS` makes the compiler walk each body at least that many times, so state one walk leaves behind for the next shows up as a test whose result changes:
+
+```sh
+GHUL_MIN_WALKS=2 dotnet ghul-test integration-tests
+```
+
+Compare the failures with those of a normal run; a test that fails only under the variable is a bug. ghul-test can't set the variable for one test, so a regression test for such a bug gives the body something that has it walked again, such as an untyped local assigned later (`let walk_again mut = null` then `walk_again = 1`).
+
 ## Creating new tests
 
 1. Run `./integration-tests/create.sh` and enter a new test name when prompted.
