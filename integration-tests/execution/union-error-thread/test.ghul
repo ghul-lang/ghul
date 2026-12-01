@@ -1,0 +1,149 @@
+namespace Test is
+    use IO.Std.write_line
+    use Ghul.Result
+
+    union AppError: Ghul.Error is
+        BAD_INPUT(text: string);
+        MISSING;
+    si
+
+    union Outcome[T, E] is
+        DONE(value: T) default;
+        FAILED(error: E);
+    si
+
+    // The other variant's field is a fixed type, not a type parameter.
+    union Reply is
+        FINE(code: int) default;
+        REFUSED(reason: string);
+    si
+
+    class Log is
+        lines: Collections.LIST[string] static => _lines
+        _lines: Collections.LIST[string] static
+        init() static is _lines = Collections.LIST[string](); si
+    si
+
+    parse(text: string) -> Result[int, string] =>
+        if text =~ "" then Result.ERROR("empty") else Result.OK(text.length) fi
+
+    attempt(text: string) -> Outcome[int, string] =>
+        if text =~ "" then Outcome.FAILED("nothing") else Outcome.DONE(text.length) fi
+
+    load(text: string) -> Concurrency.Future[Result[int, string]] =>
+        Concurrency.Future.from_result(parse(text))
+
+    to_app(e: string) -> AppError is
+        Log.lines.add("to_app({e})")
+        return AppError.BAD_INPUT(e)
+    si
+
+    code(e: string) -> int => e.length
+    shout(e: string) -> string => "{e}!"
+    recover(e: string) -> Result[int, string] => Result.OK(-1)
+    still_failing(e: string) -> Result[int, string] => Result.ERROR("{e} again")
+    plus_one(n: int) -> int => n + 1
+
+    show[E](r: Result[int, E]) -> string =>
+        case r
+        when ok: Result.OK[int, E] then "OK {ok.value}"
+        when error: Result.ERROR[int, E] then "ERROR {error.error}"
+        esac
+
+    show_outcome[E](o: Outcome[int, E]) -> string =>
+        case o
+        when done: Outcome.DONE[int, E] then "DONE {done.value}"
+        when failed: Outcome.FAILED[int, E] then "FAILED {failed.error}"
+        esac
+
+    show_reply(r: Reply) -> string =>
+        case r
+        when fine: Reply.FINE then "FINE {fine.code}"
+        when refused: Reply.REFUSED then "REFUSED {refused.reason}"
+        esac
+
+    // `||>` mapping the error: the call returns something other than the
+    // same union, so its result is wrapped in the error variant at the
+    // new type.
+    mapping() is
+        let converted: Result[int, AppError] = parse("") ||> to_app()
+        write_line(show(converted))
+        write_line(show(parse("abc") ||> to_app()))
+        write_line(show(parse("") ||> code()))
+        write_line(show_outcome(attempt("") ||> shout()))
+        write_line(show_outcome(attempt("four") ||> shout()))
+    si
+
+    // A fixed field type: the call must return that type, and the union
+    // keeps its type.
+    fixed() is
+        let reply: Reply = Reply.REFUSED("busy")
+        write_line(show_reply(reply ||> shout()))
+        write_line(show_reply(Reply.FINE(200) ||> shout()))
+    si
+
+    // The call returns the same union: or-else, the outcome as it is.
+    or_else() is
+        write_line(show(parse("") ||> recover()))
+        write_line(show(parse("") ||> still_failing()))
+        write_line(show(parse("ab") ||> recover()))
+    si
+
+    // The right side can be a constructor, and chains with `&|>`.
+    chains() is
+        let wrapped = parse("") ||> AppError.BAD_INPUT()
+        let declared: Outcome[int, AppError] = attempt("") ||> AppError.BAD_INPUT()
+        write_line(show(wrapped))
+        write_line(show_outcome(declared))
+        write_line(show(parse("abc") &|> plus_one() ||> to_app()))
+        write_line(show(parse("") &|> plus_one() ||> to_app()))
+
+        // A line-start `||>` continues the chain above it.
+        let continued =
+            parse("abcde")
+            &|> plus_one()
+            ||> to_app()
+
+        write_line(show(continued))
+    si
+
+    // `r ||> f()!` returns the converted error from a function returning
+    // the same union, and is the default variant's field otherwise.
+    doubled(text: string) -> Result[int, AppError] => Result.OK(parse(text) ||> to_app()! * 2)
+
+    chained(text: string) -> Result[int, AppError] => Result.OK(parse(text) &|> plus_one() ||> AppError.BAD_INPUT()!)
+
+    later(text: string) -> Concurrency.Future[Result[int, AppError]] is
+        return Result.OK(await load(text) ||> to_app()!)
+    si
+
+    // Elsewhere a failed `r ||> f()!` throws the converted error.
+    thrown(text: string) -> int => parse(text) ||> to_app()!
+
+    leaving() -> Concurrency.Future is
+        Log.lines.clear()
+        write_line(show(doubled("abc")))
+        write_line("calls: {Log.lines.count}")
+        write_line(show(doubled("")))
+        write_line("calls: {Log.lines.count}")
+        write_line(show(chained("ab")))
+        write_line(show(chained("")))
+        write_line(show(await later("abcd")))
+        write_line(show(await later("")))
+        write_line("{thrown("abc")}")
+
+        try
+            thrown("")
+        catch e: Ghul.ErrorException
+            write_line("thrown: {e.error}")
+        yrt
+    si
+
+    entry() -> Concurrency.Future is
+        mapping()
+        fixed()
+        or_else()
+        chains()
+        await leaving()
+    si
+si

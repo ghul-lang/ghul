@@ -1,0 +1,148 @@
+namespace IR.Values is
+    use Semantic.Types.Type
+
+    /// A thread-first call on a union with a default variant:
+    /// `subject &|> call`, or `subject ||> call` with the roles of the
+    /// variants swapped.
+    ///
+    /// When `presence_test` passes, the field is read into `payload_local`
+    /// and the value is `present_arm`. For `&|>` that is the call's result
+    /// wrapped in the default variant at the result's type, or the call's
+    /// own union. Otherwise the call is skipped, and the value is the
+    /// absent arm for the variant the subject holds, carried along at the
+    /// result's type.
+    ///
+    /// Each of `absent_tests` picks the arm at its index, and the last arm
+    /// takes what no test picked, so there is always one test fewer than
+    /// arms. A void result has no absent arms: the call runs only when the
+    /// test passes.
+    class UNION_THREAD: Composite is
+        /// The subject, evaluated once into `held`.
+        receiver: Value
+
+        /// Holds the subject; the tests, the extract and the absent arms
+        /// read it.
+        held: LOCAL
+
+        /// Applied to the held subject: true when the call is to run. For
+        /// `&|>` it tests for the default variant, for `||>` for the error
+        /// variant.
+        presence_test: Value
+
+        /// Applied to the held subject: reads the field passed to the call.
+        value_extract: Value
+
+        /// Holds the field read by `value_extract`; the call reads it.
+        payload_local: LOCAL
+
+        /// The value when `presence_test` passes.
+        present_arm: Value
+
+        /// Tests picking among `absent_arms`, one fewer than there are arms.
+        absent_tests: Collections.List[Value]
+
+        /// The values when `presence_test` fails: each variant other than
+        /// the one tested, carried along at the result's type.
+        absent_arms: Collections.List[Value]
+
+        _result_type: Type
+
+        /// For `||>` only, null for `&|>`: the call's own result, before
+        /// any wrapping in the error variant.
+        ///
+        /// A `!` directly over the thread reads this and the three below
+        /// to leave with the converted error, or take the default
+        /// variant's field, without building the new union.
+        converted_error: Value? public
+
+        /// For `||>` only: the variant whose field the call converts.
+        error_variant: Semantic.Symbols.VARIANT? public
+
+        /// For `||>` only: applied to the held subject, true when it holds
+        /// the default variant.
+        default_test: Value? public
+
+        /// For `||>` only: applied to the held subject, reads the default
+        /// variant's field.
+        default_extract: Value? public
+
+        type: Type => _result_type
+        is_lightweight_pure: bool => false
+
+        init(
+            receiver: Value,
+            held: LOCAL,
+            presence_test: Value,
+            value_extract: Value,
+            payload_local: LOCAL,
+            present_arm: Value,
+            absent_tests: Collections.List[Value],
+            absent_arms: Collections.List[Value],
+            result_type: Type
+        ) is
+            super.init()
+
+            self.receiver = receiver
+            self.held = held
+            self.presence_test = presence_test
+            self.value_extract = value_extract
+            self.payload_local = payload_local
+            self.present_arm = present_arm
+            self.absent_tests = absent_tests
+            self.absent_arms = absent_arms
+            self._result_type = result_type
+        si
+
+        expand() -> BLOCK is
+            let expansion = IR.EXPANSION(type)
+
+            expansion.declare(held)
+            expansion.store(held, receiver)
+            expansion.declare(payload_local)
+
+            let is_void = absent_arms.count == 0
+            let result = if is_void then null else expansion.temp("threaded", type) fi
+
+            let done = expansion.region()
+            let absent = expansion.region()
+
+            expansion.exit_if(absent, IR.BRANCH.Z, STEPS([held.load(), presence_test]:Value))
+            expansion.store(payload_local, STEPS([held.load(), value_extract]:Value))
+
+            if let r = result then
+                expansion.store(r, present_arm)
+            else
+                expansion.add(present_arm)
+            fi
+
+            expansion.exit(done)
+            expansion.close(absent)
+
+            if let r = result then
+                for i in 0..absent_arms.count do
+                    if i < absent_tests.count then
+                        let next = expansion.region()
+
+                        expansion.exit_if(next, IR.BRANCH.Z, STEPS([held.load(), absent_tests[i]]:Value))
+                        expansion.store(r, absent_arms[i])
+                        expansion.exit(done)
+                        expansion.close(next)
+                    else
+                        expansion.store(r, absent_arms[i])
+                    fi
+                od
+            fi
+
+            expansion.close(done)
+
+            if let r = result then
+                expansion.add(r.load())
+            fi
+
+            return expansion.result
+        si
+
+        to_string() -> string =>
+            "union-thread:[{type}]({receiver})"
+    si
+si

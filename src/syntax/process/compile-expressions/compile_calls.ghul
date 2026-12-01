@@ -928,6 +928,38 @@ namespace Syntax.Process is
 
             _compile_call_arguments(argument_expressions, arguments, argument_types)
 
+            // `subject ~> T()` and `subject ||> T()` construct from what the
+            // subject holds, as a call does.
+            let threaded = cast Trees.Expressions.CALL?(cache_key)
+            let threading = threaded? /\ (threaded.propagates_absence \/ threaded.threads_error) /\ argument_types.count > 0
+
+            if threading then
+                let subject = argument_expressions.expressions[0]
+                let spelling = threaded!.thread_spelling
+
+                if let waiting = _access.awaited_thread(subject, location, spelling) then
+                    return (cast Value(DUMMY(type, location)), cast Value(DUMMY(waiting, location)))
+                fi
+
+                let threaded_type: Type? mut = null
+
+                if threaded!.threads_error then
+                    threaded_type = _access.error_thread_argument_type(subject, argument_types[0])
+                elif argument_types[0].is_optional then
+                    threaded_type = if argument_types[0].is_value_type then argument_types[0].optional_inner_type else argument_types[0].as_non_optional() fi
+                elif let shape = _access.union_thread_shape_of(subject) then
+                    threaded_type = if _access.report_if_unthreadable(shape, subject, spelling) then null else shape.payload_type fi
+                else
+                    threaded_type = argument_types[0]
+                fi
+
+                if !threaded_type? then
+                    return (cast Value(DUMMY(type, location)), cast Value(DUMMY(Semantic.Types.ERROR(), location)))
+                fi
+
+                argument_types[0] = threaded_type
+            fi
+
             if !function_group? then
                 _logger.error(location, "no-matching-constructor", "no constructor found 'init({argument_types |> join(", ")})'")
 
@@ -1196,6 +1228,27 @@ namespace Syntax.Process is
                     if let generic_symbol: Semantic.Symbols.GENERIC = constructed.symbol then
                         generic_symbol.symbol.check_argument_constraints(location, _logger, constructed.arguments)
                     fi
+                fi
+            fi
+
+            if threading then
+                let build_threaded = (from: Value) -> Value? => (
+                    let with_subject = Collections.LIST[Value](arguments)
+                    with_subject[0] = from
+                    _construct_with(location, function, type, with_subject, argument_types)
+                )
+
+                let subject = argument_expressions.expressions[0]
+
+                let wrapped =
+                    if threaded!.threads_error then
+                        _access.build_error_thread_wrap(subject, location, build_threaded)
+                    else
+                        _access.build_propagating_subject_wrap(subject, threaded!.thread_spelling, build_threaded)
+                    fi
+
+                if wrapped? then
+                    return (cast Value(Load.SYMBOL(null, function_group)), wrapped)
                 fi
             fi
 
@@ -3750,7 +3803,29 @@ namespace Syntax.Process is
                     if inner? then
                         argument_types[0] = inner
                     fi
+                elif let shape = _access.union_thread_shape_of(call.arguments.expressions[0]) then
+                    if _access.report_if_unthreadable(shape, call.arguments.expressions[0], call.thread_spelling) then
+                        call.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), call.location)
+                        return
+                    fi
+
+                    argument_types[0] = shape.payload_type!
                 fi
+            elif call.threads_error /\ argument_types.count > 0 then
+                // A `||>` call takes what the subject's other variant holds.
+                if let waiting = _access.awaited_thread(call.arguments.expressions[0], call.location, "||>") then
+                    call.compile_expressions_state.value = DUMMY(waiting, call.location)
+                    return
+                fi
+
+                let error_type = _access.error_thread_argument_type(call.arguments.expressions[0], argument_types[0])
+
+                if !error_type? then
+                    call.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), call.location)
+                    return
+                fi
+
+                argument_types[0] = error_type
             fi
 
             // TODO handle if left is actually a type not a function or method
@@ -3911,6 +3986,10 @@ namespace Syntax.Process is
                         fi
                     fi
 
+                    if call.propagates_absence /\ call.arguments.expressions.count > 0 then
+                        _access.warn_if_overload_takes_union(call.location, call.arguments.expressions[0], call.thread_spelling, function_group, function)
+                    fi
+
                     _visitor.note_reference_arguments(call, function)
                     _feed_pack_from_expected(function, call.expected_type)
                     _bound_awaiting_sequence_elements(function, slots.expressions)
@@ -4005,14 +4084,26 @@ namespace Syntax.Process is
                     // test on the threaded subject, against its
                     // unwrapped value as the first argument.
                     if call.propagates_absence then
-                        let wrapped = _access.build_propagating_subject_wrap(
-                            call.arguments.expressions[0],
-                            from => (
-                                let threaded = Collections.LIST[Value](arguments)
-                                threaded[0] = from
-                                function.call(call.function.location, call_receiver, threaded, null, _function_caller)
-                            )
+                        let build_threaded = (from: Value) -> Value? => (
+                            let threaded = Collections.LIST[Value](arguments)
+                            threaded[0] = from
+                            function.call(call.function.location, call_receiver, threaded, null, _function_caller)
                         )
+
+                        let wrapped = _access.build_propagating_subject_wrap(call.arguments.expressions[0], call.thread_spelling, build_threaded)
+
+                        if wrapped? then
+                            call.compile_expressions_state.value = wrapped
+                            return
+                        fi
+                    elif call.threads_error then
+                        let build_threaded = (from: Value) -> Value? => (
+                            let threaded = Collections.LIST[Value](arguments)
+                            threaded[0] = from
+                            function.call(call.function.location, call_receiver, threaded, null, _function_caller)
+                        )
+
+                        let wrapped = _access.build_error_thread_wrap(call.arguments.expressions[0], call.location, build_threaded)
 
                         if wrapped? then
                             call.compile_expressions_state.value = wrapped
@@ -4264,14 +4355,28 @@ namespace Syntax.Process is
             if call.propagates_absence then
                 let callee = call.function.value!
 
-                let wrapped = _access.build_propagating_subject_wrap(
-                    call.arguments.expressions[0],
-                    from => (
-                        let threaded = Collections.LIST[Value](call_arguments)
-                        threaded[0] = from
-                        Call.CLOSURE(callee, result_type, function_type.is_action, function_generic_type, threaded)
-                    )
+                let build_threaded = (from: Value) -> Value? => (
+                    let threaded = Collections.LIST[Value](call_arguments)
+                    threaded[0] = from
+                    Call.CLOSURE(callee, result_type, function_type.is_action, function_generic_type, threaded)
                 )
+
+                let wrapped = _access.build_propagating_subject_wrap(call.arguments.expressions[0], call.thread_spelling, build_threaded)
+
+                if wrapped? then
+                    call.compile_expressions_state.value = wrapped
+                    return
+                fi
+            elif call.threads_error then
+                let callee = call.function.value!
+
+                let build_threaded = (from: Value) -> Value? => (
+                    let threaded = Collections.LIST[Value](call_arguments)
+                    threaded[0] = from
+                    Call.CLOSURE(callee, result_type, function_type.is_action, function_generic_type, threaded)
+                )
+
+                let wrapped = _access.build_error_thread_wrap(call.arguments.expressions[0], call.location, build_threaded)
 
                 if wrapped? then
                     call.compile_expressions_state.value = wrapped
