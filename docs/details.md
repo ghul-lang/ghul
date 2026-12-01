@@ -25,7 +25,7 @@ The naming conventions use Unicode case. A character that has an upper-case and 
 
 ## namespaces and `use`
 
-The compiler puts the definitions of a source file with no namespace declarations in a namespace that it synthesises, private to that file. This suits small programs and tests. `--global-namespace` instead puts the definitions of every such file into one unnamed global namespace, shared across the project, so a global defined in one file is visible in the others. When a file declares any namespace, every definition in the file must be inside a namespace.
+The compiler puts the definitions of a source file with no namespace declarations in a namespace that it synthesises, private to that file. This suits small programs and tests. `--global-namespace` instead puts the definitions of every such file in the root namespace, so a global defined in one file is visible in every other file, including a file that declares a namespace, and in any assembly that references the project. A type defined there has no namespace on every target. When a file declares any namespace, every definition in the file must be inside a namespace.
 
 A whole-file namespace (`namespace N` with no `is` ... `si` body) is one instance of its namespace like a namespace block is: instances of the same name across files combine. It must be the first declaration in the file, after any `@@` pragmas, and cannot be nested inside another namespace. A file with a whole-file namespace can carry top-level statements; a file with a namespace block cannot.
 
