@@ -69,42 +69,41 @@ namespace Syntax.Process is
                 !identifier.location.is_internal
             then
                 _logger.error(identifier.location, "symbol-not-found", "symbol not found: '{identifier}'")
-
-                if let file = SYNTHESISE_TOP_LEVEL_ENTRY.file_inferring(identifier.name) /\ file !~ identifier.location.file_name then
-                    _logger.hint(
-                        identifier.location,
-                        "file-private-symbol-used", "'{identifier}' in '{IO.Path.get_file_name(file)}' leaves types out of its signature, so it is private to that file; {_export_advice(identifier, file)}")
-                fi
             elif
                 result? /\
                 !identifier.qualifier? /\
                 !identifier.is_poisoned /\
                 !identifier.location.is_internal
             then
-                // Where another file's private function shares the name with
-                // something this file can reach, the name reaches that instead,
-                // which is reported: the program would run a function its
-                // author may not mean.
-                if let visible = _without_other_files_private(identifier, result) then
-                    let declared_in = _first_private_file(identifier, result)
+                // Where another file's inferred function shares its name with
+                // something this file can reach, the name reaches that instead.
+                // Where that is a function of this file, the two are already
+                // reported as sharing a name; otherwise it is reported here: the
+                // program would run a function its author may not mean.
+                if let visible = _without_other_files_inferred(identifier, result) then
+                    let declares_own = (cast Semantic.Symbols.FUNCTION_GROUP(visible)).functions |> Ghul.Pipes.any(f => f.location.file_name =~ identifier.location.file_name)
 
-                    _logger.error(
-                        identifier.location,
-                        "file-private-symbol-used", "'{identifier}' in '{IO.Path.get_file_name(declared_in ?? "")}' leaves types out of its signature, so it is private to that file",
-                        identifier.location,
-                        "help: {_export_advice(identifier, declared_in ?? "")}")
+                    if !declares_own then
+                        if let function = _first_inferred_in_another_file(identifier, result) then
+                            _report_inferred_used_from_another_file(identifier, function)
+                        fi
+                    fi
 
                     return visible
                 fi
 
-                if let declared_in = _private_to_another_file(identifier, result) then
-                    let file = IO.Path.get_file_name(declared_in)
+                if let function = _inferred_in_another_file(identifier, result) then
+                    _report_inferred_used_from_another_file(identifier, function)
 
+                    return null
+                fi
+
+                if let variable = _top_level_variable_of_another_file(identifier, result) then
                     _logger.error(
                         identifier.location,
-                        "file-private-symbol-used", "'{identifier}' in '{file}' leaves types out of its signature, so it is private to that file",
-                        identifier.location,
-                        "help: {_export_advice(identifier, declared_in)}")
+                        "top-level-variable-used-from-another-file", "cannot use top-level variable '{identifier}' from another file",
+                        variable.location,
+                        "variable declared here")
 
                     return null
                 fi
@@ -113,6 +112,25 @@ namespace Syntax.Process is
             fi
 
             return result
+        si
+
+        // A variable that another file's top-level statements declare. It is
+        // global, so it takes its name from every file, but only the file
+        // whose statements give it its value can read or assign it. A
+        // session's cells are the exception: each is a file of its own, and
+        // a later cell reads what an earlier one declared.
+        _top_level_variable_of_another_file(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> Semantic.Symbols.TOP_LEVEL_VARIABLE? is
+            let build_flags = IoC.CONTAINER.instance.build_flags
+
+            if build_flags.wants_session_guards \/ build_flags.want_cells then
+                return null
+            fi
+
+            if let variable: Semantic.Symbols.TOP_LEVEL_VARIABLE = result /\ variable.location.file_name !~ identifier.location.file_name then
+                return variable
+            fi
+
+            return null
         si
 
         // A bare name two namespaces imported whole both declare, where they are
@@ -151,15 +169,15 @@ namespace Syntax.Process is
             return if name.starts_with(".") then name.substring(1) else name fi
         si
 
-        // A function whose signature is inferred is private to the file that
-        // declares it, which matters where namespace-less files share one
-        // namespace, or files share a whole-file namespace: the namespace
-        // holds it, and only its own file may name it.
-        // A group some of whose functions are private to another file, and
-        // some not, without the private ones: the name reaches only those.
-        // Null where the group has no private function to leave out, or
-        // has nothing else.
-        _without_other_files_private(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> Semantic.Symbols.Symbol? is
+        // A function whose signature is inferred is a global like any
+        // other, but only the file that declares it may name it: inferring
+        // its types from calls in other files would widen what one
+        // inference covers to the whole program.
+        // A group some of whose functions are inferred in another file, and
+        // some not, without those: the name reaches only the rest. Null
+        // where the group has no such function to leave out, or has
+        // nothing else.
+        _without_other_files_inferred(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> Semantic.Symbols.Symbol? is
             let group = cast Semantic.Symbols.FUNCTION_GROUP?(result)
 
             if !group? then
@@ -191,20 +209,19 @@ namespace Syntax.Process is
             return filtered
         si
 
-        // What to write to call such a function from another file: a return
-        // type, for one with no parameters, and otherwise its types.
-        _export_advice(identifier: Identifiers.Identifier, file: string) -> string =>
-            if SYNTHESISE_TOP_LEVEL_ENTRY.is_parameterless_inferred(file, identifier.name) then
-                "give {identifier} a return type, such as -> void, to call it from another file"
-            else
-                "write every type in the signature of {identifier} to call it from another file"
-            fi
+        _report_inferred_used_from_another_file(identifier: Identifiers.Identifier, function: Semantic.Symbols.Function) is
+            _logger.error(
+                identifier.location,
+                "inferred-function-used-from-another-file", "cannot use '{identifier}' from another file: its signature is inferred",
+                function.location,
+                "function declared here")
+        si
 
-        _first_private_file(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> string? is
+        _first_inferred_in_another_file(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> Semantic.Symbols.Function? is
             if let group: Semantic.Symbols.FUNCTION_GROUP = result then
                 for f in group.functions do
                     if f.is_inferred_signature /\ f.location.file_name !~ identifier.location.file_name then
-                        return f.location.file_name
+                        return f
                     fi
                 od
             fi
@@ -212,27 +229,27 @@ namespace Syntax.Process is
             return null
         si
 
-        // The file declaring it, when every function the name reaches is one.
-        _private_to_another_file(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> string? is
+        // The function declaring it, when every function the name reaches is one.
+        _inferred_in_another_file(identifier: Identifiers.Identifier, result: Semantic.Symbols.Symbol) -> Semantic.Symbols.Function? is
             let file = identifier.location.file_name
 
             let is_other = (f: Semantic.Symbols.Function) -> bool =>
                 f.is_inferred_signature /\ f.location.file_name !~ file
 
             if let group: Semantic.Symbols.FUNCTION_GROUP = result then
-                let first: string? mut = null
+                let first: Semantic.Symbols.Function? mut = null
 
                 for f in group.functions do
                     if !is_other(f) then
                         return null
                     fi
 
-                    first = first ?? f.location.file_name
+                    first = first ?? f
                 od
 
                 return first
             elif let function: Semantic.Symbols.Function = result /\ is_other(function) then
-                return function.location.file_name
+                return function
             fi
 
             return null

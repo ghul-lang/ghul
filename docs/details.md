@@ -25,7 +25,7 @@ The naming conventions use Unicode case. A character that has an upper-case and 
 
 ## namespaces and `use`
 
-The compiler puts the definitions of a source file with no namespace declarations in a namespace that it synthesises, private to that file. This suits small programs and tests. `--global-namespace` instead puts the definitions of every such file in the root namespace, so a global defined in one file is visible in every other file, including a file that declares a namespace, and in any assembly that references the project. A type defined there has no namespace on every target. When a file declares any namespace, every definition in the file must be inside a namespace.
+The compiler puts the definitions of a source file with no namespace declarations in the root namespace, so a global defined in one file is visible in every other file, including a file that declares a namespace, and in any assembly that references the project. A type defined there has no namespace on every target. Two such files that define the same name redefine it, which is an error. `--global-namespace` is still accepted, and has no effect. When a file declares any namespace, every definition in the file must be inside a namespace.
 
 A whole-file namespace (`namespace N` with no `is` ... `si` body) is one instance of its namespace like a namespace block is: instances of the same name across files combine. It must be the first declaration in the file, after any `@@` pragmas, and cannot be nested inside another namespace. A file with a whole-file namespace can carry top-level statements; a file with a namespace block cannot.
 
@@ -43,19 +43,13 @@ A `let` among the top-level statements declares a global variable:
 - This rule is about where the name is written. It does not guarantee when the code runs: a function written below the `let` can still be called from above it. The rule is the same for every reader, and it states what the `let` is for.
 - For state that the whole file should see, in any order, use a namespace-scope declaration (`count: int;`). A declaration is a definition, not a statement, so it has no position to be read above.
 - A `let` inside a nested block among the top-level statements is an ordinary local of that block.
-- A top-level `let` shares the file's namespace with the file's other definitions. So a top-level `let` and a global function, global variable or type with the same name is a redefinition error.
+- A top-level `let` is a global, like the file's other definitions. So a top-level `let` and a global function, global variable or type with the same name, in any file, is a redefinition error. Only its own file can read or assign it.
 
-The synthesised entry point is a file-private definition like any other. So more than one file in a project can have top-level statements, for example in a project that collects a directory of one-file examples. Only one of them can be the program's entry point. The compiler chooses the entry point by the usual rules, in this order:
-
-1. a function with an `@entry` pragma
-2. a function that the `--entry` name matches (`entry` when the flag is not given)
-3. a file's top-level statements
-
-Naming an entry point with `--entry` excludes top-level statements completely, because a build that asks for an entry point by name does not want statements from another file instead.
+A program has at most one file of top-level statements, and those statements are its entry point. Top-level statements in more than one file are an error, and so are top-level statements beside a function with an `@entry` pragma, or beside a function that the `--entry` name matches (`entry` when the flag is not given). Each error names both places.
 
 The run-time checks that a `--submission` build adds (see [sessions and submissions](sessions.md#namespaces-and-use)) report what went wrong. They do not make the earlier step correct. The earlier step's compiled code still assumes the hierarchy that it was compiled against. To make it correct again, run that step again against the hierarchy as it is now.
 
-Each file whose top-level statements are not chosen gets a `top-level-statements-not-run` warning at its first statement. The statements do not run, so a `let` among them is never initialized. In a project that intends several script files in one build, suppress the warning with `--suppress top-level-statements-not-run`, or make it a hint with `--warn-as-hint`. When several files have top-level statements and nothing names an entry point, the compiler chooses none. Every one of those files gets the warning, and an executable build reports that it has no entry point.
+When `--entry` names a function that doesn't exist, the file's top-level statements get a `top-level-statements-not-run` warning at the first statement, and an executable build reports that no function matches the name.
 
 An ordinary pragma applies to the one definition or statement after it. So it cannot reach a warning reported at a top-level statement, because no definition contains the statement. `@@pragma(...)`, with a doubled `@`, is a **file-level** pragma. File-level pragmas are written before everything else in the file, and cover the whole file, not one definition:
 

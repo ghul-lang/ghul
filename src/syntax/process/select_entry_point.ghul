@@ -17,19 +17,14 @@ namespace Syntax.Process is
     //   3. the entry synthesised from a file's top-level statements
     //
     // The highest rank any candidate reaches wins, and two candidates at
-    // that rank are the duplicate-entrypoint error - except at rank 3,
-    // where several files each carrying top-level statements is a project
-    // shape rather than a mistake: none of them is selected, each is told
-    // its statements will not run, and an executable build that ends up
-    // with no entry point at all reports that separately.
+    // that rank are the duplicate-entrypoint error.
     //
-    // Ranking matters most for rank 3. A synthesised entry is a file-private
-    // definition like any other, so a project may hold any number of them -
-    // an umbrella project globbing a directory of one-file examples, say -
-    // and naming the real entry point with `--entry` is what tells them
-    // apart. `--entry` also takes rank 3 out of the running entirely: a
-    // build that asks for an entry point by name does not want statements
-    // from some other file instead.
+    // A program has at most one file of top-level statements, and a file
+    // of them is the program's entry point: statements in a second file,
+    // or beside an entry point declared in source, are an error naming
+    // both. `--entry` takes rank 3 out of the running: a build that asks
+    // for an entry point by name does not want statements from some file
+    // instead.
     // A declaration of the entry-point name whose shape cannot be
     // entered at, and which part of it says so.
     class REJECTED_ENTRY_NAME(location: LOCATION, name: string, fault: string)
@@ -67,15 +62,9 @@ namespace Syntax.Process is
         // whole of what to say about it.
         _entry_name_claimed: bool
 
-        // Whether the project carries top-level statements that no build
-        // will run. Read by the compiler so an executable build with no
-        // entry point can say which of the two shapes it is in.
-        left_top_level_statements_unrun: bool public
-
-        // Whether `--entry` named a function that no candidate matches -
-        // distinct from several top-level files leaving the choice open,
-        // since here the caller did name one and nothing answered to it.
-        // Read by the compiler for the same reason as the field above.
+        // Whether `--entry` named a function that no candidate matches.
+        // Read by the compiler so an executable build with no entry point
+        // can say that the name it was given matched nothing.
         named_entry_point_not_found: bool public
 
         init(
@@ -98,7 +87,6 @@ namespace Syntax.Process is
             _pending_entry_pragma = false
             _entry_name_claimed = false
             _rejected_named = null
-            left_top_level_statements_unrun = false
             named_entry_point_not_found = false
         si
 
@@ -257,6 +245,10 @@ namespace Syntax.Process is
         si
 
         finish() is
+            if _reject_extra_top_level_statements() then
+                return
+            fi
+
             let chosen mut = _choose()
 
             // A rejected name is a fault only where nothing outranked
@@ -287,14 +279,63 @@ namespace Syntax.Process is
                     continue
                 fi
 
-                left_top_level_statements_unrun = true
-
                 _warn_unrun(candidate, chosen)
             od
         si
 
-        // The winner, or absent when nothing is declared or when the top
-        // rank is a tie the project is allowed to have.
+        // Reports top-level statements in more than one file, and
+        // top-level statements beside an entry point declared in source,
+        // and returns whether it reported either. Each such file's
+        // statements are the program's entry point, so there is no choice
+        // to make between them.
+        _reject_extra_top_level_statements() -> bool is
+            // A session's cell or submission is compiled beside the code
+            // that runs it, which declares the entry point.
+            if _build_flags.wants_session_guards \/ _build_flags.want_cells then
+                return false
+            fi
+
+            let scripts = Collections.LIST[ENTRY_POINT_CANDIDATE]()
+            let declared: ENTRY_POINT_CANDIDATE? mut = null
+
+            for candidate in _candidates do
+                if candidate.is_top_level then
+                    scripts.add(candidate)
+                elif !declared? \/ candidate.rank < declared.rank then
+                    declared = candidate
+                fi
+            od
+
+            if scripts.count == 0 \/ (scripts.count == 1 /\ !declared?) then
+                return false
+            fi
+
+            // Files arrive in no fixed order, so the error lands on every
+            // file but the first by name, whatever order they came in.
+            scripts.sort((a, b) => string.compare_ordinal(a.location.file_name, b.location.file_name))
+
+            for i in 1..scripts.count do
+                _logger.error(
+                    scripts[i].location,
+                    "top-level-statements-in-several-files", "top-level statements cannot appear in more than one file",
+                    scripts[0].location,
+                    "other top-level statements here")
+            od
+
+            if let entry = declared then
+                for script in scripts do
+                    _logger.error(
+                        script.location,
+                        "top-level-statements-beside-entry-point", "top-level statements cannot appear beside entry point '{entry.display_name}'",
+                        entry.location,
+                        "entry point declared here")
+                od
+            fi
+
+            return true
+        si
+
+        // The winner, or absent when nothing is declared.
         _choose() -> ENTRY_POINT_CANDIDATE? is
             let best: ENTRY_POINT_CANDIDATE? mut = null
 
@@ -322,28 +363,20 @@ namespace Syntax.Process is
                 fi
             od
 
-            if winners.count == 1 then
-                return winners[0]
-            fi
+            for i in 1..winners.count do
+                _logger.error(
+                    winners[i].location,
+                    "duplicate-entry-point", "duplicate entrypoint",
+                    winners[0].location,
+                    "entry point already declared here")
+            od
 
-            // Two files each carrying top-level statements is a shape an
-            // umbrella project has on purpose, so it selects nothing and
-            // says so per file rather than failing here.
-            if best.rank != _TOP_LEVEL_RANK then
-                for i in 1..winners.count do
-                    _logger.error(
-                        winners[i].location,
-                        "duplicate-entry-point", "duplicate entrypoint",
-                        winners[0].location,
-                        "entry point already declared here")
-                od
-
-                return winners[0]
-            fi
-
-            return null
+            return winners[0]
         si
 
+        // The statements of a file that is not the entry point: a session's
+        // cell beside the code that runs it, or a file `--entry` passed
+        // over for a name nothing matches.
         _warn_unrun(candidate: ENTRY_POINT_CANDIDATE, chosen: ENTRY_POINT_CANDIDATE?) is
             if _entry_name_claimed then
                 // The error at the function named as the entry point says
@@ -364,11 +397,6 @@ namespace Syntax.Process is
                     candidate.location,
                     UNRUN_STATEMENTS,
                     "top-level statements will not run: no function matches the --entry name {_entry_point.name}")
-            else
-                _logger.warn(
-                    candidate.location,
-                    UNRUN_STATEMENTS,
-                    "top-level statements will not run: more than one file carries them and none is named with --entry")
             fi
         si
 

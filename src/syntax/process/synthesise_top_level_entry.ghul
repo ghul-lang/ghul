@@ -228,13 +228,18 @@ namespace Syntax.Process is
             od
 
             let inferred = Collections.LIST[Definitions.FUNCTION]()
+            let sharing_a_name = Collections.LIST[Definitions.FUNCTION]()
 
             if !IoC.CONTAINER.instance.build_flags.no_whole_file_inference then
                 for d in list do
                     // A function carrying a pragma is a method the pragma
                     // describes, whose signature is written out.
-                    if let function = cast Definitions.FUNCTION?(d) /\ _is_inferable(function) /\ _count_named(functions, function.name!.name) == 1 then
-                        inferred.add(function)
+                    if let function = cast Definitions.FUNCTION?(d) /\ _is_inferable(function) then
+                        if _count_named(functions, function.name!.name) == 1 then
+                            inferred.add(function)
+                        else
+                            sharing_a_name.add(function)
+                        fi
                     fi
                 od
             fi
@@ -242,30 +247,19 @@ namespace Syntax.Process is
             for function in functions do
                 if inferred.contains(function) then
                     function.is_inferred_signature = true
+                elif sharing_a_name.contains(function) then
+                    let other = functions |> find(f => f != function /\ f.name? /\ f.name.name =~ function.name!.name)
+
+                    report_shared_name(_logger, function.name!.name, function.name!.location, other!.name!.location)
                 else
                     report_untyped_arguments(function, _logger)
                 fi
             od
 
             let names = Collections.LIST[string](let_names)
-            let file = list.location.file_name
 
             for function in inferred do
                 names.add(function.name!.name)
-
-                if !_inferred_by_file.contains_key(file) then
-                    _inferred_by_file[file] = Collections.LIST[string]()
-                fi
-
-                _inferred_by_file[file].add(function.name!.name)
-
-                if function.arguments.count == 0 then
-                    if !_parameterless_by_file.contains_key(file) then
-                        _parameterless_by_file[file] = Collections.LIST[string]()
-                    fi
-
-                    _parameterless_by_file[file].add(function.name!.name)
-                fi
             od
 
             if inferred.count == 0 /\ (!entry? \/ let_names.count == 0) then
@@ -389,41 +383,15 @@ namespace Syntax.Process is
             result
         si
 
-        // The functions each file had its signatures inferred for, by
-        // name, so a use of one from another file can be told apart from a
-        // name that was never declared.
-        _inferred_by_file: Collections.MAP[string, Collections.LIST[string]] static
-
-        // Those of them with no parameters.
-        _parameterless_by_file: Collections.MAP[string, Collections.LIST[string]] static
-
-        init() static is
-            _inferred_by_file = Collections.MAP[string, Collections.LIST[string]]()
-            _parameterless_by_file = Collections.MAP[string, Collections.LIST[string]]()
-        si
-
-        // Forgets the functions the last build inferred signatures for.
-        clear() static is
-            _inferred_by_file.clear()
-            _parameterless_by_file.clear()
-        si
-
-        // Whether `file` infers the signature of a function of this name
-        // that has no parameters.
-        is_parameterless_inferred(file: string, name: string) -> bool static =>
-            _parameterless_by_file.contains_key(file) /\ _parameterless_by_file[file].contains(name)
-
-        // The file whose functions include one of this name with an inferred
-        // signature, if any file's do.
-        file_inferring(name: string) -> string? static is
-            for pair in _inferred_by_file do
-                if pair.value.contains(name) then
-                    return pair.key
-                fi
-            od
-
-            return null
-        si
+        // A function whose signature is inferred can't share its name with
+        // another function in its namespace: which of them a call
+        // means would decide the types inferred for both.
+        report_shared_name(logger: Logger, name: string, location: LOCATION, other: LOCATION) static =>
+            logger.error(
+                location,
+                "inferred-function-name-shared", "cannot overload '{name}': its signature is inferred",
+                other,
+                "'{name}' is also declared here")
 
         _report_untyped(list: Definitions.LIST) is
             for d in list do
@@ -559,8 +527,7 @@ namespace Syntax.Process is
 
         // Whether a file's root definition list carries a synthesised
         // top-level entry. Consulted wherever that file needs treating
-        // differently: it compiles first, and it takes the full-rebuild
-        // path in analysis mode.
+        // differently, such as compiling first.
         has_top_level_entry(definition: Node?) -> bool static is
             if let list = cast Definitions.LIST?(definition) then
                 for d in list do
@@ -573,8 +540,8 @@ namespace Syntax.Process is
                     elif let `namespace = cast Definitions.NAMESPACE?(unwrapped) then
                         // Expand-namespaces wraps a namespace-less file's
                         // definitions - the synthesised entry among them -
-                        // into a file-private namespace, so the entry sits
-                        // one list down once that pass has run.
+                        // into a namespace block, so the entry sits one
+                        // list down once that pass has run.
                         if has_top_level_entry(`namespace.body) then
                             return true
                         fi
@@ -583,6 +550,39 @@ namespace Syntax.Process is
             fi
 
             return false
+        si
+
+        // The global names a namespace-less file declares that only the
+        // file itself can use: its top-level `let` variables, and its
+        // functions whose signatures are inferred.
+        own_global_names(definition: Node?, into: Collections.SET[string]) static is
+            if let list = cast Definitions.LIST?(definition) then
+                for d in list do
+                    let unwrapped = d.without_pragmas
+
+                    if let function = cast Definitions.FUNCTION?(unwrapped) then
+                        if function.is_inferred_signature /\ function.name? then
+                            into.add(function.name.name)
+                        fi
+
+                        if function.is_top_level_entry then
+                            if let block = cast Bodies.BLOCK?(function.body) then
+                                for statement in block.statements do
+                                    if let let_statement = cast Statements.LET?(statement) then
+                                        for variable in let_statement.variables do
+                                            if variable.name? then
+                                                into.add(variable.name.name)
+                                            fi
+                                        od
+                                    fi
+                                od
+                            fi
+                        fi
+                    elif let `namespace = cast Definitions.NAMESPACE?(unwrapped) then
+                        own_global_names(`namespace.body, into)
+                    fi
+                od
+            fi
         si
 
         // Marks every inference unit in a file's definitions as still to be
