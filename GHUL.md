@@ -417,6 +417,7 @@ The static type of an interpolated value decides how it is written:
 - A `bool` is written `true` or `false`, the ghūl spelling.
 - An optional is written as the value it holds, by these same rules, or as `null` when it holds no value.
 - Every other value is written by the runtime's `$`. This covers an array, a list, a tuple, a struct or class that declares no `to_string`, a value held as `object`, a trait and a type parameter. `$` writes a sequence as its elements in brackets, a tuple as its elements in parentheses, and a record as its type and members. Without `$`, these values would be written as their .NET type name.
+- A type from an assembly that ghūl did not compile, which declares no `to_string`, is written with its .NET `ToString`, usually its type name: writing it by its members would run whatever its property getters do. A ghūl type from another assembly follows the rules above, as it would in source.
 
 An alignment pads the text these rules give, and a format applies wherever they reach a number or a `Ghul.Formattable` value, including the value an optional holds. So `{xs,-12}` pads `[1, 2, 3]`, `{flag,6}` pads `true`, and an absent `{opt:F2}` is `null`.
 
