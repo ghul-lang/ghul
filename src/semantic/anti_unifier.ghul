@@ -69,6 +69,7 @@ namespace Semantic is
             _placeholder_walked = Collections.SET[Symbols.Variable]()
             _uncalled = null
             _uncalled_declined = null
+            _holes = null
         si
 
         is_enabled: bool static => Driver.COMPILER_ENVIRONMENT.anti_unify
@@ -126,7 +127,35 @@ namespace Semantic is
                 return null
             fi
 
-            let result = _anti_unify(function, bounds)
+            // Body first: a slot of a written type the parameter flows into
+            // decides it, and calls are not generalised over. A slot whose
+            // type has a hole gives the shape: each observed type is lifted
+            // to the slot's generic before anti-unifying.
+            let slots = argument.upper_bounds |> filter(u => u.is_settled /\ !u.is_error) |> list()
+
+            if slots |> any(u => !_has_hole(function, u)) then
+                _log("body-first\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{slots |> join(", ")}")
+                return null
+            fi
+
+            let column: Type[] mut = bounds
+
+            if let shape: Types.GENERIC = slots |> find(u => isa Types.GENERIC(u)) then
+                let lifted = Collections.LIST[Type]()
+
+                for b in bounds do
+                    if let found = _lift(b, shape) then
+                        lifted.add(found)
+                    fi
+                od
+
+                if lifted.count == bounds.count then
+                    _log("shape\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{shape} -> {lifted |> join(" | ")}")
+                    column = lifted
+                fi
+            fi
+
+            let result = _anti_unify(function, column)
 
             if !result.contains_function_generic_argument then
                 return null
@@ -406,8 +435,26 @@ namespace Semantic is
                 fi
             od
 
-            // (b) a type parameter, if every use accepts it
             let before = function.generic_arguments.count
+
+            // (a) the body's slot, with its holes as type parameters
+            let slots = argument.upper_bounds |> filter(u => u.is_settled /\ !u.is_error) |> list()
+
+            if slots.count > 0 then
+                if let filled = _fill(function, slots[0]) /\ _strictly_discharges(argument, constraints, filled) /\ slots |> all(u => u.is_equivalent_to(slots[0])) then
+                    _log("uncalled\t{function.location}\t{function.name}\t{argument.name}\t{filled} (shape {slots[0]})")
+                    made[argument] = filled
+                    return filled
+                fi
+
+                _keep_made(function, before, null)
+                _log("uncalled-decline\t{function.location}\t{function.name}\t{argument.name}\tslots {slots |> join(", ")}")
+                declined.add(argument)
+
+                return null
+            fi
+
+            // (b) a type parameter, if every use accepts it
 
             // A column no call can produce, so each uncalled parameter
             // gets its own type parameter.
@@ -451,6 +498,86 @@ namespace Semantic is
 
             return argument.failing_constraints(candidate).count == 0
         si
+
+        // Whether the type is, or has inside it, a type still to be
+        // decided: an inference placeholder, or a type parameter of
+        // another declaration (a generic callee's own, before its
+        // arguments are known).
+        _has_hole(function: Symbols.Function, type: Type) -> bool static is
+            if isa Types.INFERRED_VARIABLE_TYPE(type) then
+                return true
+            fi
+
+            if let parameter = cast Symbols.GenericArgument?(type.symbol) then
+                return !is_made(type)
+            fi
+
+            if let generic: Types.GENERIC = type then
+                return generic.arguments |> any(a => _has_hole(function, a))
+            fi
+
+            return false
+        si
+
+        // The observed type as an instance of the slot's generic: itself
+        // when it is one, else its ancestor that is.
+        _lift(observed: Type, shape: Types.GENERIC) -> Type? static is
+            if observed.symbol?.root_unspecialized_symbol == shape.symbol?.root_unspecialized_symbol then
+                return observed
+            fi
+
+            return observed.find_ancestor(shape)
+        si
+
+        // The slot's type with each hole replaced by a fresh type
+        // parameter, one per distinct hole, shared by every parameter of
+        // the function the same hole appears in.
+        _fill(function: Symbols.Function, type: Type) -> Type? static is
+            if _is_hole(type) then
+                let holes = _holes ?? Collections.LIST[(Symbols.Function, Type, Type)]()
+                _holes = holes
+
+                for (f, hole, filled) in holes do
+                    if f == function /\ hole.is_equivalent_to(type) then
+                        return filled
+                    fi
+                od
+
+                let filled = _fresh_unshared(function)
+                holes.add((function, type, filled))
+
+                return filled
+            fi
+
+            if let generic: Types.GENERIC = type then
+                let classy = cast Symbols.Classy?(generic.symbol?.unspecialized_symbol)
+
+                if !classy? then
+                    return null
+                fi
+
+                let arguments = Collections.LIST[Type]()
+
+                for a in generic.arguments do
+                    let filled = _fill(function, a)
+
+                    if !filled? then
+                        return null
+                    fi
+
+                    arguments.add(filled)
+                od
+
+                return generic.create(function.location, classy, arguments)
+            fi
+
+            return if type.is_settled /\ !type.is_error then type else null fi
+        si
+
+        _is_hole(type: Type) -> bool static =>
+            isa Types.INFERRED_VARIABLE_TYPE(type) \/ (isa Symbols.GenericArgument(type.symbol) /\ !is_made(type))
+
+        _holes: Collections.LIST[(Symbols.Function, Type, Type)]? static
 
         _specialise(unspecialized: Type, argument: Type) -> Type static is
             let classy = cast Symbols.Classy(unspecialized.symbol.unspecialized_symbol)
