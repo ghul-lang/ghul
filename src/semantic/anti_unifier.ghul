@@ -58,6 +58,14 @@ namespace Semantic is
                 return null
             fi
 
+            if !argument.discharges_constraints(result) then
+                _log("decline\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{result}")
+                _rejected.add(argument)
+                _drop_fresh(function)
+
+                return _widest(function, argument, bounds)
+            fi
+
             _generalised[argument] = result
 
             _log("generalise\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{result}")
@@ -69,6 +77,56 @@ namespace Semantic is
         // function with a generic candidate, drops the candidate: the
         // function's parameters take the join of their arguments again from
         // the next walk on. True when it dropped one.
+        // The observed type every other observed type converts to, when
+        // the operations on the parameter accept it.
+        _widest(function: Symbols.Function, argument: Symbols.Variable, bounds: Type[]) -> Type? static is
+            for candidate in bounds do
+                if
+                    bounds |> all(b => cast int(candidate.compare(b)) <= cast int(Types.MATCH.CONVERTABLE) \/ IoC.CONTAINER.instance.operand_widenings.widens(b, candidate)) /\
+                    argument.discharges_constraints(candidate)
+                then
+                    _log("widest\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{candidate}")
+                    _generalised[argument] = candidate
+
+                    return candidate
+                fi
+            od
+
+            return null
+        si
+
+        // Forgets the type parameters made for a function whose candidate
+        // was declined before anything used them.
+        _drop_fresh(function: Symbols.Function) static is
+            if !_columns.contains_key(function) then
+                return
+            fi
+
+            let made = _columns[function]
+
+            if _generalised.keys |> any(a => a.owner == function /\ _generalised[a].contains_function_generic_argument) then
+                return
+            fi
+
+            let types = Collections.LIST[Type]()
+            let names = Collections.LIST[string]()
+
+            for i in 0..function.generic_arguments.count do
+                let type = function.generic_arguments[i]
+
+                if !(made |> any(m => m.`1 == type)) then
+                    types.add(type)
+                    names.add(function.generic_argument_names[i])
+                fi
+            od
+
+            function.generic_arguments = types
+            function.generic_argument_names = names
+            function.is_generic = types.count > 0
+
+            _columns.remove(function)
+        si
+
         // GHUL_ANTI_UNIFY_LOG names a file each decision is appended to.
         _log(line: string) static is
             if let path = Driver.COMPILER_ENVIRONMENT.anti_unify_log then
@@ -204,7 +262,18 @@ namespace Semantic is
 
             let index = function.generic_arguments.count
             let names = ["T", "U", "V", "W"]
-            let name = if index < names.count then names[index] else "T{index}" fi
+            let tried mut = index
+            let name mut = ""
+
+            do
+                name = if tried < names.count then names[tried] else "T{tried}" fi
+
+                if !function.find_direct(name)? then
+                    break
+                fi
+
+                tried = tried + 1
+            od
 
             let symbol = cast Symbols.FUNCTION_GENERIC_ARGUMENT(function.declare_type(function.location, name, index, null))
 
