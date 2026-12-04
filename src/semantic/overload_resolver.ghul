@@ -46,10 +46,97 @@ namespace Semantic is
 
         super()
 
+        // PROTOTYPE (T1164): while set, resolution records nothing: no
+        // binding or formal reaches a placeholder argument, no obligation
+        // is deferred and no inferred parameter is widened.
+        _quiet: bool
+
         init(..) is
             match_propagator = MATCH_PROPAGATOR(_logger)
             _callee_parameter_slot = CALLEE_PARAMETER_SLOT()
             _delegate_shape = DELEGATE_SHAPE()
+
+            ARGUMENT_CONSTRAINT.accepts = (c: ARGUMENT_CONSTRAINT, types: Collections.LIST[Type]) -> int => _accepts_for_constraint(c, types)
+            ARGUMENT_CONSTRAINT.formal_of = (c: ARGUMENT_CONSTRAINT) -> Type? => _formal_for_constraint(c)
+        si
+
+        // Runs `f` with resolution recording nothing and its diagnostics
+        // discarded.
+        quietly(f: () -> bool) -> bool is
+            let use snapshot = _logger.speculate_then_backtrack()
+            let was = _quiet
+            _quiet = true
+
+            try
+                return f()
+            finally
+                _quiet = was
+            yrt
+        si
+
+        _quiet_resolve(c: ARGUMENT_CONSTRAINT, types: Collections.LIST[Type]) -> OVERLOAD_RESOLVE_RESULT? is
+            let use snapshot = _logger.speculate_then_backtrack()
+            let was = _quiet
+            let was_waiting = waiting_on
+            _quiet = true
+
+            try
+                return resolve(c.location, c.group, types, c.want_infer, c.want_instance, c.is_constructor_call, c.restrict_to, null)
+            finally
+                _quiet = was
+                waiting_on = was_waiting
+            yrt
+        si
+
+        _accepts_for_constraint(c: ARGUMENT_CONSTRAINT, types: Collections.LIST[Type]) -> int is
+            if let result = _quiet_resolve(c, types) then
+                return if result.needs_retry then 2 else 1 fi
+            fi
+
+            return 0
+        si
+
+        _formal_for_constraint(c: ARGUMENT_CONSTRAINT) -> Type? is
+            if let result = _quiet_resolve(c, c.arguments) /\ c.position < result.function.arguments.count then
+                return result.function.arguments[c.position]
+            fi
+
+            return null
+        si
+
+        // Records each placeholder argument that belongs to a parameter
+        // of a function with an inferred signature as passed to this call.
+        _record_argument_constraints(
+            location: LOCATION,
+            group: Symbols.FUNCTION_GROUP,
+            arguments: Type[],
+            want_infer: bool,
+            want_instance: bool,
+            is_constructor_call: bool,
+            restrict_to: Symbols.Function[]?
+        ) is
+            if _quiet \/ !ANTI_UNIFIER.is_enabled then
+                return
+            fi
+
+            let snapshot: Collections.LIST[Type]? mut = null
+
+            for i in 0..arguments.count do
+                if
+                    let placeholder: Types.INFERRED_VARIABLE_TYPE = arguments[i] /\
+                    ANTI_UNIFIER.records_uses(placeholder.origin)
+                then
+                    if !snapshot? then
+                        snapshot = Collections.LIST[Type](arguments)
+                    fi
+
+                    _logger.mark_consumed_any_if(
+                        INFERENCE_TRACE.add_constraint(
+                            "resolver.argument",
+                            placeholder.origin,
+                            ARGUMENT_CONSTRAINT(location, group, snapshot, i, want_infer, want_instance, is_constructor_call, restrict_to)))
+                fi
+            od
         si
 
         resolve(
@@ -97,6 +184,8 @@ namespace Semantic is
         is
             let mark = _logger.mark()
             waiting_on = null
+
+            _record_argument_constraints(location, group, arguments, want_infer, want_instance, is_constructor_call, restrict_to)
 
             try
                 return _resolve(location, group, arguments, want_infer, want_instance, is_constructor_call, restrict_to, return_constraint)
@@ -634,6 +723,10 @@ namespace Semantic is
                     let waiting: Types.INFERRED_VARIABLE_TYPE = CALL_ARGUMENT_WAIT.awaited(_settled_elsewhere(arguments)) /\
                     !OBLIGATIONS.has_default_for(waiting.origin)
                 then
+                    if _quiet then
+                        return null
+                    fi
+
                     OBLIGATIONS.defer(OBLIGATIONS.OVERLOAD_ARGUMENT, waiting, location)
                     waiting_on = waiting
 
@@ -809,9 +902,11 @@ namespace Semantic is
                 // above - said nothing about what the call means, and
                 // the lower bound it would have pushed is never
                 // withdrawn.
-                SELECTED_CANDIDATE_BINDINGS.offer(result, candidate_bindings)
+                if !_quiet then
+                    SELECTED_CANDIDATE_BINDINGS.offer(result, candidate_bindings)
 
-                _propagate_chosen_match_args(result, arguments)
+                    _propagate_chosen_match_args(result, arguments)
+                fi
 
                 if needs_second_call then
                     best_score = cast int(Types.MATCH.PARTIAL)
@@ -837,7 +932,7 @@ namespace Semantic is
                 fi
             od
 
-            if !is_ambiguous /\ _widen_inferred_parameters(tried, arguments) then
+            if !is_ambiguous /\ !_quiet /\ _widen_inferred_parameters(tried, arguments) then
                 return null
             fi
 

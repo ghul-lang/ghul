@@ -70,6 +70,9 @@ namespace Semantic is
             _uncalled = null
             _uncalled_declined = null
             _holes = null
+            _pending = null
+            _in_progress = null
+            _first_walked = null
         si
 
         is_enabled: bool static => Driver.COMPILER_ENVIRONMENT.anti_unify
@@ -131,7 +134,7 @@ namespace Semantic is
             // decides it, and calls are not generalised over. A slot whose
             // type has a hole gives the shape: each observed type is lifted
             // to the slot's generic before anti-unifying.
-            let slots = argument.upper_bounds |> filter(u => u.is_settled /\ !u.is_error) |> list()
+            let slots = slots_of(argument)
 
             if slots |> any(u => !_has_hole(function, u)) then
                 _log("body-first\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{slots |> join(", ")}")
@@ -437,15 +440,33 @@ namespace Semantic is
 
             let before = function.generic_arguments.count
 
-            // (a) the body's slot, with its holes as type parameters
-            let slots = argument.upper_bounds |> filter(u => u.is_settled /\ !u.is_error) |> list()
+            // (a) the body's slots: a written type it is passed to, else a
+            // slot with holes, each hole a type parameter
+            let slots = slots_of(argument)
 
             if slots.count > 0 then
-                if let filled = _fill(function, slots[0]) /\ _strictly_discharges(argument, constraints, filled) /\ slots |> all(u => u.is_equivalent_to(slots[0])) then
-                    _log("uncalled\t{function.location}\t{function.name}\t{argument.name}\t{filled} (shape {slots[0]})")
-                    made[argument] = filled
-                    return filled
-                fi
+                let concrete = Collections.LIST[Type]()
+                let holed = Collections.LIST[Type]()
+
+                for u in slots do
+                    if _has_hole(function, u) then
+                        holed.add(u)
+                    else
+                        concrete.add(u)
+                    fi
+                od
+
+                let tried = if concrete.count > 0 then concrete else holed fi
+
+                for slot in tried do
+                    let filled = if _has_hole(function, slot) then _fill(function, slot) else slot fi
+
+                    if filled? /\ _try_pending(argument, constraints, filled) then
+                        _log("uncalled\t{function.location}\t{function.name}\t{argument.name}\t{filled} (slot {slot})")
+                        made[argument] = filled
+                        return filled
+                    fi
+                od
 
                 _keep_made(function, before, null)
                 _log("uncalled-decline\t{function.location}\t{function.name}\t{argument.name}\tslots {slots |> join(", ")}")
@@ -469,7 +490,7 @@ namespace Semantic is
                 candidate = _specialise(lookup.get_unspecialized_iterable_type(), element)
             fi
 
-            if _strictly_discharges(argument, constraints, candidate) then
+            if _try_pending(argument, constraints, candidate) then
                 _log("uncalled\t{function.location}\t{function.name}\t{argument.name}\t{candidate}")
                 made[argument] = candidate
                 return candidate
@@ -496,7 +517,139 @@ namespace Semantic is
                 fi
             od
 
-            return argument.failing_constraints(candidate).count == 0
+            for c in constraints do
+                if let a: ARGUMENT_CONSTRAINT = c then
+                    if !a.discharges_strictly(candidate) then
+                        return false
+                    fi
+                elif !c.try_discharge(candidate) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        // Checks the candidate with it visible to the other parameters'
+        // checks as this parameter's pending choice.
+        _try_pending(argument: Symbols.Variable, constraints: Constraint[], candidate: Type) -> bool static is
+            let pending = _pending ?? Collections.MAP[Symbols.Variable, Type]()
+            _pending = pending
+
+            pending[argument] = candidate
+
+            let ok = _strictly_discharges(argument, constraints, candidate)
+
+            if !ok then
+                pending.remove(argument)
+            fi
+
+            return ok
+        si
+
+        _pending: Collections.MAP[Symbols.Variable, Type]? static
+
+        // The choice another parameter is about to make, or has made, when
+        // it has no calls: what an argument check substitutes for it.
+        pending_of(origin: Symbols.Variable) -> Type? static is
+            if let pending = _pending /\ pending.contains_key(origin) then
+                return pending[origin]
+            fi
+
+            if !is_enabled \/ !records_uses(origin) \/ origin.lower_bounds.count > 0 then
+                return null
+            fi
+
+            let declined = _uncalled_declined
+
+            if declined? /\ declined.contains(origin) then
+                return null
+            fi
+
+            let in_progress = _in_progress ?? Collections.SET[Symbols.Variable]()
+            _in_progress = in_progress
+
+            if in_progress.contains(origin) then
+                return null
+            fi
+
+            in_progress.add(origin)
+
+            try
+                return uncalled_type_of(origin)
+            finally
+                in_progress.remove(origin)
+            yrt
+        si
+
+        _in_progress: Collections.SET[Symbols.Variable]? static
+
+        // Whether uses of the variable are recorded as constraints: a
+        // parameter of a function whose signature is inferred.
+        records_uses(origin: Symbols.Variable) -> bool static is
+            if !is_enabled \/ !isa Symbols.LOCAL_ARGUMENT(origin) then
+                return false
+            fi
+
+            if let function = cast Symbols.Function?(origin.owner) then
+                return function.is_inferred_signature
+            fi
+
+            return false
+        si
+
+        // What the body says the parameter must be: the types of the slots
+        // it is passed to, written return and yield types, and the unions
+        // its case patterns name. `object` says nothing and is left out.
+        slots_of(argument: Symbols.Variable) -> Collections.LIST[Type] static is
+            let result = Collections.LIST[Type]()
+
+            add(t: Type?) is
+                if !t? \/ t.is_error \/ t.is_sentinel \/ t.is_object \/ isa Types.INFERRED_VARIABLE_TYPE(t) then
+                    return
+                fi
+
+                if !(result |> any(r => r.is_equivalent_to(t))) then
+                    result.add(t)
+                fi
+            si
+
+            for u in argument.upper_bounds do
+                add(u)
+            od
+
+            for c in argument.constraints do
+                if let a: ARGUMENT_CONSTRAINT = c then
+                    add(a.formal)
+                elif let p: PATTERN_CONSTRAINT = c then
+                    add(p.shape)
+                fi
+            od
+
+            return result
+        si
+
+        _first_walked: Collections.SET[Symbols.Variable]? static
+
+        // Whether this walk of the parameter's function should keep the
+        // parameter a placeholder, though calls have reached it, so its
+        // uses are recorded before any type is chosen for it: true once,
+        // on the first walk, and only when a call reached it first.
+        wants_placeholder_walk(argument: Symbols.Variable) -> bool static is
+            if !records_uses(argument) then
+                return false
+            fi
+
+            let walked = _first_walked ?? Collections.SET[Symbols.Variable]()
+            _first_walked = walked
+
+            if walked.contains(argument) then
+                return false
+            fi
+
+            walked.add(argument)
+
+            return argument.lower_bounds.count > 0
         si
 
         // Whether the type is, or has inside it, a type still to be
