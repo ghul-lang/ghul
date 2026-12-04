@@ -21,17 +21,36 @@
 # copied from ghul-rosetta-code, and formatting them must change nothing. A
 # deliberate change of layout updates the corpus in the same change, with
 # --format-in-place --format-width 76 over it.
+#
+# The compiler is the .NET one in publish/ (GHUL_COMPILER_DLL names
+# another), and the formatted source is built with `dotnet build`. Where
+# GHUL_COMPILER names a native compiler, that compiler formats the source
+# and builds it for llvm instead, with the runtime library in GHUL_RUNTIME
+# (default: libraries/ghul-runtime) and the ghul-llvm on the PATH or in
+# GHUL_LLVM, and no .NET is needed.
 
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
 
-compiler=${GHUL_COMPILER_DLL:-publish/ghul.dll}
+if [ -n "${GHUL_COMPILER:-}" ]; then
+    runtime=$(cd "${GHUL_RUNTIME:-libraries/ghul-runtime}" && pwd)
 
-if [ ! -f "$compiler" ]; then
-    echo "no compiler at $compiler - run 'dotnet publish --output publish/' first" >&2
-    exit 1
+    format() {
+        $GHUL_COMPILER --target llvm --format-in-place "$@"
+    }
+else
+    compiler=${GHUL_COMPILER_DLL:-publish/ghul.dll}
+
+    if [ ! -f "$compiler" ]; then
+        echo "no compiler at $compiler - run 'dotnet publish --output publish/' first" >&2
+        exit 1
+    fi
+
+    format() {
+        dotnet "$compiler" --format-in-place "$@"
+    }
 fi
 
 # The build has to run against this checkout's project file, tool manifest
@@ -52,15 +71,15 @@ echo "Formatting a copy of src/ and analysis-protocol/ ..."
 mkdir -p "$work/pass1"
 cp -r src analysis-protocol "$work/pass1/"
 
-dotnet "$compiler" --format-in-place "$work/pass1/src" "$work/pass1/analysis-protocol"
+format "$work/pass1/src" "$work/pass1/analysis-protocol"
 
 echo "Checking the formatter is a fixpoint ..."
 
 cp -r "$work/pass1" "$work/pass2"
-dotnet "$compiler" --format-in-place "$work/pass2/src" "$work/pass2/analysis-protocol"
+format "$work/pass2/src" "$work/pass2/analysis-protocol"
 
 cp -r "$work/pass2" "$work/pass3"
-dotnet "$compiler" --format-in-place "$work/pass3/src" "$work/pass3/analysis-protocol"
+format "$work/pass3/src" "$work/pass3/analysis-protocol"
 
 if ! diff -rq "$work/pass2" "$work/pass3" > "$work/fixpoint.diff"; then
     echo "formatting already-formatted source changed it:" >&2
@@ -71,7 +90,7 @@ fi
 echo "Checking the formatter keeps the corpus's layout ..."
 
 cp -r build/format-corpus "$work/corpus"
-dotnet "$compiler" --format-in-place --format-width 76 "$work/corpus"
+format --format-width 76 "$work/corpus"
 
 if ! diff -ru build/format-corpus "$work/corpus" > "$work/corpus.diff"; then
     echo "formatting build/format-corpus/ changed its layout:" >&2
@@ -92,6 +111,11 @@ trap 'restore; rm -rf "$work"' EXIT
 cp -r "$work/pass2/src/." src/
 cp -r "$work/pass2/analysis-protocol/." analysis-protocol/
 
-dotnet build -verbosity:quiet -nologo
+if [ -n "${GHUL_COMPILER:-}" ]; then
+    build/llvm-self-sources.sh "$work/build" "$runtime"
+    build/llvm-build-pass.sh "$work/build" formatted $GHUL_COMPILER
+else
+    dotnet build -verbosity:quiet -nologo
+fi
 
 echo "The compiler's own formatted source builds."

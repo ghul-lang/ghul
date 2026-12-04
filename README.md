@@ -122,6 +122,20 @@ For a short ghūl programming language tutorial and reference, see [GHUL.md](./G
 
 The ghūl language is sufficiently expressive and the compiler is stable enough for the compiler itself to be written in ghūl. Like any compiler it has [bugs](https://github.com/ghul-lang/ghul/issues?q=is%3Aissue+is%3Aopen+label%3Abug) - issue reports are welcome.
 
+## Building and testing the compiler without .NET
+
+On Linux, x64 or arm64, the compiler builds and tests with its native release, with no .NET SDK. Git, curl and Node.js 24.23 or later are needed, and nothing else; an older Node.js rejects some of the WebAssembly the tests produce:
+
+```sh
+git clone https://github.com/ghul-lang/ghul
+cd ghul
+build/native-gate.sh
+```
+
+`build/native-gate.sh` fetches the released native compiler, `ghul-llvm` and `ghul-test`, and clones the newest releases of ghul-runtime and ghul-testing into `libraries/` unless it finds them beside the repository. Then it builds the compiler from this source in two stages, as CI does, installs the result in `hosts/llvm/ghul`, and runs the unit tests, the WebAssembly engine check, the integration tests for llvm and WebAssembly, and the formatter round trip. `--stage-1` builds one stage, which is enough for a change to tests only, and `--help` lists the steps. The suites that only run on .NET (the .NET bootstrap, the .NET-only integration tests, the cross-assembly, source-library and analysis tests) run in CI.
+
+To build the compiler once without testing it, `ghul build` from the repository root builds `ghul-project.json` into `out/llvm/ghul`. Visual Studio Code analyses the source from the same manifest, with the native compiler, as this repository's settings select it.
+
 ## Contributing
 
 Bug reports, language questions, documentation fixes and code are all welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md) for how to build and test the compiler and how to raise a pull request, and [SECURITY.md](./SECURITY.md) for how to report a suspected vulnerability.
