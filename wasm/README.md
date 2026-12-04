@@ -83,6 +83,13 @@ whose bytes are written out in full. A mismatch is reported as the two
 byte sequences, so a failure names the bytes rather than reporting that
 two arrays differ.
 
+They run on the [ghul-testing](https://github.com/ghul-lang/ghul-testing)
+runner, from the repository's root: `dotnet run --project wasm/tests` on
+.NET, and `build/llvm-library-tests.sh <work> <ghul-testing> <native compiler>`
+on llvm, which builds them with the library's own sources and the runtime
+`build/llvm-self-sources.sh` lists in `<work>`. Arguments after `--` go to
+the runner, such as `--filter <pattern>` and `--format text`.
+
 Writing a module the specification accepts and writing one an engine
 accepts are the same claim, so the whole modules were also checked with
 Node's `WebAssembly.validate` while they were written: the empty module,
@@ -154,7 +161,7 @@ ones an engine accepts is the job of `tests/engine-check.sh`, which dumps
 every module of the matrix and hands each to every engine it can find:
 Node's `WebAssembly.validate`, and Wasmtime's `compile` with exceptions and
 garbage collection enabled when it is on the `PATH`. Neither engine is a
-build dependency, so the run is not part of `dotnet test`. CI runs the
+build dependency, so the run is not part of the unit tests. CI runs the
 script after the library's unit tests, with Node installed and
 `WASM_ENGINES=node`. The script fails when it finds no engine at all, and
 `WASM_ENGINES` names engines that must be present, so a missing engine

@@ -65,16 +65,12 @@ namespace LLVM.UnitTests is
     use LLVM.WRITER
     use LLVM.Tests.MODULE_MATRIX
 
-    use TestClass = Microsoft.VisualStudio.TestTools.UnitTesting.TestClassAttribute
-    use Test = Microsoft.VisualStudio.TestTools.UnitTesting.TestMethodAttribute
-
     // Written and removed by llvm-check.sh; it exists only to dump the
     // matrix where the LLVM tools can reach it.
-    @TestClass()
     class LLVM_DUMP_TESTS is
         init() is si
 
-        @Test()
+        @test()
         write__every_module() is
             let dir = System.Environment.get_environment_variable("LLVM_MATRIX_DIR") ?? "/tmp/llvm-matrix"
 
@@ -87,13 +83,13 @@ si
 GHUL
 
 echo "writing the matrix to $out"
-test_log="$(LLVM_MATRIX_DIR="$out" dotnet test "$here/llvm-tests.ghulproj" \
-    --filter "FullyQualifiedName~LLVM_DUMP" --nologo -v q 2>&1)"
+test_log="$(LLVM_MATRIX_DIR="$out" dotnet run --project "$here/llvm-tests.ghulproj" -v q \
+    -- --filter '*.LLVM_DUMP_TESTS.*' --format text 2>&1)"
 
 count=$(ls "$out"/*.ll 2>/dev/null | wc -l)
 if [ "$count" -eq 0 ]; then
     echo "llvm-check: no modules were written; the test run failed:" >&2
-    echo "$test_log" | grep -E "error|Failed" >&2
+    echo "$test_log" | grep -E "error|failed|not ok" >&2
     exit 1
 fi
 
