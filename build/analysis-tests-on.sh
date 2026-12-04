@@ -2,12 +2,14 @@
 # Runs the analysis-tests suite against the compiler built for another
 # target: the wasm-built compiler under Node, or the llvm-built one as a
 # native executable. The compiler is built from this checkout's source by
-# the .NET compiler, as wasm-bootstrap.sh and llvm-bootstrap.sh build their
-# first pass, and is given the runtime library's sources in place of the
-# assemblies the .NET-built analyser reads.
+# the compiler named, either a .NET compiler's ghul.dll, as wasm-bootstrap.sh
+# and llvm-bootstrap.sh build their first pass, or a native compiler, and is
+# given the runtime library's sources in place of the assemblies the
+# .NET-built analyser reads.
 #
-# usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler dll> [<ghul-runtime>]] [-- <dotnet test arguments>]
+# usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler> [<ghul-runtime>]] [-- <dotnet test arguments>]
 #
+# <compiler> is a ghul.dll, run with dotnet, or a native compiler executable.
 # The defaults are publish/ghul.dll and the runtime library checkout under
 # libraries/, where CI puts it. The wasm target needs Node 24 or later on
 # the PATH; the llvm target needs ghul-llvm on the PATH or named by
@@ -23,7 +25,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 if [ $# -lt 1 ] || { [ "$1" != wasm ] && [ "$1" != llvm ]; }; then
-    echo "usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler dll> [<ghul-runtime>]] [-- <dotnet test arguments>]" >&2
+    echo "usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler> [<ghul-runtime>]] [-- <dotnet test arguments>]" >&2
     exit 2
 fi
 
@@ -78,7 +80,12 @@ esac
 if [ ! -e "$analyser" ]; then
     start=$(date +%s)
 
-    if ! dotnet "$compiler" "${build[@]}" --rtti-roots --underscore-access legacy @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/build.log" 2>&1; then
+    case $compiler in
+        *.dll) compile=(dotnet "$compiler") ;;
+        *) compile=("$compiler") ;;
+    esac
+
+    if ! "${compile[@]}" "${build[@]}" --rtti-roots --underscore-access legacy @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/build.log" 2>&1; then
         grep -v ': warn: ' "$work/build.log" || true
         echo "building the $target analyser failed"
         exit 1
