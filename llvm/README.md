@@ -102,12 +102,19 @@ The unit tests are under `tests/`, one file per class, and pin exact text
 for every type, constant, attribute and instruction, and for small whole
 modules.
 
+They run on the [ghul-testing](https://github.com/ghul-lang/ghul-testing)
+runner, from the repository's root: `dotnet run --project llvm/tests` on
+.NET, and `build/llvm-library-tests.sh <work> <ghul-testing> <native compiler>`
+on llvm, which builds them with the library's own sources and the runtime
+`build/llvm-self-sources.sh` lists in `<work>`. Arguments after `--` go to
+the runner, such as `--filter <pattern>` and `--format text`.
+
 `tests/matrix.ghul` holds the whole modules the library is checked against
 LLVM itself, one named method each, and covers every shape the library can
 produce, so adding a shape means adding a module there. `tests/llvm-check.sh`
 writes every module of the matrix and runs `llvm-as`, `opt -passes=verify`
 and `llc` to an object file on each. LLVM is not a build dependency, so the
-check is not part of `dotnet test`; CI runs it after the unit tests. The
+check is not part of the unit tests; CI runs it after them. The
 script looks for the tools in `$LLVM_BIN`, on the `PATH`, with a `-23`
 suffix as Debian's packages install them, and under `/usr/lib/llvm-23/bin`,
 and fails when it finds none rather than passing by checking nothing.

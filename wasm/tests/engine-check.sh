@@ -52,16 +52,12 @@ namespace Wasm.UnitTests is
     use Wasm.BINARY_WRITER
     use Wasm.Tests.MODULE_MATRIX
 
-    use TestClass = Microsoft.VisualStudio.TestTools.UnitTesting.TestClassAttribute
-    use Test = Microsoft.VisualStudio.TestTools.UnitTesting.TestMethodAttribute
-
     // Written and removed by engine-check.sh; it exists only to dump the
     // matrix where the engines can reach it.
-    @TestClass()
     class ENGINE_DUMP_TESTS is
         init() is si
 
-        @Test()
+        @test()
         write__every_module() is
             for name in MODULE_MATRIX.names() do
                 let bytes = BINARY_WRITER().write(MODULE_MATRIX.by_name(name))
@@ -76,8 +72,8 @@ si
 GHUL
 
 echo "writing the matrix to $out"
-WASM_MATRIX_DIR="$out" dotnet test "$here/wasm-tests.ghulproj" \
-    --filter "FullyQualifiedName~ENGINE_DUMP" --nologo -v q >/dev/null 2>&1
+WASM_MATRIX_DIR="$out" dotnet run --project "$here/wasm-tests.ghulproj" -v q \
+    -- --filter '*.ENGINE_DUMP_TESTS.*' >/dev/null 2>&1
 
 count=$(ls "$out"/*.wasm 2>/dev/null | wc -l)
 if [ "$count" -eq 0 ]; then
