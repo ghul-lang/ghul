@@ -67,6 +67,8 @@ namespace Semantic is
             _rejected = Collections.SET[Symbols.Variable]()
             _widened = Collections.MAP[Symbols.Variable, Type]()
             _placeholder_walked = Collections.SET[Symbols.Variable]()
+            _uncalled = null
+            _uncalled_declined = null
         si
 
         is_enabled: bool static => Driver.COMPILER_ENVIRONMENT.anti_unify
@@ -349,6 +351,113 @@ namespace Semantic is
             fi
 
             return false
+        si
+
+        // Whether a parameter that no call has reached, and no slot
+        // bounds, takes a type chosen from its uses rather than being
+        // reported. Chosen once, from the uses the walk just recorded.
+        takes_uncalled(origin: Symbols.Variable) -> bool static =>
+            uncalled_type_of(origin)?
+
+        _uncalled: Collections.MAP[Symbols.Variable, Type]? static
+        _uncalled_declined: Collections.SET[Symbols.Variable]? static
+
+        // The type an uncalled parameter takes, in order: a type the body
+        // decides (the other operand's type in an operator use); else a
+        // fresh type parameter, as a sequence where it is iterated or
+        // indexed, if every recorded use accepts it; else none, and the
+        // parameter is reported as today.
+        uncalled_type_of(argument: Symbols.Variable) -> Type? static is
+            if !is_enabled \/ _rejected.contains(argument) \/ !isa Symbols.LOCAL_ARGUMENT(argument) \/ argument.lower_bounds.count > 0 then
+                return null
+            fi
+
+            let function = cast Symbols.Function?(argument.owner)
+
+            if !function? \/ !function.is_inferred_signature then
+                return null
+            fi
+
+            let made = _uncalled ?? Collections.MAP[Symbols.Variable, Type]()
+            _uncalled = made
+            let declined = _uncalled_declined ?? Collections.SET[Symbols.Variable]()
+            _uncalled_declined = declined
+
+            if made.contains_key(argument) then
+                return made[argument]
+            elif declined.contains(argument) then
+                return null
+            fi
+
+            let constraints = argument.constraints
+
+            // (a) the body decides: the settled type of another operand
+            for c in constraints do
+                if let operator: OPERATOR_CONSTRAINT = c then
+                    for i in 0..operator.operands.count do
+                        let other = operator.operands[i]
+
+                        if i != operator.position /\ other.is_settled /\ !other.is_error /\ !other.contains_inferred /\ _strictly_discharges(argument, constraints, other) then
+                            _log("uncalled\t{function.location}\t{function.name}\t{argument.name}\t{other} (from the body)")
+                            made[argument] = other
+                            return other
+                        fi
+                    od
+                fi
+            od
+
+            // (b) a type parameter, if every use accepts it
+            let before = function.generic_arguments.count
+
+            // A column no call can produce, so each uncalled parameter
+            // gets its own type parameter.
+            let element = _fresh_unshared(function)
+
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let candidate mut = element
+
+            if constraints |> any(c => isa INDEX_CONSTRAINT(c)) then
+                candidate = _specialise(lookup.get_unspecialized_list_type(), element)
+            elif constraints |> any(c => isa ITERABLE_CONSTRAINT(c)) then
+                candidate = _specialise(lookup.get_unspecialized_iterable_type(), element)
+            fi
+
+            if _strictly_discharges(argument, constraints, candidate) then
+                _log("uncalled\t{function.location}\t{function.name}\t{argument.name}\t{candidate}")
+                made[argument] = candidate
+                return candidate
+            fi
+
+            // (c) reported as today
+            _keep_made(function, before, null)
+            _log("uncalled-decline\t{function.location}\t{function.name}\t{argument.name}\t{candidate}\t{argument.failing_constraints(candidate) |> join(", ")}")
+            declined.add(argument)
+
+            return null
+        si
+
+        // Every recorded use accepts the candidate, with an operator over
+        // another operand still being inferred counted as not accepting it.
+        _strictly_discharges(argument: Symbols.Variable, constraints: Constraint[], candidate: Type) -> bool static is
+            for c in constraints do
+                if let operator: OPERATOR_CONSTRAINT = c then
+                    for i in 0..operator.operands.count do
+                        if i != operator.position /\ operator.operands[i].contains_inferred then
+                            return false
+                        fi
+                    od
+                fi
+            od
+
+            return argument.failing_constraints(candidate).count == 0
+        si
+
+        _specialise(unspecialized: Type, argument: Type) -> Type static is
+            let classy = cast Symbols.Classy(unspecialized.symbol.unspecialized_symbol)
+            let arguments = Collections.LIST[Type]()
+            arguments.add(argument)
+
+            return Types.GENERIC(Source.LOCATION.internal, classy, arguments)
         si
 
         // Whether the type mentions a parameter this prototype made.
@@ -656,6 +765,22 @@ namespace Semantic is
                 fi
             od
 
+            return _make(function, column, made)
+        si
+
+        // A fresh type parameter no other column shares.
+        _fresh_unshared(function: Symbols.Function) -> Type static is
+            let made mut = if _columns.contains_key(function) then _columns[function] else null fi
+
+            if !made? then
+                made = Collections.LIST[(Type[], Type)]()
+                _columns[function] = made
+            fi
+
+            return _make(function, Collections.LIST[Type](), made)
+        si
+
+        _make(function: Symbols.Function, column: Type[], made: Collections.LIST[(Type[], Type)]) -> Type static is
             let index = function.generic_arguments.count
             let names = ["T", "U", "V", "W"]
             let tried mut = index
