@@ -45,6 +45,18 @@ namespace Semantic is
         has_pending_generic(function: Symbols.Symbol?, except: Symbols.Variable) -> bool static =>
             is_enabled /\ _generalised.keys |> any(a => a != except /\ a.owner == function)
 
+        // Whether a parameter is still to be offered a generic candidate:
+        // its call arguments disagree and nothing has rejected one.
+        may_generalise(argument: Symbols.Variable) -> bool static is
+            if !is_enabled \/ !isa Symbols.LOCAL_ARGUMENT(argument) \/ _rejected.contains(argument) \/ _generalised.contains_key(argument) then
+                return false
+            fi
+
+            let observed = argument.lower_bounds |> filter(b => b.is_settled /\ !b.is_error) |> list()
+
+            return observed |> any(b => !b.is_equivalent_to(observed[0]))
+        si
+
         // The generic candidate of a parameter, while it holds one.
         candidate_of(argument: Symbols.Variable) -> Type? static =>
             if is_enabled /\ _generalised.contains_key(argument) then _generalised[argument] else null fi
@@ -79,7 +91,10 @@ namespace Semantic is
                 fi
 
                 if let owner = cast Symbols.Function?(argument.owner) then
-                    let widest = _widest(owner, argument, observed)
+                    let join = argument.lower_bound_type()
+                    let widest =
+                        _widest(owner, argument, observed) ??
+                        (if join? /\ argument.discharges_constraints(join) then null else _common_supertype(owner, argument, observed) fi)
 
                     if widest? then
                         _widened[argument] = widest
@@ -166,6 +181,129 @@ namespace Semantic is
             od
 
             return null
+        si
+
+        // The most specific type every observed type converts to that
+        // supports every recorded use and fits every slot the parameter
+        // is passed to, from the observed types and all their ancestors.
+        _common_supertype(function: Symbols.Function, argument: Symbols.Variable, bounds: Type[]) -> Type? static is
+            let seen = Collections.LIST[Type]()
+            let pending = Collections.LIST[Type]()
+
+            for b in bounds do
+                seen.add(b)
+                pending.add(b)
+            od
+
+            while pending.count > 0 do
+                let next = pending[pending.count - 1]
+                pending.remove_at(pending.count - 1)
+
+                for ancestor in next.ancestors do
+                    if !(seen |> any(s => s.is_equivalent_to(ancestor))) then
+                        seen.add(ancestor)
+                        pending.add(ancestor)
+                    fi
+                od
+            od
+
+            let fits = Collections.LIST[Type]()
+            let before = function.generic_arguments.count
+
+            for candidate in seen do
+                if candidate.is_object then
+                    continue
+                fi
+
+                if candidate.arguments.count > 0 then
+                    // A generic ancestor: each observed type's own
+                    // instantiation of it, anti-unified, so differing
+                    // element types become a type parameter.
+                    let column = Collections.LIST[Type]()
+
+                    for b in bounds do
+                        if let found = b.find_ancestor(candidate) then
+                            column.add(found)
+                        fi
+                    od
+
+                    if column.count < bounds.count then
+                        continue
+                    fi
+
+                    let unified = _anti_unify(function, column)
+
+                    if
+                        !(fits |> any(f => f.is_equivalent_to(unified))) /\
+                        argument.upper_bounds |> all(u => u.contains_function_generic_argument \/ u.is_assignable_from(unified)) /\
+                        argument.discharges_constraints(unified)
+                    then
+                        fits.add(unified)
+                    fi
+                elif
+                    bounds |> all(b => candidate.is_assignable_from(b)) /\
+                    argument.upper_bounds |> all(u => u.contains_function_generic_argument \/ u.is_assignable_from(candidate)) /\
+                    argument.discharges_constraints(candidate)
+                then
+                    fits.add(candidate)
+                fi
+            od
+
+            let chosen = _most_specific(fits)
+
+            _keep_made(function, before, chosen)
+
+            if let c = chosen then
+                _log("supertype\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{c}")
+                return c
+            fi
+
+            if fits.count > 1 then
+                _log("supertype-ambiguous\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{fits |> join(" , ")}")
+            fi
+
+            return null
+        si
+
+        // The fit every other fit is a supertype of, comparing generic
+        // fits by their heads, where type parameters make assignability
+        // say nothing.
+        _most_specific(fits: Collections.LIST[Type]) -> Type? static is
+            for candidate in fits do
+                if fits |> all(other => other == candidate \/ other.is_assignable_from(candidate) \/ (candidate.arguments.count > 0 /\ candidate.find_ancestor(other)? )) then
+                    return candidate
+                fi
+            od
+
+            return null
+        si
+
+        // Removes the type parameters made since `before` that `kept`
+        // doesn't mention.
+        _keep_made(function: Symbols.Function, before: int, kept: Type?) static is
+            if function.generic_arguments.count <= before then
+                return
+            fi
+
+            let types = Collections.LIST[Type]()
+            let names = Collections.LIST[string]()
+
+            for i in 0..function.generic_arguments.count do
+                let type = function.generic_arguments[i]
+
+                if i < before \/ (kept? /\ (kept.is_equivalent_to(type) \/ kept.get_type_arguments() |> any(a => a.is_equivalent_to(type)))) then
+                    types.add(type)
+                    names.add(function.generic_argument_names[i])
+                fi
+            od
+
+            function.generic_arguments = types
+            function.generic_argument_names = names
+            function.is_generic = types.count > 0
+
+            if _columns.contains_key(function) then
+                _columns[function] = _columns[function] |> filter(m => types |> any(t => t == m.`1)) |> Collections.LIST()
+            fi
         si
 
         // Forgets the type parameters made for a function whose candidate
@@ -326,12 +464,67 @@ namespace Semantic is
             fi
         si
 
+        // Functions whose made type parameter reached a variable outside
+        // the function this walk.
+        _escaped: Collections.SET[Symbols.Function]? static
+
+        // Whether `bound`, offered to `variable`, carries a type parameter
+        // made for a function the variable is not inside. If so, that
+        // function's candidates are rejected on the next walk check: the
+        // variable has to take the join over the calls, which a type
+        // parameter of one function cannot express.
+        escapes(bound: Type, variable: Symbols.Variable) -> bool static is
+            for entry in _columns do
+                let function = entry.key
+
+                if !(entry.value |> any(m => bound.is_equivalent_to(m.`1) \/ (bound.contains_function_generic_argument /\ bound.get_type_arguments() |> any(a => a.is_equivalent_to(m.`1))))) then
+                    continue
+                fi
+
+                let scope: Scope? mut = variable.owner
+                let depth mut = 0
+
+                while scope? /\ depth < 64 do
+                    depth = depth + 1
+
+                    if scope == function then
+                        return false
+                    fi
+
+                    if let symbol: Symbols.Symbol = scope then
+                        scope = symbol.owner
+                    else
+                        scope = null
+                    fi
+                od
+
+                let escaped = _escaped ?? Collections.SET[Symbols.Function]()
+                _escaped = escaped
+
+                if !escaped.contains(function) then
+                    escaped.add(function)
+                    _log("escape\t{function.location}\t{function.name}\t{variable.name}\t{bound}")
+                fi
+
+                return true
+            od
+
+            return false
+        si
+
         reject_if_body_failed(function: Symbols.Function, body: Source.LOCATION, logger: Logging.Logger) -> bool static is
             if !_columns.contains_key(function) then
                 return false
             fi
 
-            let failed = logger.diagnostics_for(body.file_name) |> any(d => d.severity == Logging.DiagnosticSeverity.ERROR /\ body.contains(d.location))
+            let escaped mut = false
+
+            if let set = _escaped /\ set.contains(function) then
+                set.remove(function)
+                escaped = true
+            fi
+
+            let failed = escaped \/ logger.diagnostics_for(body.file_name) |> any(d => d.severity == Logging.DiagnosticSeverity.ERROR /\ body.contains(d.location))
 
             if !failed then
                 return false
