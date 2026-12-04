@@ -23,6 +23,28 @@ namespace Semantic is
         // candidate was declined or rejected.
         _widened: Collections.MAP[Symbols.Variable, Type] static
 
+        // Parameters whose generic candidate was rejected with no widest
+        // type to fall back to, and which have since had one walk as a
+        // placeholder, so the uses the candidate hid are recorded.
+        _placeholder_walked: Collections.SET[Symbols.Variable] static
+
+        // Whether the parameter should be a placeholder for this walk: its
+        // generic candidate was rejected, nothing replaced it, and the walk
+        // that records its uses as constraints has not happened yet.
+        needs_placeholder_walk(argument: Symbols.Variable) -> bool static is
+            if !is_enabled \/ !_rejected.contains(argument) \/ _widened.contains_key(argument) \/ _placeholder_walked.contains(argument) then
+                return false
+            fi
+
+            _placeholder_walked.add(argument)
+            return true
+        si
+
+        // Whether another parameter of the function still holds a generic
+        // candidate, so an operator check against it is not yet final.
+        has_pending_generic(function: Symbols.Symbol?, except: Symbols.Variable) -> bool static =>
+            is_enabled /\ _generalised.keys |> any(a => a != except /\ a.owner == function)
+
         // The generic candidate of a parameter, while it holds one.
         candidate_of(argument: Symbols.Variable) -> Type? static =>
             if is_enabled /\ _generalised.contains_key(argument) then _generalised[argument] else null fi
@@ -32,6 +54,7 @@ namespace Semantic is
             _columns = Collections.MAP[Symbols.Function, Collections.LIST[(Type[], Type)]]()
             _rejected = Collections.SET[Symbols.Variable]()
             _widened = Collections.MAP[Symbols.Variable, Type]()
+            _placeholder_walked = Collections.SET[Symbols.Variable]()
         si
 
         is_enabled: bool static => Driver.COMPILER_ENVIRONMENT.anti_unify
@@ -46,9 +69,8 @@ namespace Semantic is
             fi
 
             if _rejected.contains(argument) then
-                if _widened.contains_key(argument) then
-                    return _widened[argument]
-                fi
+                // Recomputed each walk: a call walked later can add an
+                // observed type the earlier answer does not accept.
 
                 let observed = argument.lower_bounds |> filter(b => b.is_settled /\ !b.is_error) |> list()
 
@@ -61,6 +83,8 @@ namespace Semantic is
 
                     if widest? then
                         _widened[argument] = widest
+                    elif _widened.contains_key(argument) then
+                        _widened.remove(argument)
                     fi
 
                     return widest
@@ -283,6 +307,18 @@ namespace Semantic is
 
         // GHUL_ANTI_UNIFY_LOG names a file each decision is appended to.
         log(line: string) static => _log(line)
+
+        // Reports a parameter whose every candidate a recorded use rejects,
+        // at the parameter.
+        report_no_candidate(argument: Symbols.Variable, candidate: Type, failing: Constraint, logger: Logging.Logger) static is
+            _log("no-candidate\t{argument.location}\t{argument.name}\t{argument.lower_bounds |> join(" | ")}\t{candidate}\t{failing}")
+
+            logger.error(
+                argument.location,
+                "cannot-infer-type",
+                "cannot infer the type of '{argument.name}': no candidate {failing.requirement}"
+            )
+        si
 
         _log(line: string) static is
             if let path = Driver.COMPILER_ENVIRONMENT.anti_unify_log then
