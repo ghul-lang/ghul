@@ -17,7 +17,7 @@ fi
 
 library="$1"
 
-tag="$(git ls-remote --tags --refs "https://github.com/ghul-lang/$library" | sed -n 's|.*refs/tags/\(v[0-9][0-9.]*\)$|\1|p' | sort -rV | head -n1)"
+tag="$(git ls-remote --tags --refs "https://github.com/ghul-lang/$library" | sed -n 's|.*refs/tags/\(v[0-9][0-9.]*\)$|\1|p' | sort -rV | sed -n 1p)"
 
 if [ -z "$tag" ]; then
     echo "$library has no release" >&2
