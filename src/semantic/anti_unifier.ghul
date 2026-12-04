@@ -1,0 +1,230 @@
+namespace Semantic is
+    use Types.Type
+
+    use Ghul.Pipes
+
+    // PROTOTYPE (T1159). Proposes a generic candidate for a parameter of a
+    // function whose signature is inferred, when the calls pass it values of
+    // different types: the shared structure of those types is kept and each
+    // position where they differ becomes a fresh type parameter of the
+    // function.
+    class ANTI_UNIFIER is
+        _generalised: Collections.MAP[Symbols.Variable, Type] static
+
+        // The type parameters made for a function, by the column of types
+        // each stands for, so two positions that differ the same way share
+        // one parameter.
+        _columns: Collections.MAP[Symbols.Function, Collections.LIST[(Type[], Type)]] static
+
+        // Parameters whose generic candidate the body rejected.
+        _rejected: Collections.SET[Symbols.Variable] static
+
+        init() static is
+            _generalised = Collections.MAP[Symbols.Variable, Type]()
+            _columns = Collections.MAP[Symbols.Function, Collections.LIST[(Type[], Type)]]()
+            _rejected = Collections.SET[Symbols.Variable]()
+        si
+
+        is_enabled: bool static => Driver.COMPILER_ENVIRONMENT.anti_unify
+
+        generalised_type_of(argument: Symbols.Variable) -> Type? static is
+            if !is_enabled \/ _rejected.contains(argument) then
+                return null
+            fi
+
+            if _generalised.contains_key(argument) then
+                return _generalised[argument]
+            fi
+
+            let function = cast Symbols.Function?(argument.owner)
+
+            if !function? then
+                return null
+            fi
+
+            let bounds = argument.lower_bounds |> filter(b => b.is_settled /\ !b.is_error) |> list()
+
+            if bounds.count < 2 \/ argument.has_seen_null then
+                return null
+            fi
+
+            if bounds |> all(b => b.is_equivalent_to(bounds[0])) then
+                return null
+            fi
+
+            let result = _anti_unify(function, bounds)
+
+            if !result.contains_function_generic_argument then
+                return null
+            fi
+
+            _generalised[argument] = result
+
+            _log("generalise\t{function.location}\t{function.name}\t{argument.name}\t{bounds |> join(" | ")}\t{result}")
+
+            return result
+        si
+
+        // When the walk just made left an error inside the body of a
+        // function with a generic candidate, drops the candidate: the
+        // function's parameters take the join of their arguments again from
+        // the next walk on. True when it dropped one.
+        // GHUL_ANTI_UNIFY_LOG names a file each decision is appended to.
+        _log(line: string) static is
+            if let path = Driver.COMPILER_ENVIRONMENT.anti_unify_log then
+                IO.File.append_all_text(path, "{line}\n")
+            fi
+        si
+
+        reject_if_body_failed(function: Symbols.Function, body: Source.LOCATION, logger: Logging.Logger) -> bool static is
+            if !_columns.contains_key(function) then
+                return false
+            fi
+
+            let failed = logger.diagnostics_for(body.file_name) |> any(d => d.severity == Logging.DiagnosticSeverity.ERROR /\ body.contains(d.location))
+
+            if !failed then
+                return false
+            fi
+
+            let made = _columns[function]
+
+            let generalised = _generalised.keys |> filter(a => a.owner == function) |> list()
+
+            for argument in generalised do
+                _generalised.remove(argument)
+                _rejected.add(argument)
+            od
+
+            let types = Collections.LIST[Type]()
+            let names = Collections.LIST[string]()
+
+            for i in 0..function.generic_arguments.count do
+                let type = function.generic_arguments[i]
+
+                if !(made |> any(m => m.`1 == type)) then
+                    types.add(type)
+                    names.add(function.generic_argument_names[i])
+                fi
+            od
+
+            function.generic_arguments = types
+            function.generic_argument_names = names
+            function.is_generic = types.count > 0
+
+            _columns.remove(function)
+
+            let first_error = logger.diagnostics_for(body.file_name) |> find(d => d.severity == Logging.DiagnosticSeverity.ERROR /\ body.contains(d.location))
+
+            _log("reject\t{function.location}\t{function.name}\t{generalised |> map(a => a.name) |> join(",")}\t{first_error?.location}\t{first_error?.text}")
+
+            return true
+        si
+
+        _anti_unify(function: Symbols.Function, column: Type[]) -> Type static is
+            let first = column[0]
+
+            if column |> all(t => t.is_equivalent_to(first)) then
+                return first
+            fi
+
+            if let generic: Types.GENERIC = first, classy: Symbols.Classy = generic.symbol.unspecialized_symbol then
+                let arity = generic.arguments.count
+
+                if
+                    column |> all(t =>
+                        if let g: Types.GENERIC = t then
+                            g.symbol.unspecialized_symbol == classy /\ g.arguments.count == arity
+                        else
+                            false
+                        fi
+                    )
+                then
+                    let arguments = Collections.LIST[Type]()
+
+                    for i in 0..arity do
+                        let inner = column |> map(t => (cast Types.GENERIC(t)).arguments[i]) |> list()
+
+                        arguments.add(_anti_unify(function, inner))
+                    od
+
+                    let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+                    if let tuple: Types.TUPLE = first then
+                        let names = tuple.names
+
+                        let same_names = column |> all(t => if let other: Types.TUPLE = t then _same_names(names, other.names) else false fi)
+
+                        return lookup.get_tuple_type(arguments, if same_names then names else null fi)
+                    fi
+
+                    // Built as the bound it came from builds its own
+                    // specialisations, so a function type stays callable;
+                    // pure only where every bound is.
+                    let template = cast Types.GENERIC(column |> find(t => !t.is_pure_function) ?? first)
+
+                    return template.create(classy.location, classy, arguments)
+                fi
+            fi
+
+            return _fresh(function, column)
+        si
+
+        _same_names(a: string?[]?, b: string?[]?) -> bool static is
+            if !a? \/ !b? then
+                return !a? /\ !b?
+            fi
+
+            if a.count != b.count then
+                return false
+            fi
+
+            for i in 0..a.count do
+                if (a[i] ?? "") !~ (b[i] ?? "") then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _fresh(function: Symbols.Function, column: Type[]) -> Type static is
+            let made mut = if _columns.contains_key(function) then _columns[function] else null fi
+
+            if !made? then
+                made = Collections.LIST[(Type[], Type)]()
+                _columns[function] = made
+            fi
+
+            for (seen, variable) in made do
+                if seen.count == column.count /\ (0..seen.count |> all(i => seen[i].is_equivalent_to(column[i]))) then
+                    return variable
+                fi
+            od
+
+            let index = function.generic_arguments.count
+            let names = ["T", "U", "V", "W"]
+            let name = if index < names.count then names[index] else "T{index}" fi
+
+            let symbol = cast Symbols.FUNCTION_GENERIC_ARGUMENT(function.declare_type(function.location, name, index, null))
+
+            symbol.set_ancestor_types([IoC.CONTAINER.instance.innate_symbol_lookup.get_object_type()])
+
+            let type = symbol.type!
+
+            let types = Collections.LIST[Type](function.generic_arguments)
+            types.add(type)
+
+            let type_names = Collections.LIST[string](function.generic_argument_names)
+            type_names.add(name)
+
+            function.generic_arguments = types
+            function.generic_argument_names = type_names
+            function.is_generic = true
+
+            made.add((column, type))
+
+            return type
+        si
+    si
+si
