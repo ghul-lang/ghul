@@ -35,8 +35,8 @@
 #      tested as the analyser, reading the runtime from its sources
 #   8. the WebAssembly module matrix, validated by Node
 #   9. the integration tests, as CI's llvm shards run them: the objects they
-#      link, then ci-native and ci-native-all without the llvm-gap tests,
-#      with ghul-test from GHUL_TEST, else its Native AOT release, fetched
+#      link, then ci-native and ci-native-all, with ghul-test from
+#      GHUL_TEST, else its Native AOT release, fetched
 #  10. the formatter round trip
 #
 # Downloads are cached under ${XDG_CACHE_HOME:-~/.cache}/ghul-native-gate.
@@ -266,8 +266,8 @@ integration_tests() {
     fi
     echo "ghul-test: $GHUL_TEST"
     build/llvm-test-objects.sh || return 1
-    "$GHUL_TEST" --config ci-native --not-tag llvm-gap integration-tests || return 1
-    "$GHUL_TEST" --config ci-native-all --not-tag llvm-gap integration-tests
+    "$GHUL_TEST" --config ci-native integration-tests || return 1
+    "$GHUL_TEST" --config ci-native-all integration-tests
 }
 
 format_round_trip() {
