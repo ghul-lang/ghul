@@ -418,6 +418,7 @@ The static type of an interpolated value decides how it is written:
 - A string, a number, an enum, and any type that declares its own `to_string` are written with that `to_string`.
 - A `bool` is written `true` or `false`, the ghūl spelling.
 - An optional is written as the value it holds, by these same rules, or as `null` when it holds no value.
+- A function value is written on the native targets as the shape of its function type, such as `() -> int` or `int -> string`, without effect marks such as `pure`. On .NET it is written with its delegate's `ToString`, the delegate's type name.
 - Every other value is written by the runtime's `$`. This covers an array, a list, a tuple, a struct or class that declares no `to_string`, a value held as `object`, a trait and a type parameter. `$` writes a sequence as its elements in brackets, a tuple as its elements in parentheses, and a record as its type and members. Without `$`, these values would be written as their .NET type name.
 - A type from an assembly that ghūl did not compile, which declares no `to_string`, is written with its .NET `ToString`, usually its type name: writing it by its members would run whatever its property getters do. A ghūl type from another assembly follows the rules above, as it would in source.
 

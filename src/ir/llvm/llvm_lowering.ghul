@@ -375,6 +375,10 @@ namespace IR.LLVMTarget is
             if let instance = _instance then
                 let at = index - _receiver_offset
 
+                if at < 0 then
+                    return if let receiver = LLVM_TYPES.injected_receiver(instance.definition) then instance.specialize(receiver) else null fi
+                fi
+
                 if at >= 0 /\ at < instance.definition.arguments.count then
                     return instance.specialize(instance.definition.arguments[at])
                 fi
@@ -1002,7 +1006,13 @@ namespace IR.LLVMTarget is
         visit(composite: Values.Composite) is
             // A capture-free literal the cache would hold is one constant
             // closure instead.
-            if let memoized: Values.MEMOIZED_DELEGATE = composite /\ memoized.function? then
+            if let memoized: Values.MEMOIZED_DELEGATE = composite, closure: Semantic.Symbols.Closure = memoized.function /\ (closure.captured_values?.count ?? 0) > 0 then
+                // The literal was judged capture-free before its body
+                // captured anything, as a nested function created ahead of
+                // its statement can be: it is built with its frame each time.
+                gen(memoized.inner)
+                return
+            elif let memoized: Values.MEMOIZED_DELEGATE = composite /\ memoized.function? then
                 _closure(Values.MAKE_CLOSURE(memoized.type, memoized.function!, Values.NULL(Semantic.Types.NULL())), true)
                 return
             elif let memoized: Values.MEMOIZED_DELEGATE = composite, (name, type) = _global(memoized.cache_field, true) /\ type =~ Types.pointer then
@@ -3595,9 +3605,17 @@ namespace IR.LLVMTarget is
             let values = LIST[LLVM.Value]()
             let parameters = function.arguments
 
+            // A member added to an imported type is a static taking its
+            // receiver first, so its parameters start at the second argument.
+            let receiver = LLVM_TYPES.injected_receiver(function)
+            let offset = if receiver? then 1 else 0 fi
+
             for i in 0..arguments.count do
+                let p = i - offset
+                let type = if p < 0 then receiver elif p < parameters.count then parameters[p] else null fi
+
                 if let value = _value_of(arguments[i]) then
-                    values.add(if i < parameters.count then _normalise_for(value, parameters[i]) else value fi)
+                    values.add(_normalise_for(value, type))
                 else
                     return
                 fi
