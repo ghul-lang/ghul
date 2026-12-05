@@ -21,7 +21,7 @@ Publish the compiler, then run from the repository root:
 
 ```sh
 dotnet publish --output publish
-dotnet run --project tools/inference-oracle -- check integration-tests/execution/argument-pack-grid <work-directory>
+dotnet run --project tools/inference-oracle -- check integration-tests/conformance/argument-packs <work-directory>
 ```
 
 Options:

@@ -1,7 +1,7 @@
 # argument-pack-grid
 
 Writes the argument-pack conformance grid under
-`integration-tests/execution/argument-pack-grid`: one integration test per
+`integration-tests/conformance/argument-packs`: one integration test per
 combination of how the combinator is reached, how the function filling a
 `T.. -> U` formal is written, where it sits relative to the pack, what pins
 the pack, and the arity.
@@ -21,17 +21,19 @@ direct call and the pipe do not already exercise.
 Run from the repository root, after changing the generator:
 
 ```sh
-dotnet run --project tools/argument-pack-grid -- generate integration-tests/execution/argument-pack-grid
-dotnet ghul-test integration-tests/execution/argument-pack-grid
-for t in integration-tests/execution/argument-pack-grid/*/ ; do [ -f "$t/failed" ] && ./tasks/capture.sh "$t" ; done
+dotnet run --project tools/argument-pack-grid -- generate integration-tests/conformance/argument-packs
+dotnet ghul-test integration-tests/conformance/argument-packs
+for t in integration-tests/conformance/argument-packs/*/ ; do [ -f "$t/failed" ] && ./tasks/capture.sh "$t" ; done
 ```
+
+CI builds the cells for llvm on every pull request, along with the .NET-only cells for .NET; the daily scheduled run builds the rest for .NET as well.
 
 `generate` also removes any cell directory the grid no longer has. A cell whose combinators are declared over a .NET type, such as the delegate positions' `System.Converter`, gets a `test.json` whose `build_targets` name only `dotnet`, so a run that builds every test for another target passes it over.
 
 ## Reporting
 
 ```sh
-dotnet run --project tools/argument-pack-grid -- report integration-tests/execution/argument-pack-grid
+dotnet run --project tools/argument-pack-grid -- report integration-tests/conformance/argument-packs
 ```
 
 prints each cell's captured outcome as a Markdown table: `✓` compiles and

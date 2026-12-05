@@ -10,8 +10,9 @@
 #
 # The base defaults to origin/main. Test directories are relative to
 # integration-tests/. The default is the il tests and the tests tagged smoke;
-# --all is the il and execution tests, without the generated argument-pack
-# grid, and takes several times longer. Run from the root of the repository.
+# --all is the il and execution tests, which leave out the generated
+# conformance grid, and takes several times longer. Run from the root of
+# the repository.
 
 set -u
 
@@ -67,7 +68,7 @@ fi
 
 {
     for t in "${TESTS[@]}" ; do
-        find "$ROOT/integration-tests/$t" -name test.json -not -path '*/argument-pack-grid/*' -not -path '*/.targets/*' -printf '%h\n'
+        find "$ROOT/integration-tests/$t" -name test.json -not -path '*/.targets/*' -printf '%h\n'
     done
     if $SMOKE ; then
         grep -rlw smoke "$ROOT/integration-tests" --include=tags | xargs -r -n1 dirname
