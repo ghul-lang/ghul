@@ -4,10 +4,10 @@ namespace Analysis.Protocol is
     use Ghul.Disposable
     use Ghul.Pipes
     use Ghul.Exception
-    use System.Diagnostics.Process
-    use System.Diagnostics.ProcessStartInfo
+    use Ghul.Result
     use Text.StringBuilder
-    use Text.UTF8_ENCODING
+
+    use Concurrency.Future
 
     use Collections.Iterable
     use Collections.MutableList
@@ -30,7 +30,7 @@ namespace Analysis.Protocol is
     // setting it throws.
     @suppress("field-definite-assignment")
     class ANALYSER_PROCESS: Disposable is
-        _process: Process
+        _child: Process.Child
         _stderr_capture: StringBuilder
 
         // Held around every append to and read of `_stderr_capture`, which
@@ -349,63 +349,41 @@ namespace Analysis.Protocol is
 
             let response_file = write_response_file(_response_directory, arguments)
 
-            let start_info = ProcessStartInfo()
-
             let command = analyser_command ?? resolve_compiler_dll()
             let extension = (Path.get_extension(command) ?? "").to_lower_invariant()
 
+            let program mut = command
+            let process_arguments = LIST[string]()
+
             if extension =~ ".dll" then
-                start_info.file_name = "dotnet"
-                start_info.argument_list.add(command)
+                program = "dotnet"
+                process_arguments.add(command)
             elif extension =~ ".mjs" then
-                start_info.file_name = "node"
-                start_info.argument_list.add(command)
-            else
-                start_info.file_name = command
+                program = "node"
+                process_arguments.add(command)
             fi
 
-            start_info.argument_list.add("@{response_file}")
-            start_info.working_directory = project_directory
+            process_arguments.add("@{response_file}")
 
-            start_info.use_shell_execute = false
-            start_info.redirect_standard_input = true
-            start_info.redirect_standard_output = true
-            start_info.redirect_standard_error = true
+            let started = Concurrency.run(Process.start(Process.Command(program, process_arguments).in_directory(project_directory)))
 
-            start_info.standard_input_encoding = UTF8_ENCODING()
-            start_info.standard_output_encoding = UTF8_ENCODING()
-            start_info.standard_error_encoding = UTF8_ENCODING()
-
-            let started = Process.start(start_info)
-
-            if !started? then
-                throw Exception("failed to start ghul-compiler analyser process")
+            if let failed: Result.ERROR[Process.Child, IO.Error] = started then
+                throw Exception("failed to start ghul-compiler analyser process: {failed.error}")
             fi
 
-            _process = started
+            _child = started!
 
             _stderr_capture = StringBuilder()
             _stderr_lock = Concurrency.Mutex()
             _stderr_drained = Concurrency.Completer()
 
-            // Drain stderr on a thread of its own so a chatty analyser doesn't
-            // fill its stderr pipe and block. The read blocks until a line
-            // arrives, so it holds its thread for the life of the process.
+            // Drain stderr on a thread of its own, whose event loop runs the
+            // drain, so a chatty analyser doesn't fill its stderr pipe and
+            // block while this thread is between requests.
             _stderr_drain = Concurrency.start(
                 () is
                     try
-                        do
-                            let line = _process.standard_error.read_line()
-
-                            if !line? then
-                                break
-                            fi
-
-                            _stderr_lock.hold(() is
-                                _stderr_capture.append(line)
-                                _stderr_capture.append('\n')
-                            si)
-                        od
+                        Concurrency.run(_drain_stderr())
                     catch ex: Exception
                     finally
                         _stderr_drained.set_result()
@@ -460,32 +438,35 @@ namespace Analysis.Protocol is
             return response
         si
 
-        // Read one JSON line from stdout (char-by-char until newline; a JSON
-        // message never contains a raw newline) and deserialize into a Response.
-        read_response() -> Response is
-            let buffer = StringBuilder()
+        // The longest line read from the analyser. Responses have no limit
+        // of their own, and a whole-project answer can run to megabytes.
+        _MAX_LINE_LENGTH: int static => 1024 * 1024 * 1024
 
-            do
-                let c = _process.standard_output.read()
-
-                if c < 0 then
-                    throw Exception(
-                        "analyser stdout closed before a response line.\n"
-                        "buffer so far:\n{buffer}\n"
-                        "stderr so far:\n{stderr_capture}"
-                    )
-                fi
-
-                if c == 10 then
-                    break
-                fi
-
-                if c != 13 then
-                    buffer.append(cast char(c))
-                fi
+        _drain_stderr() -> Future is
+            while let line = await _child.error.receive_line(_MAX_LINE_LENGTH)! do
+                _stderr_lock.hold(() is
+                    _stderr_capture.append(line)
+                    _stderr_capture.append('\n')
+                si)
             od
+        si
 
-            let response = cast Response?(Json.from_json(Json.parse(buffer.to_string()), typeof Response))
+        // Read one JSON line from stdout (a JSON message never contains a
+        // raw newline) and deserialize into a Response.
+        read_response() -> Response is
+            let received = Concurrency.run(_child.output.receive_line(_MAX_LINE_LENGTH))
+
+            if let failed: Result.ERROR[string?, IO.Error] = received then
+                throw Exception("could not read the analyser's stdout: {failed.error}\nstderr so far:\n{stderr_capture}")
+            fi
+
+            let line = received!
+
+            if !line? then
+                throw Exception("analyser stdout closed before a response line.\nstderr so far:\n{stderr_capture}")
+            fi
+
+            let response = cast Response?(Json.from_json(Json.parse(line), typeof Response))
 
             if !response? then
                 throw Exception("analyser returned null deserialising response")
@@ -496,9 +477,7 @@ namespace Analysis.Protocol is
 
         // Serialize with the variant's name under `kind`.
         write_request(request: Request) is
-            _process.standard_input.write(Json.write(Json.to_json(request)))
-            _process.standard_input.write("\n")
-            _process.standard_input.flush()
+            write_raw_line(Json.write(Json.to_json(request)))
         si
 
         // Write a raw JSON line straight to the analyser's stdin, bypassing
@@ -506,9 +485,11 @@ namespace Analysis.Protocol is
         // deliberately-malformed frame to exercise the analyser's protocol
         // error paths; production clients always go through write_request.
         write_raw_line(line: string) is
-            _process.standard_input.write(line)
-            _process.standard_input.write("\n")
-            _process.standard_input.flush()
+            let sent = Concurrency.run(_child.input.send_line(line))
+
+            if let failed: Result.ERROR[unit, IO.Error] = sent then
+                throw Exception("could not write to the analyser's stdin: {failed.error}\nstderr so far:\n{stderr_capture}")
+            fi
         si
 
         // Send `edit` for one or more files.
@@ -662,22 +643,22 @@ namespace Analysis.Protocol is
         /// shuts down. The analyser is expected to exit once it has read
         /// what was sent before.
         close_input() is
-            _process.standard_input.close()
+            let _ = Concurrency.run(_child.input.close_sending())
         si
 
         // Block until the subprocess exits, up to timeout_ms. True if it exited.
         wait_for_exit(timeout_ms: int) -> bool =>
-            _process.wait_for_exit(timeout_ms)
+            Concurrency.run(_child.wait(timeout_ms))?
 
         // Status the analyser exited with. The analyser distinguishes a
         // deliberate idle exit (0) from a watchdog recycle (1), so a client
         // that missed the frame can still tell whether to relaunch at once.
         // Only meaningful once wait_for_exit has returned true.
-        exit_code: int => _process.exit_code
+        exit_code: int => _child.exit_code!
 
         // OS process id of the spawned analyser — lets an external sampling
         // profiler (dotnet-trace) attach to the process under test.
-        process_id: int => _process.id
+        process_id: int => _child.id
 
         send_hover(path: string, line: int, column: int) is
             write_request(Request.HOVER(path, line, column))
@@ -770,13 +751,13 @@ namespace Analysis.Protocol is
         // shouldn't leak across tests.
         dispose() is
             try
-                _process.standard_input.close()
+                close_input()
             catch ex: Exception
             yrt
 
-            if !_process.wait_for_exit(2000) then
+            if !wait_for_exit(2000) then
                 try
-                    _process.kill()
+                    _child.kill()
                 catch ex: Exception
                 yrt
             fi
@@ -785,6 +766,8 @@ namespace Analysis.Protocol is
                 _stderr_drained.task.wait(1000)
             catch ex: Exception
             yrt
+
+            _child.dispose()
 
             try
                 Directory.delete(_response_directory, true)
