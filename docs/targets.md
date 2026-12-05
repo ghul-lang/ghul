@@ -206,7 +206,7 @@ open_directory(path: string) -> Result[word, int]
 parse(text: string, end: word, base: int) -> Result[long, int]
 ```
 
-On llvm, `variadic = n` calls a C variadic function, such as `printf` or `open`, with the parameters from the `n`th on passed as C passes variadic arguments: a `single` as a `double`, and anything narrower than an `int` as an `int`. The declaration is an ordinary one with a fixed list of parameters, so a call that passes different types is a different declaration of the same symbol. Two declarations of one symbol must have the same first `n` parameters and the same result. `variadic` is an error on .NET and on wasm.
+On llvm, `variadic = n` calls a C variadic function, such as `printf` or `open`, with the parameters from the `n`th on passed as C passes variadic arguments: a `single` as a `double`, and anything narrower than an `int` as an `int`. The declaration is an ordinary one with a fixed list of parameters, so a call that passes different types is a different declaration of the same symbol. Declarations of one symbol can differ in their fixed parameters and their result as well, and can be variadic or not: each call is made as its own declaration says, as is a declaration in a library such as the runtime. `variadic` is an error on .NET and on wasm.
 
 ```ghul
 @extern("libc", "open", variadic = 2)
@@ -218,7 +218,7 @@ open_creating(path: string, flags: int, mode: uint) -> int
 
 Foreign code allocates with the C library's own `malloc` and `free`. The garbage collector does not see or scan that memory. A ghūl object can hold a pointer into it, and the program that does so must release it. The reverse is not true: memory that a foreign library allocated cannot reliably keep a ghūl object alive. So no object or array crosses, and nothing can be registered for the library to call back into.
 
-On wasm, the module must be empty, and the name is looked up in `options.externs`, the object that the loader's `run` takes. Each declared name must be a function in that object. A program that declares a name the caller does not supply fails to start, and the error names the missing function. Numbers cross as JavaScript numbers, except `long`, `ulong`, `word` and `uword`, which cross as BigInts. A string crosses as a string, as a result and as an argument. A reference or an array cannot cross, because the host cannot write through a reference or read a WasmGC array. Every `@extern` function that the program declares is imported, whether or not it is called.
+On wasm, the module must be empty, and the name is looked up in `options.externs`, the object that the loader's `run` takes. Each declared name must be a function in that object. A name declared more than once with different signatures is imported once for each, and the same function is called for all of them. A program that declares a name the caller does not supply fails to start, and the error names the missing function. Numbers cross as JavaScript numbers, except `long`, `ulong`, `word` and `uword`, which cross as BigInts. A string crosses as a string, as a result and as an argument. A reference or an array cannot cross, because the host cannot write through a reference or read a WasmGC array. Every `@extern` function that the program declares is imported, whether or not it is called.
 
 ## what differs on the wasm target
 
