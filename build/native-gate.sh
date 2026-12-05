@@ -42,7 +42,7 @@
 # Downloads are cached under ${XDG_CACHE_HOME:-~/.cache}/ghul-native-gate.
 # Needs git, curl and Node.js 24.23 or later (for the WebAssembly tests); no
 # .NET and no C toolchain. The .NET-only suites (the .NET bootstrap, the
-# dotnet-only integration tests, the cross-assembly and source-library tests,
+# dotnet-only integration tests, the cross-assembly tests,
 # and the analysis tests whose fixtures are .NET assemblies) are left to CI.
 
 set -euo pipefail
