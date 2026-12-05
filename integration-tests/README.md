@@ -193,7 +193,11 @@ llvm lineage builds from the released native compiler (its stage 2), placed in `
 servers. `ci-native-all` builds every test for `llvm` unoptimised, together
 with every `wasm` run, and `ci-native` builds the tests whose `build_targets`
 name `llvm` optimised as well. A test whose `build_targets` leave `llvm` out
-is built for .NET by `ci-dotnet-only`.
+is built for .NET by `ci-dotnet-only`. The execution tests, and the semantic
+tests that run their program, are built and run for .NET as well, by `ci`,
+except an execution test with a `fail.expected` whose `build_targets` don't
+name `dotnet`: the front end reports its diagnostic for every target, and
+`ci-native-all` already checks it.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target
