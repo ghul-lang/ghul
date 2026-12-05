@@ -1,6 +1,5 @@
 namespace Analysis.Tests is
-    use System.Diagnostics.Process
-    use System.Diagnostics.ProcessStartInfo
+    use Analysis.Protocol.ANALYSER_PROCESS
 
     use IO.Directory
     use IO.File
@@ -31,14 +30,30 @@ namespace Analysis.Tests is
             return response
         si
 
+        // Starts the compiler under test as a build server.
+        start_server() -> Process.Child is
+            let started = Concurrency.run(Process.start(ANALYSER_PROCESS.compiler_command(["--build-server"]).discarding_output()))
+
+            if let failed: Ghul.Result.ERROR[Process.Child, IO.Error] = started then
+                throw Ghul.Exception("failed to start the build server: {failed.error}")
+            fi
+
+            return started!
+        si
+
+        // Asks the server to quit and waits for it to.
+        quit(server: Process.Child) is
+            Concurrency.run(server.input.send_line("quit"))!
+            Concurrency.run(server.exited)
+        si
+
         // Sends a build to the server and reads its diagnostics through to
         // the line saying how it ended, which is returned.
-        build(process: Process, response: string, diagnostics: Text.StringBuilder) -> int is
-            process.standard_input.write_line(response)
-            process.standard_input.flush()
+        build(server: Process.Child, response: string, diagnostics: Text.StringBuilder) -> int is
+            Concurrency.run(server.input.send_line(response))!
 
             do
-                let line = process.standard_error.read_line()
+                let line = Concurrency.run(server.error.receive_line())!
 
                 if !line? then
                     return -1
@@ -54,16 +69,9 @@ namespace Analysis.Tests is
 
         @test()
         failed_build__leaves_the_next_build_unaffected() is
-            let start_info = ProcessStartInfo()
+            requires_dotnet_compiler()
 
-            start_info.file_name = "dotnet"
-            start_info.argument_list.add(Protocol.ANALYSER_PROCESS.resolve_compiler_dll())
-            start_info.argument_list.add("--build-server")
-            start_info.use_shell_execute = false
-            start_info.redirect_standard_input = true
-            start_info.redirect_standard_error = true
-
-            let use process = Process.start(start_info)!
+            let use process = start_server()
 
             let broken = Text.StringBuilder()
             let good = Text.StringBuilder()
@@ -73,8 +81,7 @@ namespace Analysis.Tests is
             let good_status = build(process, request("good", "namespace Good is f() -> int => 1; si"), good)
             let repeat_status = build(process, request("good2", "namespace Good is f() -> int => 1; si"), again)
 
-            process.standard_input.write_line("quit")
-            process.wait_for_exit()
+            quit(process)
 
             are_equal(1, bad_status, broken.to_string())
             is_true(broken.to_string().contains("error"), broken.to_string())
@@ -85,16 +92,9 @@ namespace Analysis.Tests is
 
         @test()
         unknown_option__ends_the_build_naming_it() is
-            let start_info = ProcessStartInfo()
+            requires_dotnet_compiler()
 
-            start_info.file_name = "dotnet"
-            start_info.argument_list.add(Protocol.ANALYSER_PROCESS.resolve_compiler_dll())
-            start_info.argument_list.add("--build-server")
-            start_info.use_shell_execute = false
-            start_info.redirect_standard_input = true
-            start_info.redirect_standard_error = true
-
-            let use process = Process.start(start_info)!
+            let use process = start_server()
 
             let diagnostics = Text.StringBuilder()
 
@@ -106,8 +106,7 @@ namespace Analysis.Tests is
 
             let status = build(process, response, diagnostics)
 
-            process.standard_input.write_line("quit")
-            process.wait_for_exit()
+            quit(process)
 
             are_equal(2, status, diagnostics.to_string())
             is_true(diagnostics.to_string().contains("unknown option: --no-such-option"), diagnostics.to_string())
