@@ -3,8 +3,7 @@
 namespace Analysis.Protocol is
     use Ghul.Disposable
     use Ghul.Exception
-    use System.Diagnostics.Process
-    use System.Diagnostics.ProcessStartInfo
+    use Ghul.Result
 
     use Collections.Iterable
     use Collections.LIST
@@ -109,39 +108,27 @@ namespace Analysis.Protocol is
     // has said it is ready.
     @suppress("field-definite-assignment")
     class COMPILE_SERVER_PROCESS: Disposable is
-        _process: Process
+        _child: Process.Child
 
         // `compiler_dll` is the ghul.dll to run; `arguments` are the
         // driver flags that set up the reference set, as a batch compile
         // would take them.
         init(compiler_dll: string, arguments: Iterable[string]) is
-            let start_info = ProcessStartInfo()
+            let process_arguments = LIST[string]()
 
-            start_info.file_name = "dotnet"
-            start_info.argument_list.add(compiler_dll)
+            process_arguments.add(compiler_dll)
+            process_arguments.add_range(arguments)
+            process_arguments.add("--compile-server")
 
-            for argument in arguments do
-                start_info.argument_list.add(argument)
-            od
+            // Standard error is discarded, so a server writing to it cannot
+            // fill the pipe and stall.
+            let started = Concurrency.run(Process.start(Process.Command("dotnet", process_arguments).discarding_error()))
 
-            start_info.argument_list.add("--compile-server")
-
-            start_info.use_shell_execute = false
-            start_info.redirect_standard_input = true
-            start_info.redirect_standard_output = true
-            start_info.redirect_standard_error = true
-
-            let process = Process.start(start_info)
-
-            if !process? then
-                throw Exception("could not start the compile server")
+            if let failed: Result.ERROR[Process.Child, IO.Error] = started then
+                throw Exception("could not start the compile server: {failed.error}")
             fi
 
-            _process = process
-
-            // Drained so a server writing to standard error cannot fill the
-            // pipe and stall.
-            _process.begin_error_read_line()
+            _child = started!
 
             let reply = _read_reply()
 
@@ -169,13 +156,25 @@ namespace Analysis.Protocol is
         si
 
         send_line(line: string) is
-            _process.standard_input.write(line)
-            _process.standard_input.write("\n")
-            _process.standard_input.flush()
+            let sent = Concurrency.run(_child.input.send_line(line))
+
+            if let failed: Result.ERROR[unit, IO.Error] = sent then
+                throw Exception("could not write to the compile server: {failed.error}")
+            fi
         si
 
+        // The longest reply line read; a reply carries every diagnostic of
+        // its compile, so it has no limit of its own.
+        MAX_LINE_LENGTH: int static => 1024 * 1024 * 1024
+
         _read_reply() -> COMPILE_REPLY is
-            let line = _process.standard_output.read_line()
+            let received = Concurrency.run(_child.output.receive_line(MAX_LINE_LENGTH))
+
+            if let failed: Result.ERROR[string?, IO.Error] = received then
+                throw Exception("could not read from the compile server: {failed.error}")
+            fi
+
+            let line = received!
 
             if !line? then
                 throw Exception("the compile server closed its output")
@@ -192,16 +191,16 @@ namespace Analysis.Protocol is
 
         dispose() is
             try
-                _process.standard_input.close()
+                let _ = Concurrency.run(_child.input.close_sending())
 
-                if !_process.wait_for_exit(10000) then
-                    _process.kill()
+                if !Concurrency.run(_child.wait(10000))? then
+                    _child.kill()
                 fi
             catch e: Exception
                 // The process is going regardless; nothing to report.
             yrt
 
-            _process.dispose()
+            _child.dispose()
         si
     si
 si
