@@ -201,8 +201,8 @@ run_unit_suite() {
 # Analysis tests spawn the compiler as a subprocess too (analyser_process.ghul
 # launches the ghul.dll that lands in analysis-tests/bin/ via ProjectReference),
 # so this instruments that copy directly rather than going through publish/.
-# Built explicitly first, and run with --no-build after, so `dotnet test`
-# cannot silently rebuild over the instrumented copy mid-run.
+# Built explicitly first, and the built runner run directly after, so nothing
+# can silently rebuild over the instrumented copy mid-run.
 run_analysis_suite() {
     echo "coverage: building analysis-tests"
     local config="Debug"
@@ -216,7 +216,7 @@ run_analysis_suite() {
     local status=0
     "$tools/coverlet" "$dll" \
         --target dotnet \
-        --targetargs "test analysis-tests -c $config --no-build" \
+        --targetargs "analysis-tests/bin/$config/net10.0/analysis-tests.dll --parallel $(nproc) --timeout 300 --format text" \
         --format cobertura \
         --output "$output/analysis.cobertura.xml" \
         --include-test-assembly \
