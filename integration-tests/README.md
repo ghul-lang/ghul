@@ -102,10 +102,6 @@ see `ghul-test`'s own README for the flag. Three uses this serves:
   substitute for the full suite, which CI always runs regardless — see
   'Local CI' in the workspace `CLAUDE.md`. Run it with
   `dotnet ghul-test --tag smoke integration-tests`.
-- **`llvm-gap`** — a test that passes on .NET but not yet on llvm. CI builds
-  it for .NET and leaves it out of the llvm runs. The list may only shrink:
-  `build/llvm-gaps.sh check <base>` fails a change that tags a test its base
-  does not. When a fix makes a tagged test pass on llvm, take the tag off.
 
 Current feature tags: `parser`, `narrowing`, `optionals`, `unions`, `generics`,
 `traits`, `classes`, `structs`, `enums`, `tuples`, `lambdas`, `async`,
@@ -197,8 +193,7 @@ llvm lineage builds from the released native compiler (its stage 2), placed in `
 servers. `ci-native-all` builds every test for `llvm` unoptimised, together
 with every `wasm` run, and `ci-native` builds the tests whose `build_targets`
 name `llvm` optimised as well. A test whose `build_targets` leave `llvm` out
-is built for .NET by `ci-dotnet-only`, as is every test tagged `llvm-gap`, by
-`ci`.
+is built for .NET by `ci-dotnet-only`.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target
