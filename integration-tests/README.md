@@ -124,7 +124,9 @@ opportunistic upkeep, not a project.
 ## Targets
 
 The suite is organised by what a test asserts - `execution/`, `semantic/`,
-`parse/`, `il/` - and a target is a second axis across it, not a fifth kind.
+`parse/`, `il/`, with the generated cells under `conformance/` (see
+'Generated tests') - and a target is a second axis across it, not another
+kind.
 A test belongs in one of three places:
 
 - **A program that should mean the same thing on every target** lives under
@@ -197,7 +199,10 @@ is built for .NET by `ci-dotnet-only`. The execution tests, and the semantic
 tests that run their program, are built and run for .NET as well, by `ci`,
 except an execution test with a `fail.expected` whose `build_targets` don't
 name `dotnet`: the front end reports its diagnostic for every target, and
-`ci-native-all` already checks it.
+`ci-native-all` already checks it. The `conformance/` tests are built for
+.NET only by the daily scheduled run, by `ci` under the same rule, so a pull
+request builds them for llvm alone, and a cell whose `build_targets` name only
+`dotnet` not at all.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target
@@ -209,7 +214,7 @@ configuration whose `run_targets` names `llvm` does, as described above.
 
 ## Generated tests
 
-`execution/argument-pack-grid` holds one test per cell of a conformance grid
+`conformance/argument-packs` holds one test per cell of a conformance grid
 for argument packs: how the combinator is reached, how the function filling a
 `T.. -> U` formal is written, where it sits relative to the pack, what pins
 the pack, and the arity. The
@@ -224,7 +229,7 @@ therefore fails the cells it fixes, and recapturing them records the fix.
 
 `tools/inference-oracle` checks the same cells for silent mis-resolution, by
 comparing each one's IL against the same program with its inferred types
-written out. It is run by hand, not by the suite.
+written out. The daily oracle workflow runs it, not the suite.
 
 ## The IL snapshot tests
 
