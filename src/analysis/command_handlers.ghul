@@ -845,6 +845,12 @@ namespace Analysis is
 
         _source_files_by_path: Collections.MutableMap[string,SOURCE_FILE]
 
+        // Each file's mentioned names, with the tree and the text they were
+        // read from: a reparse replaces a file's tree and an incremental
+        // edit replaces its text, so a file whose tree or text differs
+        // from the entry's has changed since and is read again.
+        _mentioned_names: Collections.MAP[string, (definition: Syntax.Trees.Definitions.Definition, text: string?, names: Collections.SET[string])]
+
         _is_interface_changed: bool
 
         // Whether the first whole-project rebuild has been followed by a
@@ -893,6 +899,7 @@ namespace Analysis is
 
         init(..) is
             _source_files_by_path = Collections.MAP[string,SOURCE_FILE]()
+            _mentioned_names = Collections.MAP[string, (definition: Syntax.Trees.Definitions.Definition, text: string?, names: Collections.SET[string])]()
         si
 
         find_source_file(path: string) -> SOURCE_FILE? =>
@@ -1704,10 +1711,6 @@ namespace Analysis is
             od
         si
 
-        // Whether a body the edit changes is in its file's inference unit,
-        // joins it, or names one of the functions or `let` variables the unit
-        // is formed around. A file with inferred signatures whose unit can't
-        // be found counts as reached.
         // Whether any file but the edited one mentions a global that only
         // the edited file can use, as it was or as it is.
         _another_file_mentions_own_globals(
@@ -1724,21 +1727,48 @@ namespace Analysis is
                 return false
             fi
 
-            let scanner = Syntax.Process.NAME_MENTION_SCANNER()
-
             // Where the core library is compiled from source, a library file
             // is compiled before any program file declares a name, so a name
             // it mentions is never one of the program's.
             let libraries_first = IoC.CONTAINER.instance.target_profile.has_source_core_library
 
             for pair in _source_files_by_path do
-                if pair.key !~ edited_path /\ !(libraries_first /\ pair.value.library?) /\ scanner.mentions(pair.value.definition, names) then
-                    return true
+                if pair.key !~ edited_path /\ !(libraries_first /\ pair.value.library?) then
+                    let mentioned = _names_mentioned_in(pair.key, pair.value)
+
+                    if names |> any(name => mentioned.contains(name)) then
+                        return true
+                    fi
                 fi
             od
 
             return false
         si
+
+        // The names a file mentions, read again only where the file has
+        // changed since they were last read.
+        _names_mentioned_in(path: string, source_file: SOURCE_FILE) -> Collections.SET[string] is
+            let cached: (definition: Syntax.Trees.Definitions.Definition, text: string?, names: Collections.SET[string]) mut
+
+            if
+                _mentioned_names.try_get_value(path, cached ref) /\
+                cached.definition == source_file.definition /\
+                cached.text == source_file.source_text
+            then
+                return cached.names
+            fi
+
+            let names = Syntax.Process.NAME_MENTION_SCANNER().names_in(source_file.definition)
+
+            _mentioned_names[path] = (source_file.definition, source_file.source_text, names)
+
+            return names
+        si
+
+        // Whether a body the edit changes is in its file's inference unit,
+        // joins it, or names one of the functions or `let` variables the unit
+        // is formed around. A file with inferred signatures whose unit can't
+        // be found counts as reached.
 
         _edit_reaches_inference_unit(pairs: Syntax.FUNCTION_PAIR[], retained_text: string?, donor_text: string?) -> bool is
             let unit = pairs |> find_map(pair => pair.retained.inference_unit)
