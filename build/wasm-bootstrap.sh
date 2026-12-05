@@ -6,7 +6,11 @@
 # second pass's compiler must then pass the analysis tests in the bootstrap
 # category.
 #
-# usage: build/wasm-bootstrap.sh [<compiler dll> [<ghul-runtime>]]
+# usage: build/wasm-bootstrap.sh [--pass-1] [<compiler> [<ghul-runtime>]]
+#
+# <compiler> is a compiler dll, run by dotnet, or a native compiler. With
+# --pass-1 only the first pass is built: the check that the source builds
+# for wasm at all, which build/native-gate.sh makes.
 #
 # The defaults are publish/ghul.dll and the runtime library checkout under
 # libraries/, where CI puts it. Node 24 or later has to be on the PATH;
@@ -16,6 +20,12 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+
+pass_1_only=""
+if [ "${1:-}" = --pass-1 ]; then
+    pass_1_only=1
+    shift
+fi
 
 compiler=${1:-$root/publish/ghul.dll}
 runtime=${2:-$root/libraries/ghul-runtime}
@@ -60,7 +70,15 @@ build() {
     echo "$name: $(( $(date +%s) - start ))s"
 }
 
-build pass-1 dotnet "$compiler"
+case "$compiler" in
+    *.dll) build pass-1 dotnet "$compiler" ;;
+    *) build pass-1 "$compiler" ;;
+esac
+
+if [ -n "$pass_1_only" ]; then
+    exit 0
+fi
+
 build pass-2 node "$work/pass-1/ghul.mjs"
 
 status=0

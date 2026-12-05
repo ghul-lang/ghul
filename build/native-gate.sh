@@ -28,16 +28,19 @@
 #      again (stage 2), and where the two differ stage 2 builds stage 3,
 #      which must be identical to it (build/llvm-lineage.sh). The compiler
 #      tested is installed in hosts/llvm/ghul
-#   5. the unit tests, on the ghul-testing runner
-#   6. the WebAssembly and LLVM libraries' unit tests, on the ghul-testing
+#   5. the compiler built for wasm by the compiler tested, as the first pass
+#      of CI's wasm bootstrap (build/wasm-bootstrap.sh --pass-1): source
+#      only that target compiles fails here rather than in CI
+#   6. the unit tests, on the ghul-testing runner
+#   7. the WebAssembly and LLVM libraries' unit tests, on the ghul-testing
 #      runner
-#   7. the analysis tests, their client built for llvm, against the compiler
+#   8. the analysis tests, their client built for llvm, against the compiler
 #      tested as the analyser, reading the runtime from its sources
-#   8. the WebAssembly module matrix, validated by Node
-#   9. the integration tests, as CI's llvm shards run them: the objects they
+#   9. the WebAssembly module matrix, validated by Node
+#  10. the integration tests, as CI's llvm shards run them: the objects they
 #      link, then ci-native and ci-native-all, with ghul-test from
 #      GHUL_TEST, else its Native AOT release, fetched
-#  10. the formatter round trip
+#  11. the formatter round trip
 #
 # Downloads are cached under ${XDG_CACHE_HOME:-~/.cache}/ghul-native-gate.
 # Needs git, curl and Node.js 24.23 or later (for the WebAssembly tests); no
@@ -255,6 +258,10 @@ analysis_tests() {
     build/llvm-analysis-tests.sh "$work/analysis" "$GHUL_TESTING" "$compiler" "$compiler"
 }
 
+wasm_build() {
+    WASM_BOOTSTRAP_DIR="$work/wasm" build/wasm-bootstrap.sh --pass-1 "$(tested_compiler)" "$GHUL_RUNTIME"
+}
+
 engine_check() {
     GHUL_COMPILER="$(tested_compiler)" WASM_ENGINES=node wasm/tests/engine-check.sh "$work/wasm-matrix"
 }
@@ -280,9 +287,10 @@ use_libraries
 
 step 3 "stage 0" use_stage_0
 step 4 "build the compiler" build_compiler
-step 5 "unit tests" unit_tests
-step 6 "library tests" library_tests
-step 7 "analysis tests" analysis_tests
-step 8 "WebAssembly engine check" engine_check
-step 9 "integration tests" integration_tests
-step 10 "format round trip" format_round_trip
+step 5 "build the compiler for wasm" wasm_build
+step 6 "unit tests" unit_tests
+step 7 "library tests" library_tests
+step 8 "analysis tests" analysis_tests
+step 9 "WebAssembly engine check" engine_check
+step 10 "integration tests" integration_tests
+step 11 "format round trip" format_round_trip
