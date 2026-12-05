@@ -1,4 +1,4 @@
-@@IF.dotnet()
+@@IF.not.wasm()
 
 namespace Analysis.Protocol is
     use Ghul.Disposable
@@ -62,8 +62,8 @@ namespace Analysis.Protocol is
         // Walk up from the running assembly to the consuming project's root —
         // the first ancestor directory that holds a .ghulproj.
         find_project_directory() -> string static is
-            let assembly_path = Ghul.Reflection.Assembly.get_executing_assembly().location
-            let dir mut = Path.get_directory_name(assembly_path)
+            let assembly_path = executable_directory()
+            let dir: string? mut = assembly_path
 
             while let d: string = dir do
                 if Directory.get_files(d, "*.ghulproj").count > 0 then
@@ -253,6 +253,89 @@ namespace Analysis.Protocol is
                 null
             fi
 
+        // The command that runs the compiler under test with `arguments`:
+        // the analyser ANALYSIS_TESTS_ANALYSER names, else the ghul.dll beside
+        // the tests. A .dll is started under dotnet, a .mjs loader under
+        // node, and anything else directly.
+        compiler_command(arguments: Iterable[string]) -> Process.Command static is
+            let command = analyser_command ?? resolve_compiler_dll()
+            let extension = (Path.get_extension(command) ?? "").to_lower_invariant()
+
+            let program mut = command
+            let process_arguments = LIST[string]()
+
+            if extension =~ ".dll" then
+                program = "dotnet"
+                process_arguments.add(command)
+            elif extension =~ ".mjs" then
+                program = "node"
+                process_arguments.add(command)
+            fi
+
+            process_arguments.add_range(arguments)
+
+            return Process.Command(program, process_arguments)
+        si
+
+        // Runs the compiler under test with `arguments` in
+        // `working_directory` to its end, or for at most 30 seconds, and
+        // answers what it wrote and its exit code. The target the analyser
+        // is told to analyse for comes first, so a compiler built without
+        // the .NET target is not asked for it.
+        run_compiler(arguments: Iterable[string], working_directory: string) -> (stdout: string, stderr: string, exit_code: int) static is
+            let all = LIST[string]()
+
+            if let target = analyser_target then
+                all.add("--target")
+                all.add(target)
+            fi
+
+            all.add_range(arguments)
+
+            let ran = Concurrency.run(Process.run(compiler_command(all).in_directory(working_directory), "", 30000))
+
+            if let failed: Result.ERROR[Process.Output, IO.Error] = ran then
+                throw Exception("failed to start the compiler under test: {failed.error}")
+            fi
+
+            let output = ran!
+
+            return (output.output, output.error, output.exit_code)
+        si
+
+        // Whether the compiler under test is the .NET-built one.
+        compiler_is_dotnet: bool static =>
+            if let command = analyser_command then
+                (Path.get_extension(command) ?? "").to_lower_invariant() =~ ".dll"
+            else
+                true
+            fi
+
+        // The directory of the running test or profiler executable.
+        @IF.dotnet()
+        executable_directory() -> string static => Path.get_directory_name(Ghul.Reflection.Assembly.get_executing_assembly().location) ?? "."
+
+        // The directory of the running test or profiler executable.
+        @IF.not.dotnet()
+        executable_directory() -> string static => Path.get_directory_name(Process.path() ?? ".") ?? "."
+
+        // Waits up to `milliseconds` for `future` to complete, answering
+        // whether it did. The calling thread's queued work runs while it
+        // waits, so a future completed through it can complete.
+        finishes_within(future: Concurrency.Future, milliseconds: int) -> bool static is
+            let watch = Time.Stopwatch.start_new()
+
+            while !future.is_completed do
+                if watch.elapsed_milliseconds >= cast long(milliseconds) then
+                    return false
+                fi
+
+                Concurrency.sleep(5).wait()
+            od
+
+            return true
+        si
+
         is_compiler_own_dll(path: string) -> bool static =>
             Path.get_file_name(path)!.to_lower_invariant() =~ "ghul.dll"
 
@@ -270,9 +353,7 @@ namespace Analysis.Protocol is
                 return p
             fi
 
-            let assembly_path = Ghul.Reflection.Assembly.get_executing_assembly().location
-            let bin_dir = Path.get_directory_name(assembly_path) ?? "."
-            let compiler_dll = Path.combine(bin_dir, "ghul.dll")
+            let compiler_dll = Path.combine(executable_directory(), "ghul.dll")
 
             if !File.exists(compiler_dll) then
                 throw Exception("compiler ghul.dll not found at {compiler_dll} — is the ProjectReference to ghul.ghulproj wired up? Or set ANALYSIS_TESTS_COMPILER_DLL=<path> to spawn a specific dll.")
@@ -349,23 +430,7 @@ namespace Analysis.Protocol is
 
             let response_file = write_response_file(_response_directory, arguments)
 
-            let command = analyser_command ?? resolve_compiler_dll()
-            let extension = (Path.get_extension(command) ?? "").to_lower_invariant()
-
-            let program mut = command
-            let process_arguments = LIST[string]()
-
-            if extension =~ ".dll" then
-                program = "dotnet"
-                process_arguments.add(command)
-            elif extension =~ ".mjs" then
-                program = "node"
-                process_arguments.add(command)
-            fi
-
-            process_arguments.add("@{response_file}")
-
-            let started = Concurrency.run(Process.start(Process.Command(program, process_arguments).in_directory(project_directory)))
+            let started = Concurrency.run(Process.start(compiler_command(["@{response_file}"]).in_directory(project_directory)))
 
             if let failed: Result.ERROR[Process.Child, IO.Error] = started then
                 throw Exception("failed to start ghul-compiler analyser process: {failed.error}")
@@ -763,7 +828,7 @@ namespace Analysis.Protocol is
             fi
 
             try
-                _stderr_drained.task.wait(1000)
+                finishes_within(_stderr_drained.task, 1000)
             catch ex: Exception
             yrt
 

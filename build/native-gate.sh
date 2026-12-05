@@ -29,17 +29,21 @@
 #      which must be identical to it (build/llvm-lineage.sh). The compiler
 #      tested is installed in hosts/llvm/ghul
 #   5. the unit tests, on the ghul-testing runner
-#   6. the WebAssembly module matrix, validated by Node
-#   7. the integration tests, as CI's llvm shards run them: the objects they
+#   6. the WebAssembly and LLVM libraries' unit tests, on the ghul-testing
+#      runner
+#   7. the analysis tests, their client built for llvm, against the compiler
+#      tested as the analyser, reading the runtime from its sources
+#   8. the WebAssembly module matrix, validated by Node
+#   9. the integration tests, as CI's llvm shards run them: the objects they
 #      link, then ci-native and ci-native-all without the llvm-gap tests,
 #      with ghul-test from GHUL_TEST, else its Native AOT release, fetched
-#   8. the formatter round trip
+#  10. the formatter round trip
 #
 # Downloads are cached under ${XDG_CACHE_HOME:-~/.cache}/ghul-native-gate.
 # Needs git, curl and Node.js 24.23 or later (for the WebAssembly tests); no
 # .NET and no C toolchain. The .NET-only suites (the .NET bootstrap, the
-# dotnet-only integration tests, the cross-assembly, source-library and
-# analysis tests) are left to CI.
+# dotnet-only integration tests, the cross-assembly and source-library tests,
+# and the analysis tests whose fixtures are .NET assemblies) are left to CI.
 
 set -euo pipefail
 
@@ -110,7 +114,7 @@ step() {
     local n=$1 name=$2
     shift 2
     if [ "$n" -lt "$start_at" ]; then
-        summary+=("$(printf '  [SKIP %d] %s' "$n" "$name")")
+        summary+=("$(printf '  [SKIP %2d] %s' "$n" "$name")")
         return 0
     fi
     echo
@@ -120,9 +124,9 @@ step() {
     "$@" || status=$?
     local elapsed=$(( $(date +%s) - start ))
     if [ "$status" -eq 0 ]; then
-        summary+=("$(printf '  [OK   %d] %-28s %4ds' "$n" "$name" "$elapsed")")
+        summary+=("$(printf '  [OK  %2d] %-28s %4ds' "$n" "$name" "$elapsed")")
     else
-        summary+=("$(printf '  [FAIL %d] %-28s %4ds (status %d)' "$n" "$name" "$elapsed" "$status")")
+        summary+=("$(printf '  [FAIL %2d] %-28s %4ds (status %d)' "$n" "$name" "$elapsed" "$status")")
         return "$status"
     fi
 }
@@ -237,6 +241,20 @@ unit_tests() {
     build/llvm-unit-tests.sh "$work/unit" "$GHUL_TESTING" "$compiler"
 }
 
+library_tests() {
+    local compiler
+    compiler="$(tested_compiler)" || return 1
+    build/llvm-self-sources.sh "$work/libraries" "$GHUL_RUNTIME" || return 1
+    build/llvm-library-tests.sh "$work/libraries" "$GHUL_TESTING" "$compiler"
+}
+
+analysis_tests() {
+    local compiler
+    compiler="$(tested_compiler)" || return 1
+    build/llvm-self-sources.sh "$work/analysis" "$GHUL_RUNTIME" || return 1
+    build/llvm-analysis-tests.sh "$work/analysis" "$GHUL_TESTING" "$compiler" "$compiler"
+}
+
 engine_check() {
     GHUL_COMPILER="$(tested_compiler)" WASM_ENGINES=node wasm/tests/engine-check.sh "$work/wasm-matrix"
 }
@@ -263,6 +281,8 @@ use_libraries
 step 3 "stage 0" use_stage_0
 step 4 "build the compiler" build_compiler
 step 5 "unit tests" unit_tests
-step 6 "WebAssembly engine check" engine_check
-step 7 "integration tests" integration_tests
-step 8 "format round trip" format_round_trip
+step 6 "library tests" library_tests
+step 7 "analysis tests" analysis_tests
+step 8 "WebAssembly engine check" engine_check
+step 9 "integration tests" integration_tests
+step 10 "format round trip" format_round_trip
