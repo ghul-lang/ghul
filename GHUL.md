@@ -80,6 +80,8 @@ si
 
 Namespaces nest. A dotted name (`namespace Outer.Inner is ... si`) is shorthand for one namespace nested in another. A namespace definition is one *instance* of its namespace. The compiler combines all instances of a namespace across every source file. So a definition in one file's `namespace Example` block is visible, without qualification, in every other `namespace Example` block in the project.
 
+`Ghul` and every namespace under it, such as `Ghul.Internal`, belong to the core and runtime libraries. A program that declares a namespace there gets the warning `reserved-namespace`.
+
 A namespace can cover a whole file. Write `namespace` and the name with no `is` ... `si` body, and everything after it in the file is inside the namespace:
 
 ```ghul
