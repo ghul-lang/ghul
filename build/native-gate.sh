@@ -114,7 +114,7 @@ step() {
     local n=$1 name=$2
     shift 2
     if [ "$n" -lt "$start_at" ]; then
-        summary+=("$(printf '  [SKIP %d] %s' "$n" "$name")")
+        summary+=("$(printf '  [SKIP %2d] %s' "$n" "$name")")
         return 0
     fi
     echo
@@ -124,9 +124,9 @@ step() {
     "$@" || status=$?
     local elapsed=$(( $(date +%s) - start ))
     if [ "$status" -eq 0 ]; then
-        summary+=("$(printf '  [OK   %d] %-28s %4ds' "$n" "$name" "$elapsed")")
+        summary+=("$(printf '  [OK  %2d] %-28s %4ds' "$n" "$name" "$elapsed")")
     else
-        summary+=("$(printf '  [FAIL %d] %-28s %4ds (status %d)' "$n" "$name" "$elapsed" "$status")")
+        summary+=("$(printf '  [FAIL %2d] %-28s %4ds (status %d)' "$n" "$name" "$elapsed" "$status")")
         return "$status"
     fi
 }
