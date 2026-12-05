@@ -26,7 +26,7 @@ dotnet ghul-test integration-tests/conformance/argument-packs
 for t in integration-tests/conformance/argument-packs/*/ ; do [ -f "$t/failed" ] && ./tasks/capture.sh "$t" ; done
 ```
 
-CI builds the cells for llvm on every pull request, and for .NET as well in the daily scheduled run.
+CI builds the cells for llvm on every pull request, along with the .NET-only cells for .NET; the daily scheduled run builds the rest for .NET as well.
 
 `generate` also removes any cell directory the grid no longer has. A cell whose combinators are declared over a .NET type, such as the delegate positions' `System.Converter`, gets a `test.json` whose `build_targets` name only `dotnet`, so a run that builds every test for another target passes it over.
 

@@ -199,10 +199,10 @@ is built for .NET by `ci-dotnet-only`. The execution tests, and the semantic
 tests that run their program, are built and run for .NET as well, by `ci`,
 except an execution test with a `fail.expected` whose `build_targets` don't
 name `dotnet`: the front end reports its diagnostic for every target, and
-`ci-native-all` already checks it. The `conformance/` tests are built for
-.NET only by the daily scheduled run, by `ci` under the same rule, so a pull
-request builds them for llvm alone, and a cell whose `build_targets` name only
-`dotnet` not at all.
+`ci-native-all` already checks it. A pull request builds the `conformance/`
+tests for llvm, and for .NET only where their `build_targets` name `dotnet`;
+the daily scheduled run builds the rest for .NET as well, by `ci`, under the
+same `fail.expected` rule.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target
