@@ -7,7 +7,7 @@
 # given the runtime library's sources in place of the assemblies the
 # .NET-built analyser reads.
 #
-# usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler> [<ghul-runtime>]] [-- <dotnet test arguments>]
+# usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler> [<ghul-runtime>]] [-- <test runner arguments>]
 #
 # <compiler> is a ghul.dll, run with dotnet, or a native compiler executable.
 # The defaults are publish/ghul.dll and the runtime library checkout under
@@ -25,7 +25,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 if [ $# -lt 1 ] || { [ "$1" != wasm ] && [ "$1" != llvm ]; }; then
-    echo "usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler> [<ghul-runtime>]] [-- <dotnet test arguments>]" >&2
+    echo "usage: build/analysis-tests-on.sh <wasm|llvm> [<compiler> [<ghul-runtime>]] [-- <test runner arguments>]" >&2
     exit 2
 fi
 
@@ -96,9 +96,9 @@ fi
 
 cd "$root"
 
-# A run held by an analyser that never answers is stopped after five
-# minutes without progress, naming the test it was in.
+# A run held by an analyser that never answers is stopped after a test has
+# gone five minutes without finishing, naming the test.
 ANALYSIS_TESTS_ANALYSER=$analyser \
 ANALYSIS_TESTS_TARGET=$target \
 ANALYSIS_TESTS_LIBRARIES=$work/libraries.rsp \
-    dotnet test analysis-tests --blame-hang --blame-hang-timeout 5m "$@"
+    dotnet run --project analysis-tests -- --parallel "$(nproc)" --timeout 300 --format text "$@"

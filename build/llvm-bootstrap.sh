@@ -89,7 +89,7 @@ fi
 
 # The second pass's compiler is the one released, so it must serve analysis
 # mode: the analysis tests in the bootstrap category run against it.
-if ! ANALYSIS_TESTS_ON_DIR="$work/pass-2" "$root/build/analysis-tests-on.sh" llvm "$compiler" "$runtime" -- --filter TestCategory=bootstrap > "$work/analysis-tests.log" 2>&1; then
+if ! ANALYSIS_TESTS_ON_DIR="$work/pass-2" "$root/build/analysis-tests-on.sh" llvm "$compiler" "$runtime" -- --tag bootstrap > "$work/analysis-tests.log" 2>&1; then
     cat "$work/analysis-tests.log"
     echo "analysis mode failed"
     status=1
