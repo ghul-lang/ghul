@@ -6,12 +6,13 @@ Read this file when you need to know why a value is or is not narrowed, or when 
 
 A generic function that returns `T?` can be called with a `T` that is itself optional. Its result then has two layers: whether a value came back, and the value, which can itself be absent. `next[T](iter: Iterator[T]) -> T?` called on the iterator of a `string?[]` returns a `string??`. `if let`, `while let` and `!` remove only the outer layer. So the value they give is the `string?`, which still needs a test. `??` and a `case` over the result test the outer layer. `?.` also tests only the outer layer, so reading a member through the inner value is an error. Write `(x!)?.length` to test both layers.
 
-When the left operand of `??` holds the runtime's `Result[T, E]` union, `??` unwraps the result instead of coalescing. A present value (an OK) gives its payload. An absent value (an ERROR) is replaced by the right operand. The result has exactly the right operand's type:
+When the left operand of `??` holds the runtime's `Result[T, E]` union, `??` unwraps the result instead of coalescing. A present value (an OK) gives its payload. An absent value (an ERROR) is replaced by the right operand. The result has exactly the right operand's type, except where the right operand is `null`:
 
 - `Result[T, E] ?? Result[T, F]` gives a `Result[T, F]`. The OK payload is rebuilt with the right operand's type arguments, and the left operand's error type is discarded.
 - `Result[T, E] ?? T` gives a `T`.
+- `Result[T, E] ?? null` gives a `T?`: the payload made optional, or the payload itself where it is already optional.
 
-The left operand's error is never part of the result. It is discarded, with its payload, when the right operand replaces it. An error in the result is always the right operand's error, which means the fallback failed too: `failed_a() ?? failed_b()` is the error value of `failed_b()`. A chain of `??` is evaluated right-associatively, and has the type of the rightmost fallback. The right operand must be a Result, or must be assignable to the OK payload. The operator treats a value as a Result only when the build's runtime declares the union.
+The left operand's error is never part of the result. It is discarded, with its payload, when the right operand replaces it. An error in the result is always the right operand's error, which means the fallback failed too: `failed_a() ?? failed_b()` is the error value of `failed_b()`. A chain of `??` is evaluated right-associatively, and has the type of the rightmost fallback. The right operand must be a Result, `null`, or assignable to the OK payload. The operator treats a value as a Result only when the build's runtime declares the union.
 
 ```ghul
 let port: int = parse(text) ?? 80
