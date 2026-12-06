@@ -258,6 +258,8 @@ The synthesised pair also decides how .NET compares the value, through the `Equa
 
 Requesting equality on a class that already declares `=~`, `<>`, `get_hash_code`, or an `equals` that takes an `object`, is an error, because the request contradicts what is declared. Requesting it on an `open` class is also an error. Enforcing the subclass rule above needs every subclass to be visible, and another assembly can extend an `open` class.
 
+A `@no_equality()` pragma on a class, struct or union stops the compiler synthesising its `=~`, `get_hash_code` and `equals(object)`. It wins over an `@equality()` on the same class. It is how equality is declared in a `partial` or `impl` block: a block that declares any of the three for a type whose equality is synthesised is an error, because the type already has them. A type marked `@no_equality()` that declares no `=~` anywhere has none.
+
 A **static constructor**, `init() static`, runs once, before the type is first used, to initialise its static state. It takes no parameters and has no `self`. The runtime calls it; code never calls it directly. A class or struct can declare one as well as its instance constructors:
 
 ```ghul
@@ -281,11 +283,13 @@ GHUL.md says that a method with no body is abstract. One case cannot be abstract
 
 ## structs
 
-The compiler synthesises a struct's `=~` and `get_hash_code` (see [structs](../GHUL.md#structs)) only when two conditions hold.
+The compiler synthesises a struct's `=~` and `get_hash_code` (see [structs](../GHUL.md#structs)) only when three conditions hold.
 
 The first condition: the struct declares no part of the pair. Declaring any one of `=~`, `<>`, `get_hash_code`, or an `equals` that takes an `object`, opts the struct out of both. The compiler looks only at the struct's own members. So a global `=~` declared for the struct does not opt it out. The compiler still synthesises the operator, and where both exist, the member operator is used. To give a struct equality that differs from the member-by-member result, declare it on the struct itself, which opts out of synthesis. A hand-written `=~` is the author's own definition. A hand-written hash next to a synthesised operator could disagree with it, and the two must agree.
 
 The second condition: every member that holds state is public. Private state is an implementation detail, and only its author knows whether it takes part in equality. Comparing only the public members would report two values as equal when a private member distinguishes them. So a struct with any non-public state has no synthesised `=~`, and has no `=~` until one is declared. `protected` counts as non-public here.
+
+The third condition: the struct is not marked `@no_equality()` (see [classes](#classes)).
 
 A synthesised `=~` also decides how .NET compares the value, through the same `Equals` bridge that a declared operator gets. So such a struct works as a dictionary key. The hash reads what the comparison reads:
 

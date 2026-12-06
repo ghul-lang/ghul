@@ -351,6 +351,65 @@ namespace Syntax.Process is
         _rejecting_scope() -> Semantic.Scope =>
             Semantic.REJECTED_BLOCK_SCOPE(current_scope)
 
+        // A type given synthesized equality has its `=~`, `get_hash_code`
+        // and `equals(object)` already, and a block extending it cannot
+        // add a second set beside them. Which type a block extends is
+        // known only here, after the synthesized members were written,
+        // so the block's declaration is refused rather than declared
+        // beside them. The `object` parameter is recognised as written,
+        // as it is where a type's own body opts out of synthesis.
+        _refuses_equality_member(function: Definitions.FUNCTION, name: Identifiers.Identifier) -> bool is
+            let injection = cast Semantic.INJECTION_SCOPE?(current_scope)
+
+            if !injection? \/ !injection.target.has_synthesized_equality then
+                return false
+            fi
+
+            let is_equality_member =
+                name.name =~ "=~" \/
+                (name.name =~ "get_hash_code" /\ function.arguments.count == 0) \/
+                (name.name =~ "equals" /\ function.arguments.count == 1 /\ _takes_object(function))
+
+            if !is_equality_member then
+                return false
+            fi
+
+            let target = injection.target
+
+            // A variant's equality is its union's: the pragma goes there.
+            let declaration: Semantic.Symbols.Symbol =
+                if isa Semantic.Symbols.VARIANT(target) /\ isa Semantic.Symbols.UNION(target.owner) then
+                    cast Semantic.Symbols.UNION(target.owner)
+                else
+                    target
+                fi
+
+            let help =
+                if isa Semantic.Symbols.UNION(declaration) then
+                    "help: '@no_equality()' on '{declaration.name}' leaves its equality to be declared in a block"
+                else
+                    "help: declare '{name.name}' in the body of '{target.name}', or put '@no_equality()' on it"
+                fi
+
+            _logger.error(
+                name.location,
+                "synthesized-equality-redeclared",
+                "'{name.name}' cannot be declared in a partial or impl block for '{target.name}', which has synthesized equality",
+                declaration.location,
+                help
+            )
+
+            return true
+        si
+
+        _takes_object(function: Definitions.FUNCTION) -> bool is
+            for argument in function.arguments do
+                return is_object_type_expression(argument.type_expression)
+            od
+
+            return false
+        si
+
         pre(enum_member: Definitions.ENUM_MEMBER) -> bool is
             let value: string? mut = null
 
@@ -440,7 +499,9 @@ namespace Syntax.Process is
                 property = cast Semantic.Symbols.Property?(symbol)
             fi
 
-            if is_innate then
+            if _refuses_equality_member(function, name) then
+                associate_and_enter_scope(function, _rejecting_scope())
+            elif is_innate then
                 let `innate = cast Trees.Bodies.INNATE?(function.body)!
 
                 associate_and_enter_scope(
