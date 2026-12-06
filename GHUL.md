@@ -348,7 +348,7 @@ write_line("{factorial}");     // 265252859812191058636308480000000
 
 An `int` or `long` operand widens to `bigint` in arithmetic, `%` included, and in ordering, so if `total` is a `bigint`, `total * 2` and `total < 100` are valid. Nothing else mixes with a `bigint`: a `single`, `double` or `decimal` operand is an error, the bitwise operators never widen, and neither does equality, so `total == 2` is an error; write `total == 2n`. `==` and `!=` on two `bigint`s compare their values, as they do on two `decimal`s, so `factorial(25) == factorial(24) * 25n` is true. `=~` gives the same answer.
 
-A fractional literal is a `double` unless it has a suffix: `s` for single, `d` for double, `m` for decimal, in either case. The `m` suffix also works on a literal with only digits, to write an integral decimal (`100m`). Exponent notation is valid: `1.5e3`, `1.5E-3`.
+A fractional literal is a `double` unless it has a suffix: `s` for single, `d` for double, `m` for decimal, in either case. The `m` suffix also works on a literal with only digits, to write an integral decimal (`100m`). Exponent notation is valid, with an optional sign: `1.5e3`, `1.5E-3`, `1.5E+308`.
 
 `complex` is a built-in name for `System.Numerics.Complex`, as `bigint` is for `BigInteger`, and `complex` is the only name for it. The suffixes `r` and `j`, in either case, make a `complex` literal from decimal digits: `2.5r` is the complex number with real part 2.5 and imaginary part zero, and `2.5j` the one with real part zero and imaginary part 2.5. Both suffixes also work on a literal with only digits (`2r`, `3j`) and with an exponent (`1.5e3j`). A complex number with both parts is the sum of the two, `3r + 4j`, or `complex(3.0, 4.0)`.
 
