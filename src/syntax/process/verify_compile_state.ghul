@@ -19,16 +19,20 @@ namespace Syntax.Process is
         _violations: int
         _uninferred: Collections.LIST[Semantic.Symbols.Variable]
         _uninferred_reads: Collections.LIST[Source.LOCATION]
+        _extern_callbacks: IR.EXTERN_CALLBACKS
 
         violations: int => _violations
 
         init(
             logger: Logger,
             symbol_table: Semantic.SYMBOL_TABLE,
-            namespaces: Semantic.NAMESPACES
+            namespaces: Semantic.NAMESPACES,
+            extern_callbacks: IR.EXTERN_CALLBACKS
         )
         is
             super.init(logger, symbol_table, namespaces)
+
+            _extern_callbacks = extern_callbacks
 
             _uninferred = Collections.LIST[Semantic.Symbols.Variable]()
             _uninferred_reads = Collections.LIST[Source.LOCATION]()
@@ -66,6 +70,8 @@ namespace Syntax.Process is
             if _check_unsupported_member(expression, value) then
                 return
             fi
+
+            _check_extern_callbacks(expression, value)
 
             // A call that left a type parameter open makes the value's
             // own type carry it too, so the call is judged first and
@@ -196,6 +202,58 @@ namespace Syntax.Process is
             _logger.error(node.location, "multidimensional-array-signature-unsupported", "'{symbol!.name}' can't be used from ghūl: its signature has the .NET multidimensional array '{unsupported}'")
 
             return true
+        si
+
+        // A function-typed parameter of an `@extern` takes a global function
+        // or a static method named at the call: foreign code calls it through
+        // a pointer to code alone, which a closure or a stored function value
+        // cannot be presented as. Each function passed is noted for the back
+        // ends that lay out storage for it.
+        _check_extern_callbacks(node: Node, value: IR.Values.Value) is
+            let (called, arguments) =
+                if let global_call: IR.Values.Call.GLOBAL = value then
+                    (global_call.function, global_call.arguments)
+                elif let static_call: IR.Values.Call.STATIC = value then
+                    (static_call.function, static_call.arguments)
+                else
+                    return
+                fi
+
+            if !called.is_extern then
+                return
+            fi
+
+            let formals = called.arguments
+
+            for i in 0..formals.count do
+                if i >= arguments.count \/ !formals[i].is_function then
+                    continue
+                fi
+
+                if let target = _named_static_function(arguments[i]) then
+                    _extern_callbacks.note(target)
+                else
+                    _violations = _violations + 1
+
+                    _logger.error(if arguments[i].has_location then arguments[i].location else node.location fi, "extern-callback-not-named-function", "'{called.name}' passes this function to foreign code, so it must be a global function or a static method named here, not a function literal or a function value")
+                fi
+            od
+        si
+
+        _named_static_function(value: IR.Values.Value) -> Semantic.Symbols.Function? is
+            if let closure: IR.Values.MAKE_CLOSURE = value then
+                if closure.is_virtual \/ !isa IR.Values.NULL(closure.receiver) then
+                    return null
+                fi
+
+                let function = closure.function
+
+                if isa Semantic.Symbols.GLOBAL_FUNCTION(function) \/ isa Semantic.Symbols.STATIC_METHOD(function) then
+                    return function
+                fi
+            fi
+
+            return null
         si
 
         _report_uninferred_type_argument(node: Node, argument: Semantic.Types.Type, called: Semantic.Symbols.Function) is
