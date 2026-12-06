@@ -294,7 +294,8 @@ namespace IR.Emitter is
 
         // The delegate types functions cross to foreign code as, each with
         // its constructor and Invoke, then the type whose static fields
-        // cache each function's delegate, after every declared type.
+        // cache each function's delegate, with the static constructor that
+        // fills them, after every declared type.
         _number_extern_callbacks(first_type: int, first_method: int, first_field: int) is
             let callbacks = _handles.extern_callbacks
 
@@ -824,10 +825,38 @@ namespace IR.Emitter is
                 assert `field =~ callbacks.cache_field(target)! else "extern callback cache written out of the numbered order"
             od
 
+            // Every cache is filled by the holder's static constructor, which
+            // the runtime runs once, on one thread, before any is read, so no
+            // two threads can make a delegate for the same function and leave
+            // foreign code holding the one that was dropped.
+            let context = IoC.CONTAINER.instance.cil_context
+            let body = SRM_METHOD_BODY_EMITTER()
+
+            for (i, target) in targets |> Ghul.Pipes.index() do
+                body.ldnull()
+                body.load_function_pointer(context.resolve_call_target(target))
+                body.new_object(cast EntityHandle(callbacks.constructor(callbacks.target_shape(i))!))
+                body.stsfld(cast EntityHandle(callbacks.cache_field(target)!))
+            od
+
+            body.ret()
+
+            let initializer =
+                _assembly.add_method_definition(
+                    // private, static, hide-by-sig, special and runtime-special name
+                    cast System.Reflection.MethodAttributes(0x1891),
+                    cast System.Reflection.MethodImplAttributes(0),
+                    _assembly.get_or_add_string(".cctor"),
+                    _assembly.get_or_add_blob(signatures.static_signature(IoC.CONTAINER.instance.innate_symbol_lookup.get_void_type(), [])),
+                    body.flush(_assembly),
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _mark_compiler_generated(cast EntityHandle(initializer))
+
             let holder =
                 _assembly.add_type_definition(
-                    // not public, abstract, sealed, before-field-init
-                    cast System.Reflection.TypeAttributes(0x100180),
+                    // not public, abstract, sealed
+                    cast System.Reflection.TypeAttributes(0x180),
                     _assembly.get_or_add_string(""),
                     _assembly.get_or_add_string("$ExternCallbacks"),
                     cast EntityHandle(_assembly.add_type_reference_by_name("System.Runtime", "System", "Object")),
