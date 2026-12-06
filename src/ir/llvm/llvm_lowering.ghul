@@ -4026,6 +4026,23 @@ namespace IR.LLVMTarget is
 
             for i in 0..arguments.count do
                 let formal = if i < formals.count then formals[i] else arguments[i].type fi
+
+                // a function named as the argument crosses as the address of
+                // a C function that calls it
+                if let callback = _specialize(formal) /\ callback.is_function then
+                    let thunk = _callback_thunk(arguments[i], callback)
+
+                    if !thunk? then
+                        return
+                    fi
+
+                    parameter_types.add(Types.pointer)
+                    parameter_attributes.add(null)
+                    values.add(thunk.reference)
+
+                    continue
+                fi
+
                 let value = _value_of(arguments[i])
 
                 if !value? then
@@ -4267,6 +4284,131 @@ namespace IR.LLVMTarget is
             _start(join)
 
             return _current.load(Types.pointer, slot, 0)
+        si
+
+        // The C function foreign code is handed for `argument`, a global
+        // function or static method named where a function-typed `@extern`
+        // parameter is passed: it takes and answers what `type` does as C
+        // lays them out, and calls the function. One serves every call that
+        // passes the same function.
+        //
+        // An exception cannot unwind through the foreign frames between the
+        // two, so one that leaves the function is reported and ends the
+        // program. A thread the collector does not know cannot run ghūl
+        // code, so a call from one is reported the same way, without
+        // touching the heap.
+        _callback_thunk(argument: Value, type: Type) -> FUNCTION? is
+            let closure = cast Values.MAKE_CLOSURE?(argument)
+            let strings = _strings
+
+            if !closure? \/ !strings? then
+                _report("a function passed to foreign code that is not a named function")
+                return null
+            fi
+
+            let target = _callee(_instance_of(closure.function))
+
+            if !target? then
+                _report("a call to {closure.function.name}")
+                return null
+            fi
+
+            let name = "{target.name}.$callback"
+
+            if let existing = _module.function_named(name) then
+                return existing
+            fi
+
+            let types = type.arguments
+            let parameter_count = if type.is_action then types.count else types.count - 1 fi
+            let result = if type.is_action then null else _scalar(types[types.count - 1]) fi
+
+            let parameters = LIST[LLVM.PARAMETER]()
+            let scalars = LIST[Scalar]()
+
+            for i in 0..parameter_count do
+                let scalar = _scalar(types[i])
+
+                if !scalar? then
+                    _report("a function passed to foreign code taking {types[i]}")
+                    return null
+                fi
+
+                let parameter = LLVM.PARAMETER(_c_type(scalar), "a{i}")
+
+                if let extension = _c_extension(scalar) then
+                    parameter.attributes.add(extension)
+                fi
+
+                parameters.add(parameter)
+                scalars.add(scalar)
+            od
+
+            let thunk = FUNCTION(name, if let r = result then _c_type(r) else LLVM.Type.VOID fi, parameters.to_array())
+
+            thunk.linkage = LLVM.Linkage.INTERNAL
+            thunk.personality = strings.runtime("$ghul_personality", Types.i32, []).reference
+
+            let entry = thunk.add_block("entry")
+            let registered = thunk.add_block("registered")
+            let returned = thunk.add_block("returned")
+            let foreign = thunk.add_block("foreign")
+            let thrown = thunk.add_block("thrown")
+
+            let write = strings.runtime("write", Types.i64, [Types.i32, Types.pointer, Types.i64])
+
+            let message = (block: LLVM.BLOCK, suffix: string, text: string) is
+                let bytes = LLVM.Values.c_string(text, false)
+                let global = LLVM.GLOBAL_VARIABLE("{name}.{suffix}", bytes.type, bytes, true)
+
+                global.linkage = LLVM.Linkage.PRIVATE
+
+                _module.add_global(global)
+
+                block.call(write, [LLVM.Values.i32(2), global.reference, LLVM.Values.integer(Types.i64, bigint(Text.Encoding.utf8.get_byte_count(text)))])
+            si
+
+            let known = entry.call(strings.runtime("GC_thread_is_registered", Types.i32, []), [])!
+
+            entry.branch(entry.compare(IntegerPredicate.EQ, known, LLVM.Values.i32(0)), foreign, registered)
+
+            let arguments = LIST[LLVM.Value]()
+
+            for (i, scalar) in scalars |> Ghul.Pipes.index() do
+                arguments.add(LLVM_TYPES.widen(registered, thunk.parameter(i), scalar))
+            od
+
+            let answer = registered.invoke(target.type, target.reference, arguments.to_array(), returned, thrown)
+
+            if let r = result, a = answer then
+                returned.return_value(if r == Scalar.BOOL then a else LLVM_TYPES.narrow(returned, a, r) fi)
+            else
+                returned.return_void()
+            fi
+
+            // the runtime's failure path writes the output so far and the
+            // message, and ends the program, with neither touching the heap
+            let refusal = LLVM.Values.c_string("A thread the program did not start called a function of the program from foreign code.\n", true)
+            let refusal_global = LLVM.GLOBAL_VARIABLE("{name}.foreign", refusal.type, refusal, true)
+
+            refusal_global.linkage = LLVM.Linkage.PRIVATE
+
+            _module.add_global(refusal_global)
+
+            foreign.call(strings.runtime("$libghul_fail", LLVM.Type.VOID, [Types.pointer]), [refusal_global.reference])
+            foreign.unreachable()
+
+            let landed = thrown.landing_pad(Types.structure([Types.pointer, Types.i32]), false, [LLVM.Values.null_pointer])
+            let exception = thrown.call(strings.runtime("$ghul_caught", Types.pointer, [Types.pointer]), [thrown.extract_value(Types.pointer, landed, [0])])!
+
+            // defined by the back end once the module is complete, so named
+            // rather than declared here
+            thrown.call(LLVM.Type.FUNCTION(LLVM.Type.VOID, [Types.pointer], false), LLVM.Values.global(LLVM_STRINGS.REPORT_UNHANDLED_NAME), [exception])
+            message(thrown, "thrown", "The exception left a function called from foreign code, which it cannot unwind through.\n")
+            thrown.call(strings.runtime("$ghul_host_exit", LLVM.Type.VOID, [Types.i32]), [LLVM.Values.i32(134)])
+            thrown.unreachable()
+
+            return _module.add_function(thunk)
         si
 
         // The type a value of the kind has in a C prototype: a bool as an

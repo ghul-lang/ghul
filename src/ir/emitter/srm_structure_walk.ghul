@@ -288,6 +288,60 @@ namespace IR.Emitter is
                     fi
                 fi
             od
+
+            _number_extern_callbacks(next_type, next_method, next_field)
+        si
+
+        // The delegate types functions cross to foreign code as, each with
+        // its constructor and Invoke, then the type whose static fields
+        // cache each function's delegate, with the static constructor that
+        // fills them, after every declared type.
+        _number_extern_callbacks(first_type: int, first_method: int, first_field: int) is
+            let callbacks = _handles.extern_callbacks
+
+            for planned in _handles.emission_plan.types do
+                for method in planned.methods do
+                    if method.is_extern then
+                        for argument in method.arguments do
+                            if argument.is_function then
+                                callbacks.add_shape(argument)
+                            fi
+                        od
+                    fi
+                od
+            od
+
+            let next_type mut = first_type
+            let next_method mut = first_method
+            let next_field mut = first_field
+
+            for i in 0..callbacks.shapes.count do
+                let constructor = MetadataTokens.method_definition_handle(next_method)
+
+                callbacks.set_delegate(i, MetadataTokens.type_definition_handle(next_type), constructor)
+
+                // newobj takes the target and the method, and makes the delegate
+                _assembly.call_effects.record(cast EntityHandle(constructor), SRM_CALL_EFFECT(2, true, false))
+
+                next_type = next_type + 1
+                next_method = next_method + 2
+            od
+
+            if callbacks.shapes.count == 0 then
+                return
+            fi
+
+            let noted = IoC.CONTAINER.instance.extern_callbacks
+
+            for (i, target) in noted.targets |> Ghul.Pipes.index() do
+                // a function passed to a parameter of a type no declaration in
+                // this assembly gives has no delegate type here to cache
+                if callbacks.delegate_type(noted.shapes[i])? then
+                    callbacks.add_target(target, noted.shapes[i], MetadataTokens.field_definition_handle(next_field))
+
+                    next_field = next_field + 1
+                fi
+            od
         si
 
         // An iterable or iterator type satisfies the non-generic
@@ -680,7 +734,136 @@ namespace IR.Emitter is
                 fi
             od
 
+            _write_extern_callbacks()
+
             _write_type_parameters()
+        si
+
+        // The rows _number_extern_callbacks numbered, in the same order.
+        _write_extern_callbacks() is
+            let callbacks = _handles.extern_callbacks
+            let signatures = SRM_SIGNATURE_ENCODER(_assembly)
+
+            if callbacks.shapes.count == 0 then
+                return
+            fi
+
+            let multicast = _assembly.add_type_reference_by_name("System.Runtime", "System", "MulticastDelegate")
+
+            let attribute_type = _assembly.add_type_reference_by_name("System.Runtime.InteropServices", "System.Runtime.InteropServices", "UnmanagedFunctionPointerAttribute")
+            let calling_convention = _assembly.add_type_reference_by_name("System.Runtime.InteropServices", "System.Runtime.InteropServices", "CallingConvention")
+
+            let attribute_constructor =
+                _assembly.add_named_member_reference(
+                    cast EntityHandle(attribute_type),
+                    ".ctor",
+                    "System.Runtime.InteropServices.UnmanagedFunctionPointerAttribute::.ctor(CallingConvention)",
+                    signatures.enum_constructor_signature(cast EntityHandle(calling_convention)))
+
+            // the prolog, CallingConvention.Cdecl as an int32, and no named
+            // arguments
+            let cdecl: ARRAY[ubyte] = [1ub, 0ub, 2ub, 0ub, 0ub, 0ub, 0ub, 0ub]
+
+            for (i, shape) in callbacks.shapes |> Ghul.Pipes.index() do
+                let first_field = MetadataTokens.field_definition_handle(_assembly.next_field_row)
+                let first_method = MetadataTokens.method_definition_handle(_assembly.next_method_row)
+
+                let constructor =
+                    _assembly.add_method_definition(
+                        // public, hide-by-sig, special and runtime-special name
+                        cast System.Reflection.MethodAttributes(0x1886),
+                        System.Reflection.MethodImplAttributes.RUNTIME,
+                        _assembly.get_or_add_string(".ctor"),
+                        _assembly.get_or_add_blob(signatures.callback_constructor_signature()),
+                        -1,
+                        MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+                assert constructor =~ callbacks.constructor(shape)! else "extern callback constructor written out of the numbered order"
+
+                _assembly.add_method_definition(
+                    // public, hide-by-sig, new slot, virtual
+                    cast System.Reflection.MethodAttributes(0x1C6),
+                    System.Reflection.MethodImplAttributes.RUNTIME,
+                    _assembly.get_or_add_string("Invoke"),
+                    _assembly.get_or_add_blob(signatures.callback_invoke_signature(shape)),
+                    -1,
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+                let handle =
+                    _assembly.add_type_definition(
+                        // not public, sealed
+                        cast System.Reflection.TypeAttributes(0x100),
+                        _assembly.get_or_add_string(""),
+                        _assembly.get_or_add_string("$ExternCallback{i}"),
+                        cast EntityHandle(multicast),
+                        first_field,
+                        first_method)
+
+                _assembly.add_custom_attribute(cast EntityHandle(handle), cast EntityHandle(attribute_constructor), cdecl)
+                _mark_compiler_generated(cast EntityHandle(handle))
+            od
+
+            let targets = callbacks.targets
+
+            if targets.count == 0 then
+                return
+            fi
+
+            let first_field = MetadataTokens.field_definition_handle(_assembly.next_field_row)
+            let first_method = MetadataTokens.method_definition_handle(_assembly.next_method_row)
+
+            for (i, target) in targets |> Ghul.Pipes.index() do
+                let shape = callbacks.target_shape(i)
+
+                let `field =
+                    _assembly.add_field_definition(
+                        // assembly, static
+                        cast System.Reflection.FieldAttributes(0x13),
+                        _assembly.get_or_add_string("$callback{i}"),
+                        _assembly.get_or_add_blob(signatures.callback_field_signature(callbacks.delegate_type(shape)!)))
+
+                assert `field =~ callbacks.cache_field(target)! else "extern callback cache written out of the numbered order"
+            od
+
+            // Every cache is filled by the holder's static constructor, which
+            // the runtime runs once, on one thread, before any is read, so no
+            // two threads can make a delegate for the same function and leave
+            // foreign code holding the one that was dropped.
+            let context = IoC.CONTAINER.instance.cil_context
+            let body = SRM_METHOD_BODY_EMITTER()
+
+            for (i, target) in targets |> Ghul.Pipes.index() do
+                body.ldnull()
+                body.load_function_pointer(context.resolve_call_target(target))
+                body.new_object(cast EntityHandle(callbacks.constructor(callbacks.target_shape(i))!))
+                body.stsfld(cast EntityHandle(callbacks.cache_field(target)!))
+            od
+
+            body.ret()
+
+            let initializer =
+                _assembly.add_method_definition(
+                    // private, static, hide-by-sig, special and runtime-special name
+                    cast System.Reflection.MethodAttributes(0x1891),
+                    cast System.Reflection.MethodImplAttributes(0),
+                    _assembly.get_or_add_string(".cctor"),
+                    _assembly.get_or_add_blob(signatures.static_signature(IoC.CONTAINER.instance.innate_symbol_lookup.get_void_type(), [])),
+                    body.flush(_assembly),
+                    MetadataTokens.parameter_handle(_assembly.next_parameter_row))
+
+            _mark_compiler_generated(cast EntityHandle(initializer))
+
+            let holder =
+                _assembly.add_type_definition(
+                    // not public, abstract, sealed
+                    cast System.Reflection.TypeAttributes(0x180),
+                    _assembly.get_or_add_string(""),
+                    _assembly.get_or_add_string("$ExternCallbacks"),
+                    cast EntityHandle(_assembly.add_type_reference_by_name("System.Runtime", "System", "Object")),
+                    first_field,
+                    first_method)
+
+            _mark_compiler_generated(cast EntityHandle(holder))
         si
 
         // The methods a union or variant with a face implements its face's

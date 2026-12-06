@@ -396,15 +396,50 @@ namespace IR.Emitter is
         si
 
         visit(call: Values.Call.GLOBAL) is
-            _lower_all(call.arguments)
+            _lower_arguments(call.function, call.arguments)
             _body.call(_context.resolve_call_target(call.function))
+        si
+
+        // A call's arguments, where a function passed to foreign code goes
+        // as a delegate of the type made for the parameter: the one the
+        // holder's static constructor made for it, which lives as long as
+        // the program does. A function the build did not note before code
+        // generation gets a delegate of its own, valid for the call.
+        _lower_arguments(function: Semantic.Symbols.Function, arguments: Values.Value[]) is
+            if !function.is_extern then
+                _lower_all(arguments)
+                return
+            fi
+
+            let formals = function.arguments
+            let callbacks = _context.srm_assembly_emitter.handles.extern_callbacks
+
+            for (i, argument) in arguments |> Ghul.Pipes.index() do
+                let closure = cast Values.MAKE_CLOSURE?(argument)
+                let constructor = if i < formals.count /\ formals[i].is_function then callbacks.constructor(formals[i]) else null fi
+
+                if !closure? \/ !constructor? then
+                    gen(argument)
+                    continue
+                fi
+
+                let target = _context.resolve_call_target(closure.function)
+
+                if let cache = callbacks.cache_field(closure.function) then
+                    _body.ldsfld(cast System.Reflection.Metadata.EntityHandle(cache))
+                else
+                    _body.ldnull()
+                    _body.load_function_pointer(target)
+                    _body.new_object(cast System.Reflection.Metadata.EntityHandle(constructor))
+                fi
+            od
         si
 
         // A static interface member reached through a type parameter,
         // or through the type an interface is instantiated at, takes
         // the `constrained.` prefix.
         visit(call: Values.Call.STATIC) is
-            _lower_all(call.arguments)
+            _lower_arguments(call.function, call.arguments)
 
             if let receiver = call.constrained_receiver then
                 _body.constrained(_context.resolve_type_token(receiver))
