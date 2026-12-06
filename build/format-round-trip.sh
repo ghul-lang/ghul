@@ -15,6 +15,9 @@
 # The first pass is allowed to change things, since it is normalising
 # source a person wrote; it is the second pass onwards that must not.
 #
+# A file the formatter cannot parse must be left as it is, with its syntax
+# errors reported and a non-zero exit status.
+#
 # Those checks miss a change of layout: a formatter that lays something out
 # differently still builds and is still a fixpoint. build/format-corpus/
 # holds sources already laid out as the formatter writes them at 76 columns,
@@ -65,6 +68,30 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+echo "Checking the formatter refuses a file it cannot parse ..."
+
+mkdir -p "$work/refused"
+refused="$work/refused/syntax-error.ghul"
+printf 'f(a: int) -> int is\n    let y = a +\n    return y\nsi\n' > "$refused"
+cp "$refused" "$work/refused/original"
+
+if format "$refused" 2> "$work/refused/errors"; then
+    echo "--format-in-place exited 0 on a file with a syntax error" >&2
+    exit 1
+fi
+
+if ! cmp -s "$refused" "$work/refused/original"; then
+    echo "--format-in-place rewrote a file with a syntax error:" >&2
+    cat "$refused" >&2
+    exit 1
+fi
+
+if ! grep -q "expected an expression" "$work/refused/errors"; then
+    echo "--format-in-place did not report the syntax error:" >&2
+    cat "$work/refused/errors" >&2
+    exit 1
+fi
 
 echo "Formatting a copy of src/ and analysis-protocol/ ..."
 
