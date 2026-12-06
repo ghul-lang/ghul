@@ -1366,6 +1366,27 @@ Some types have no `=~`:
 - `object`
 - a struct with any non-public state
 - a struct that declares `get_hash_code`, or an `equals` that takes an `object`, without also declaring `=~`. Such a struct has no `=~` until one is declared.
+- a class, struct or union marked `@no_equality()` that does not declare `=~`
+
+`@no_equality()` before a class, struct or union stops the compiler from synthesising its `=~`, `get_hash_code` and `equals(object)`. Its equality can then be declared in a [`partial` or `impl` block](#partial-and-impl-blocks). This is the only way to give a union its own equality, because a union's body holds only variants. Without the pragma, a block that declares `=~`, `get_hash_code` or an `equals` that takes an `object` for a type with synthesised equality is an error (`synthesized-equality-redeclared`). The .NET `Equals` bridge is written only for an operator declared in the type's own body, so a hash-based collection uses an operator declared in a block when the block implements `Ghul.Equatable[T]`:
+
+```ghul
+@no_equality()
+union Pair is
+    OF(a: int, b: int);
+si
+
+impl Ghul.Equatable[Pair] for Pair is
+    =~(other: Pair) -> bool pure => total() =~ other.total()
+si
+
+partial Pair is
+    get_hash_code() -> int pure => total()
+
+    total() -> int pure =>
+        if let p: Pair.OF = self then p.a + p.b else 0 fi
+si
+```
 
 Using `=~` on a type that has none is a compile error, and the error names the operand types. A `SET` is not compared element by element, because set equality ignores order. Use `set_equals` to compare sets. A pipe has no `=~`.
 
