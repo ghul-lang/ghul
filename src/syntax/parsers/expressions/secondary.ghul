@@ -149,6 +149,15 @@ namespace Syntax.Parsers.Expressions is
                 return _parse_trailers(context, start, Trees.Expressions.PLACEHOLDER(start), tokenizer_state, null, null, is_await_operand)
             fi
 
+            // A list or a comprehension can't be the name a definition
+            // starts with, and can be as long as the program writes it.
+            if
+                context.current.token == Lexical.TOKEN.SQUARE_OPEN \/
+                context.current.token == Lexical.TOKEN.BRACE_OPEN
+            then
+                tokenizer_state.release()
+            fi
+
             let result = expression_primary_parser.parse(context)!
 
             return _parse_trailers(context, start, result, tokenizer_state, null, null, is_await_operand)
@@ -474,6 +483,30 @@ namespace Syntax.Parsers.Expressions is
             )
         si
 
+        // Whether `result`, followed by `is`, `=>` or `->`, could be the
+        // start of a member or global function definition that a missing
+        // `si` left inside this body, which backtracks to where the
+        // expression started. The shape and the column are both known
+        // before any argument is read: only a call on an unqualified name,
+        // or the name itself, starting where a definition would.
+        _could_backtrack_to_definition(context: CONTEXT, result: Trees.Expressions.Expression) -> bool is
+            if !result.could_be_nested_function_definition /\ !result.is_unqualified_identifier then
+                return false
+            fi
+
+            let column = result.location.start_column
+
+            if context.in_member then
+                return column <= context.member_indent /\ column > context.global_indent
+            elif context.in_global_function then
+                return column <= context.global_indent
+            elif context.in_classy then
+                return true
+            fi
+
+            return false
+        si
+
         _parse_trailers(
             context: CONTEXT,
             start: LOCATION,
@@ -488,6 +521,10 @@ namespace Syntax.Parsers.Expressions is
             let previous_identifier: Trees.Identifiers.Identifier? mut = previous_identifier_in
 
             do
+                if tokenizer_state.can_backtrack /\ !_could_backtrack_to_definition(context, result) then
+                    tokenizer_state.release()
+                fi
+
                 // A trailer that could equally open a new member or
                 // statement never glues across a line break: a line-start
                 // `(`, `[`, backtick generic-argument list or operator ends
@@ -727,7 +764,7 @@ namespace Syntax.Parsers.Expressions is
 
                     let is_nested_function_definition mut = false
 
-                    if result.could_be_nested_function_definition /\ tokenizer_state.is_speculating then
+                    if result.could_be_nested_function_definition /\ tokenizer_state.can_backtrack then
                         // TODO need same logic but for nested within a global function
                         if context.in_member then
                             if result.location.start_column > context.member_indent then
