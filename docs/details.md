@@ -124,6 +124,10 @@ A doc comment block is the sequence of `///` lines that ends on the line directl
 
 The text is Markdown. The compiler removes each line's `///` and one following space, and shows the rest as written. So a `///` line with nothing else on it is a paragraph break. Describe arguments in a bullet list, with one `- name: description` line for each argument. A comment that starts with four or more slashes is an ordinary comment, so a row of slashes can be used as a divider.
 
+## source file size
+
+A source file can have up to 130,000 lines, each up to 16,000 characters long. The compiler reports the first character past either limit, `line-too-long` or `file-too-long`. It reads nothing more of that file, and the file contributes no definitions to the build.
+
 ## statement terminators
 
 `--warn redundant-semicolon` reports each `;` at the end of a line. Use it in a project that is removing its terminators. It is off by default. When it is on, `--warn-as-error` and the other severity flags apply to it like any other slug. `--inlay terminator` shows the inferred boundaries as editor inlay hints: a `∘︎` wherever a statement ends without a written `;`. These are exactly the places where `redundant-semicolon` would report a `;`. It is also off by default.
