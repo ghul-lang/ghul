@@ -16,7 +16,8 @@
 # source a person wrote; it is the second pass onwards that must not.
 #
 # A file the formatter cannot parse must be left as it is, with its syntax
-# errors reported and a non-zero exit status.
+# errors reported and a non-zero exit status, and so must a file it cannot
+# read: otherwise this script would pass over a file it never formatted.
 #
 # Those checks miss a change of layout: a formatter that lays something out
 # differently still builds and is still a fixpoint. build/format-corpus/
@@ -69,7 +70,7 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-echo "Checking the formatter refuses a file it cannot parse ..."
+echo "Checking the formatter refuses a file it cannot parse or read ..."
 
 mkdir -p "$work/refused"
 refused="$work/refused/syntax-error.ghul"
@@ -90,6 +91,11 @@ fi
 if ! grep -q "expected an expression" "$work/refused/errors"; then
     echo "--format-in-place did not report the syntax error:" >&2
     cat "$work/refused/errors" >&2
+    exit 1
+fi
+
+if format "$work/refused/missing.ghul" 2> /dev/null; then
+    echo "--format-in-place exited 0 on a file it could not read" >&2
     exit 1
 fi
 
