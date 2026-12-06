@@ -1,0 +1,134 @@
+@@IF.dotnet()
+
+namespace IR.Emitter is
+    use System.Reflection.Metadata.TypeDefinitionHandle
+    use System.Reflection.Metadata.MethodDefinitionHandle
+    use System.Reflection.Metadata.FieldDefinitionHandle
+
+    use Semantic.Types.Type
+    use Semantic.Symbols.Function
+
+    // How a ghūl function reaches foreign code on .NET. P/Invoke marshals a
+    // delegate to a function pointer, but not a generic one, so each function
+    // type an `@extern` parameter declares gets a delegate type of its own,
+    // which is what the parameter is declared as in the method's signature.
+    // Each function passed to one keeps its delegate in a static field of a
+    // holder type, made the first time it is passed: foreign code may keep
+    // the pointer, and a delegate the collector reclaimed would leave it
+    // pointing at nothing.
+    //
+    // The numbering pass fills this in; the row writer, the signature
+    // encoder and the lowering of a call read it.
+    class SRM_EXTERN_CALLBACKS is
+        _shapes: Collections.LIST[Type]
+        _delegate_types: Collections.LIST[TypeDefinitionHandle]
+        _constructors: Collections.LIST[MethodDefinitionHandle]
+        _targets: Collections.LIST[Function]
+        _target_shapes: Collections.LIST[Type]
+        _cache_fields: Collections.LIST[FieldDefinitionHandle]
+
+        /// The function types a delegate type is made for, in the order numbered.
+        shapes: Type[] => _shapes
+
+        /// The functions a delegate is cached for, in the order numbered.
+        targets: Function[] => _targets
+
+        init() is
+            _shapes = Collections.LIST[Type]()
+            _delegate_types = Collections.LIST[TypeDefinitionHandle]()
+            _constructors = Collections.LIST[MethodDefinitionHandle]()
+            _targets = Collections.LIST[Function]()
+            _target_shapes = Collections.LIST[Type]()
+            _cache_fields = Collections.LIST[FieldDefinitionHandle]()
+        si
+
+        /// Notes that an `@extern` parameter is declared at the function type
+        /// `shape`, so it needs a delegate type.
+        add_shape(shape: Type) is
+            if _shape_index(shape) < 0 then
+                _shapes.add(shape)
+            fi
+        si
+
+        /// Records the rows numbered for the delegate type made for the shape
+        /// at `index`.
+        set_delegate(index: int, type: TypeDefinitionHandle, constructor: MethodDefinitionHandle) is
+            assert index == _delegate_types.count
+
+            _delegate_types.add(type)
+            _constructors.add(constructor)
+        si
+
+        /// Records the static field numbered for `target`'s cached delegate,
+        /// a delegate of the type made for `shape`.
+        add_target(target: Function, shape: Type, cache_field: FieldDefinitionHandle) is
+            _targets.add(target)
+            _target_shapes.add(shape)
+            _cache_fields.add(cache_field)
+        si
+
+        /// The function type the delegate cached for the target at `index` is made for.
+        target_shape(index: int) -> Type => _target_shapes[index]
+
+        /// The delegate type made for the function type `shape`, or null where
+        /// no `@extern` parameter declares it.
+        delegate_type(shape: Type) -> TypeDefinitionHandle? is
+            let index = _shape_index(shape)
+
+            return if index >= 0 then _delegate_types[index] else null fi
+        si
+
+        /// The constructor of the delegate type made for `shape`, or null.
+        constructor(shape: Type) -> MethodDefinitionHandle? is
+            let index = _shape_index(shape)
+
+            return if index >= 0 then _constructors[index] else null fi
+        si
+
+        /// The static field caching `target`'s delegate, or null where it has
+        /// none.
+        cache_field(target: Function) -> FieldDefinitionHandle? is
+            for (i, known) in _targets |> Ghul.Pipes.index() do
+                if known == target then
+                    return _cache_fields[i]
+                fi
+            od
+
+            return null
+        si
+
+        _shape_index(shape: Type) -> int is
+            for (i, known) in _shapes |> Ghul.Pipes.index() do
+                if _same_shape(known, shape) then
+                    return i
+                fi
+            od
+
+            return -1
+        si
+
+        // Whether two function types take and answer the same types, which
+        // for the numbers and `word` a callback is limited to is whether each
+        // matches the other.
+        _same_shape(a: Type, b: Type) -> bool is
+            if a.is_action != b.is_action then
+                return false
+            fi
+
+            let left = a.arguments
+            let right = b.arguments
+
+            if left.count != right.count then
+                return false
+            fi
+
+            for i in 0..left.count do
+                if !left[i].matches(right[i]) \/ !right[i].matches(left[i]) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+    si
+si

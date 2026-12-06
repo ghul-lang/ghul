@@ -146,8 +146,24 @@ Only values that the machine lays out in the same way on both sides can cross:
 - On .NET and llvm, an `ARRAY[ubyte]` crosses as the address of its first byte, so the foreign function reads or writes the array's own bytes. The length is a separate argument that the declaration has and the caller passes, as in C. A length greater than the array's count is the caller's bug, and nothing checks it. The address is valid for the call only, and the callee must not keep it.
 - On .NET and llvm, a reference to a struct marked `@layout("c")`, such as `TM ref`, crosses as the address of the struct, so a C function that takes a `struct tm *` reads and writes its fields. The address is valid for the call only. On .NET, a struct that the platform's marshalling cannot pass in place, such as one with a `bool`, `char` or reference field, fails at the call with .NET's marshalling exception.
 - Pointers cross on .NET only.
+- On .NET and llvm, a function type whose parameters and result are numbers or `word`, or whose result is `void`, crosses as a pointer to a C function, so foreign code can call back into the program. A `bool` or `char` in it is an error at the parameter. See the callback rules below.
 
-Any other type, such as a class, a tuple, another kind of array or a function, is an error at the parameter. A foreign function that keeps the pointer it was given after it returns has undefined behaviour, as with any marshalled call.
+Any other type, such as a class, a tuple, another kind of array, or another function type, is an error at the parameter. A foreign function that keeps a pointer it was given after it returns has undefined behaviour, as with any marshalled call, except a function pointer.
+
+The argument for a function-typed parameter must be a global function or a static method, named where the call is written: `qsort(base, count, 4w, ascending)`. A function literal, an instance method, or a function value held in a local or field is an error at the call. A pointer to a named function never goes stale, so foreign code may keep it and call it later. On .NET each function passed has one delegate, made the first time and kept for the life of the program. A callback that needs state takes it from the C API's user-data argument, a `word`, which is passed back to it:
+
+```ghul
+@extern("libc", "qsort_r")
+qsort_r(base: word, count: word, size: word, compare: (word, word, word) -> int, context: word)
+
+// on llvm: Ghul.Interop.read reads an int through the address qsort_r passes
+nearest_first(a: word, b: word, target: word) -> int =>
+    distance(Ghul.Interop.read[int](a, 0), int(target)) - distance(Ghul.Interop.read[int](b, 0), int(target))
+
+distance(value: int, target: int) -> int => if value > target then value - target else target - value fi
+```
+
+An exception that leaves a callback cannot unwind through the foreign code between it and the program, so the program reports the exception and ends with status 134, and no `catch` around the foreign call runs. On llvm, a callback called on a thread the program did not start, such as one the foreign library created, is reported the same way, before it runs: the collector cannot see that thread's stack. On .NET the runtime attaches such a thread and the callback runs. On wasm a function-typed parameter is an error.
 
 `@layout("c")` before a struct promises that its fields are laid out as C lays out a struct with the same fields: in the order they are declared, each aligned to its own size, with the padding that C puts between them. `size_of` gives the struct's C `sizeof`. The promise is about layout only, and nothing about the fields is checked: calling foreign code is unsafe, and the declaration has to match what the foreign code expects. A reference, such as a `string` or a class, is laid out as a pointer. A `bool` takes the size the target gives it, which is one byte on llvm, as a C `_Bool` is. A `signed char` is a `byte` and an `unsigned char` is a `ubyte`. A plain C `char` is whichever of those two the platform uses: it is signed on x86-64 and unsigned on 64-bit Arm Linux. A C pointer field that ghūl only holds is a `word`. `@layout` on anything but a struct, and a layout other than `"c"`, are errors. Bit-fields and C unions have no equivalent, and structs do not cross by value.
 
