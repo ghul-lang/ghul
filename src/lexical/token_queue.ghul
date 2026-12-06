@@ -3,92 +3,122 @@ namespace Lexical is
 
     use Logging
 
+    // A queue of tokens read ahead of the parser, which keeps the tokens a
+    // speculative parse may backtrack over. Positions are counted from the
+    // start of the input and never wrap, so a mark stays valid however far
+    // the queue reads past it; a position's slot in the ring buffer is the
+    // position modulo the buffer's size. The buffer doubles whenever the
+    // tokens it must keep would not fit, so a speculation can span any
+    // number of tokens.
     class TOKEN_QUEUE is
         _buffer: LIST[TOKEN_PAIR]
-        _speculate_index: int
-        _read_index: int // points at the last token read
-        _write_index: int // points at the last token written
+        _speculate_position: int
+        _read_position: int // the last token read
+        _write_position: int // the last token written
         _size: int
 
-        count: int => (_write_index - _read_index + _size) & (_size - 1)
+        count: int => _write_position - _read_position
 
         avail: bool => count > 0
 
-        is_speculating: bool => _speculate_index != -1
+        is_speculating: bool => _speculate_position != -1
 
-        _peek_offset(index: int) -> int =>
-            (_read_index + index) & (_size - 1)
+        // The number of tokens the buffer can hold before it grows.
+        capacity: int => _size
 
-        _next_index(index: int) -> int =>
-            (index + 1) & (_size - 1)
+        // The earliest position whose token must be kept: the speculative
+        // mark, or else the last token read, which `last` returns.
+        _oldest_kept: int =>
+            if _speculate_position != -1 then _speculate_position else _read_position fi
 
-        _prev_index(index: int) -> int =>
-            (index - 1) & (_size - 1)
+        _slot(position: int) -> int => position & (_size - 1)
 
         init(size: int) is
             assert size > 0 else "token queue size must be greater than 0"
             assert (size & (size - 1)) == 0 else "token queue size must be a power of 2"
 
             _size = size
-            _read_index = 0
-            _write_index = 0
-            _speculate_index = -1
+            _read_position = 0
+            _write_position = 0
+            _speculate_position = -1
 
-            _buffer = LIST[TOKEN_PAIR](_size)
+            _buffer = _new_buffer(_size)
+        si
 
-            // LIST's size argument reserves capacity rather than adding
-            // elements, so the slots have to exist before any is assigned.
-            // Backtracking to the start of the input reads a slot no token
-            // has been written to, so the filler is a real token meaning
-            // "nothing has been read yet".
-            for i in 0.._size do
-                _buffer.add(TOKEN_PAIR(TOKEN.FIRST, Source.LOCATION.internal, ""))
+        // LIST's size argument reserves capacity rather than adding
+        // elements, so the slots have to exist before any is assigned.
+        // Backtracking to the start of the input reads a slot no token
+        // has been written to, so the filler is a real token meaning
+        // "nothing has been read yet".
+        _new_buffer(size: int) -> LIST[TOKEN_PAIR] is
+            let result = LIST[TOKEN_PAIR](size)
+
+            for i in 0..size do
+                result.add(TOKEN_PAIR(TOKEN.FIRST, Source.LOCATION.internal, ""))
             od
+
+            return result
         si
 
         speculate_enter() is
-            assert _speculate_index == -1 else "already speculating"
-            _speculate_index = _read_index
+            assert _speculate_position == -1 else "already speculating"
+            _speculate_position = _read_position
         si
 
         speculate_exit() is
-            assert _speculate_index != -1 else "not speculating"
-            _speculate_index = -1
+            assert _speculate_position != -1 else "not speculating"
+            _speculate_position = -1
         si
 
-        get_read_index() -> int => _read_index
+        get_read_index() -> int => _read_position
 
         mark() -> int is
-            assert _speculate_index != -1 else "not speculating"
+            assert _speculate_position != -1 else "not speculating"
 
-            return _read_index
+            return _read_position
         si
 
         release(index: int) is
-            assert _speculate_index != -1 else "not speculating"
-            _read_index = index
+            assert _speculate_position != -1 else "not speculating"
+            assert index >= _speculate_position /\ index <= _write_position else "release to a position the queue does not hold"
+
+            _read_position = index
         si
 
-        last() -> TOKEN_PAIR => _buffer[_read_index]
+        last() -> TOKEN_PAIR => _buffer[_slot(_read_position)]
 
         enqueue(token: TOKEN_PAIR) is
-            let new_write_index = _next_index(_write_index)
+            let new_write_position = _write_position + 1
 
-            assert new_write_index != _read_index /\ new_write_index != _speculate_index else "token queue overflow"
+            if new_write_position - _oldest_kept >= _size then
+                _grow()
+            fi
 
-            _write_index = new_write_index
+            _write_position = new_write_position
 
-            _buffer[_write_index] = token
+            _buffer[_slot(_write_position)] = token
         si
 
         dequeue() -> TOKEN_PAIR is
-            assert _read_index != _write_index else "token queue underflow"
+            assert _read_position != _write_position else "token queue underflow"
 
-            _read_index = _next_index(_read_index)
+            _read_position = _read_position + 1
 
-            let result = _buffer[_read_index]
+            return _buffer[_slot(_read_position)]
+        si
 
-            return result
+        // Doubles the buffer, moving each kept token to its position's slot
+        // in the larger one.
+        _grow() is
+            let new_size = _size * 2
+            let new_buffer = _new_buffer(new_size)
+
+            for position in _oldest_kept::_write_position do
+                new_buffer[position & (new_size - 1)] = _buffer[_slot(position)]
+            od
+
+            _buffer = new_buffer
+            _size = new_size
         si
     si
 si
