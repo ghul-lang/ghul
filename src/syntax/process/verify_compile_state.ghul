@@ -20,6 +20,7 @@ namespace Syntax.Process is
         _uninferred: Collections.LIST[Semantic.Symbols.Variable]
         _uninferred_reads: Collections.LIST[Source.LOCATION]
         _extern_callbacks: IR.EXTERN_CALLBACKS
+        _decimal_reported: bool
 
         violations: int => _violations
 
@@ -42,6 +43,7 @@ namespace Syntax.Process is
             _violations = 0
             _uninferred.clear()
             _uninferred_reads.clear()
+            _decimal_reported = false
 
             node.walk(self)
         si
@@ -49,6 +51,23 @@ namespace Syntax.Process is
         visit_default(node: Node) is
             if let expression: Expressions.Expression = node then
                 _check_expression(expression)
+            fi
+        si
+
+        // A local that nothing reads still needs a type for its storage:
+        // `let x = null` with nothing assigned afterwards gives it none,
+        // and no expression's value carries the placeholder to report it.
+        visit(variable: Variables.VARIABLE) is
+            if variable.is_argument \/ variable.is_synthesized \/ !variable.left.is_simple_name then
+                return
+            fi
+
+            if let name = variable.left.name /\ name.name !~ "_" then
+                if let symbol: Semantic.Symbols.Variable = find(name.name) then
+                    if let placeholder: Semantic.Types.INFERRED_VARIABLE_TYPE = symbol.type then
+                        _report_uninferred(placeholder.origin)
+                    fi
+                fi
             fi
         si
 
@@ -84,7 +103,38 @@ namespace Syntax.Process is
                 return
             fi
 
+            _check_decimal(expression, type)
+
             _check_type(expression, "value", type, omitted)
+        si
+
+        // A target without `decimal` has no representation for its values.
+        // The first one in a file is reported, where it is produced: what
+        // follows from it would only repeat the same fault.
+        _check_decimal(node: Node, type: Semantic.Types.Type) is
+            if _decimal_reported \/ type.contains_inferred \/ type.is_error then
+                return
+            fi
+
+            let instance = IoC.CONTAINER.instance
+
+            // A source library's code reaches the back end only where the
+            // program calls it, and is reported there if it does.
+            if
+                instance.target_capabilities.is_supported(Semantic.Capability.DECIMAL) \/
+                instance.build_flags.unit_of(node.location).is_library
+            then
+                return
+            fi
+
+            if type.compare(instance.innate_symbol_lookup.get_decimal_type()) != Semantic.Types.MATCH.SAME then
+                return
+            fi
+
+            _decimal_reported = true
+            _violations = _violations + 1
+
+            instance.capability_checker.check(Semantic.Capability.DECIMAL, node.location, "'decimal'")
         si
 
         // A call whose callee is still generic. The value's own type
@@ -343,7 +393,9 @@ namespace Syntax.Process is
             _uninferred.add(variable)
             _violations = _violations + 1
 
-            if let upper = variable.rejecting_upper_bound, held = variable.rejected_candidate then
+            if variable.has_seen_null /\ variable.lower_bounds.count == 0 then
+                _logger.error(variable.location, "cannot-infer-type", "cannot infer the type of '{variable.name}': its only value is null")
+            elif let upper = variable.rejecting_upper_bound, held = variable.rejected_candidate then
                 use IoC.CONTAINER.instance.name_display.qualifying_alike(held, upper)
 
                 _logger.error(variable.location, "cannot-infer-type", "cannot infer the type of '{variable.name}': it holds '{held}' but is used where '{upper}' is expected")
