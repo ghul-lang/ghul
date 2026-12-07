@@ -491,6 +491,7 @@ A **two-dimensional array** of `E` is written `E[,]`, and a three-dimensional on
 - `count` is the number of rows (or planes), and iterating gives the rows (or planes).
 - `lengths` is the extents as a tuple, `(rows, columns)` or `(planes, rows, columns)`.
 - `elements` is every element, row by row.
+- On an `E[,]`, `columns` is the list of its columns, and `transpose` is the `E[,]` with rows and columns swapped, so `m.transpose[j, i]` is `m[i, j]`. Both are read-only views, not copies, so they show later changes to a `MATRIX`; `ARRAY_2(m.transpose)` makes a copy.
 - `=~` compares element by element, and is true only for equal extents.
 
 An array literal of rows builds an `E[,]` where one is expected: from an annotation, a return type or a parameter. A literal of planes builds an `E[,,]` in the same way. Rows written as literals must all have the same length, and planes the same shape, and a literal where they don't is an error. A literal with no `E[,]` expected is an array of arrays, as before:
@@ -502,6 +503,8 @@ let c: string[,,] = [[["a", "b"]], [["c", "d"]]]
 m[1, 2]          // 6
 m.lengths        // (2, 3)
 m[1]             // [4, 5, 6]
+m.columns[2]     // [3, 6]
+m.transpose      // [[1, 4], [2, 5], [3, 6]]
 ```
 
 `MATRIX(...)` builds a mutable two- or three-dimensional array, which `m[i, j] = v` assigns to. It takes the rows or planes to copy, or a source and the extents to fill row by row from it, reading only as many elements as it needs: `MATRIX([[1, 2], [3, 4]])`, `MATRIX([[[1, 2]], [[3, 4]]])`, `repeat('.') |> MATRIX(5, 4)` and `from(1) |> MATRIX(2, 3, 4)`. A rows or planes argument whose rows aren't all one length throws, as does a source with too few elements. The read-only `Collections.ARRAY_2` and `Collections.ARRAY_3` that literals build take the same arguments: `ARRAY_2(rows)`, `ARRAY_2(source, r, c)`, `ARRAY_3(planes)` and `ARRAY_3(source, p, r, c)`, with the pipe form `repeat(0) |> ARRAY_2(3, 3)`. A .NET multidimensional array is a different type, and can't be used from ghūl (see [.NET interop](#net-interop)).
