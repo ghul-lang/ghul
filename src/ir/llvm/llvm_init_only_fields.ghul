@@ -1,0 +1,240 @@
+namespace IR.LLVMTarget is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+
+    use Semantic.Symbols.Function
+    use Semantic.Symbols.Symbol
+
+    /// What one lowering of a constructor did to the object it builds:
+    /// whether it lets the object escape, the fields of its own class it
+    /// stored into and the constructors it ran on the object. Each store and
+    /// call says whether it can follow an escape in this constructor, and
+    /// which of the constructor calls before it it can follow: a call to a
+    /// constructor that lets the object escape is an escape too.
+    class INIT_ONLY_CONSTRUCTOR is
+        /// Whether the constructor lets the object escape itself.
+        escapes: bool
+
+        /// Each field stored, as its unspecialized symbol.
+        stores: LIST[(member: Symbol, after_escape: bool, after_calls: LIST[Function])]
+
+        /// Each constructor run on the object, a superclass's or another of
+        /// its own class's, as its unspecialized function.
+        calls: LIST[(constructor: Function, after_escape: bool, after_calls: LIST[Function])]
+
+        /// - escapes: whether the constructor lets the object escape
+        init(escapes: bool) is
+            self.escapes = escapes
+            stores = LIST[(member: Symbol, after_escape: bool, after_calls: LIST[Function])]()
+            calls = LIST[(constructor: Function, after_escape: bool, after_calls: LIST[Function])]()
+        si
+    si
+
+    /// The instance fields of classes whose value never changes once code
+    /// other than the object's constructors can see the object, so every
+    /// load of one outside a constructor reads the same value and can be
+    /// marked `!invariant.group`.
+    ///
+    /// Discovery lowers every function of the program, and while it does
+    /// the lowering reports here:
+    /// - each store to a field: allowed only in a constructor of the
+    ///   field's own class, on the object being built;
+    /// - each field whose address is taken, which code could write through;
+    /// - for each constructor, where the object escapes: any use of `self`
+    ///   other than reading or writing one of its fields or running another
+    ///   constructor on it. A store, or a constructor that stores, that can
+    ///   run after the escape disqualifies the field, since code that saw
+    ///   the object could have read the value from before the store;
+    /// - a constructor run on an object outside the constructors that build
+    ///   it, which writes its fields again.
+    ///
+    /// `solve` settles the fields once discovery has seen the whole program.
+    /// A field never stored keeps its zero value throughout, which is
+    /// invariant too.
+    class LLVM_INIT_ONLY_FIELDS is
+        _disqualified: SET[Symbol]
+        _candidates: SET[Symbol]
+        _constructors: MAP[Function, LIST[INIT_ONLY_CONSTRUCTOR]]
+        _rerun: LIST[Function]
+        _invariant: SET[Symbol]
+        _is_enabled: bool
+        _is_solved: bool
+
+        /// - is_enabled: whether any field may be found invariant; false
+        ///   where part of the program is compiled elsewhere, so discovery
+        ///   cannot see every store
+        init(is_enabled: bool) is
+            _disqualified = SET[Symbol](Collections.ReferenceEqualityComparer.instance)
+            _candidates = SET[Symbol](Collections.ReferenceEqualityComparer.instance)
+            _constructors = MAP[Function, LIST[INIT_ONLY_CONSTRUCTOR]](Collections.ReferenceEqualityComparer.instance)
+            _rerun = LIST[Function]()
+            _invariant = SET[Symbol](Collections.ReferenceEqualityComparer.instance)
+            _is_enabled = is_enabled
+        si
+
+        /// Records that `field`, an unspecialized instance field, may be
+        /// invariant if nothing disqualifies it.
+        /// - field: the field, unspecialized
+        note_candidate(`field: Symbol) is
+            _candidates.add(`field)
+        si
+
+        /// Records that `field` can change after its object escapes: it is
+        /// stored outside its class's constructors, or on an object other
+        /// than the one being built, or its address is taken.
+        /// - field: the field, unspecialized
+        disqualify(`field: Symbol) is
+            _disqualified.add(`field)
+        si
+
+        /// Records what one lowering of `constructor` did.
+        /// - constructor: the constructor, unspecialized
+        /// - seen: its stores and the constructors it ran on its object
+        note_constructor(constructor: Function, seen: INIT_ONLY_CONSTRUCTOR) is
+            if !_constructors.contains_key(constructor) then
+                _constructors[constructor] = LIST[INIT_ONLY_CONSTRUCTOR]()
+            fi
+
+            _constructors[constructor].add(seen)
+        si
+
+        /// Records a call to `constructor` on an object outside the
+        /// constructors that build it, which runs its stores again.
+        /// - constructor: the constructor, unspecialized
+        note_rerun(constructor: Function) is
+            _rerun.add(constructor)
+        si
+
+        /// Settles which fields are invariant. Called once, after discovery.
+        solve() is
+            _is_solved = true
+
+            if !_is_enabled then
+                return
+            fi
+
+            let escaping = MAP[Function, bool](Collections.ReferenceEqualityComparer.instance)
+            let rejected = SET[Symbol](Collections.ReferenceEqualityComparer.instance)
+
+            for f in _disqualified do
+                rejected.add(f)
+            od
+
+            for constructor in _rerun do
+                for f in _stored_by(constructor, SET[Function](Collections.ReferenceEqualityComparer.instance)) do
+                    rejected.add(f)
+                od
+            od
+
+            let follows_escape = (after_escape: bool, after_calls: LIST[Function]) -> bool is
+                if after_escape then
+                    return true
+                fi
+
+                for callee in after_calls do
+                    if _escapes(callee, escaping, SET[Function](Collections.ReferenceEqualityComparer.instance)) then
+                        return true
+                    fi
+                od
+
+                return false
+            si
+
+            for (_, lowerings) in _constructors do
+                for seen in lowerings do
+                    for (f, after_escape, after_calls) in seen.stores do
+                        if follows_escape(after_escape, after_calls) then
+                            rejected.add(f)
+                        fi
+                    od
+
+                    for (callee, after_escape, after_calls) in seen.calls do
+                        if follows_escape(after_escape, after_calls) then
+                            for f in _stored_by(callee, SET[Function](Collections.ReferenceEqualityComparer.instance)) do
+                                rejected.add(f)
+                            od
+                        fi
+                    od
+                od
+            od
+
+            for f in _candidates do
+                if !rejected.contains(f) then
+                    _invariant.add(f)
+                fi
+            od
+        si
+
+        // Whether `constructor` lets its object escape, itself or through
+        // the constructors it runs on it. One never lowered by discovery is
+        // never called, and one reached again through a cycle of calls is
+        // taken to escape.
+        _escapes(constructor: Function, escaping: MAP[Function, bool], visiting: SET[Function]) -> bool is
+            if escaping.contains_key(constructor) then
+                return escaping[constructor]
+            fi
+
+            if !visiting.add(constructor) then
+                return true
+            fi
+
+            let result mut = false
+
+            if _constructors.contains_key(constructor) then
+                for seen in _constructors[constructor] do
+                    if seen.escapes then
+                        result = true
+                    fi
+
+                    for (callee, _, _) in seen.calls do
+                        if _escapes(callee, escaping, visiting) then
+                            result = true
+                        fi
+                    od
+                od
+            fi
+
+            visiting.remove(constructor)
+            escaping[constructor] = result
+
+            return result
+        si
+
+        // The fields `constructor` stores into its object, itself or through
+        // the constructors it runs on it. Not cached: a set worked out while
+        // a cycle of calls is still open would miss the stores of the
+        // constructors on the cycle.
+        _stored_by(constructor: Function, visiting: SET[Function]) -> SET[Symbol] is
+            let result = SET[Symbol](Collections.ReferenceEqualityComparer.instance)
+
+            if !visiting.add(constructor) then
+                return result
+            fi
+
+            if _constructors.contains_key(constructor) then
+                for seen in _constructors[constructor] do
+                    for (f, _, _) in seen.stores do
+                        result.add(f)
+                    od
+
+                    for (callee, _, _) in seen.calls do
+                        for f in _stored_by(callee, visiting) do
+                            result.add(f)
+                        od
+                    od
+                od
+            fi
+
+            visiting.remove(constructor)
+
+            return result
+        si
+
+        /// Whether every load of `field` outside a constructor reads the same
+        /// value. False until `solve` has run.
+        /// - field: the field, specialized or not
+        is_invariant(`field: Symbol) -> bool =>
+            _is_solved /\ _invariant.contains(`field.root_specialized_from)
+    si
+si
