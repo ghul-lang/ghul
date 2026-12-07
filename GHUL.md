@@ -509,6 +509,32 @@ m.transpose      // [[1, 4], [2, 5], [3, 6]]
 
 `MATRIX(...)` builds a mutable two- or three-dimensional array, which `m[i, j] = v` assigns to. It takes the rows or planes to copy, or a source and the extents to fill row by row from it, reading only as many elements as it needs: `MATRIX([[1, 2], [3, 4]])`, `MATRIX([[[1, 2]], [[3, 4]]])`, `repeat('.') |> MATRIX(5, 4)` and `from(1) |> MATRIX(2, 3, 4)`. A rows or planes argument whose rows aren't all one length throws, as does a source with too few elements. The read-only `Collections.ARRAY_2` and `Collections.ARRAY_3` that literals build take the same arguments: `ARRAY_2(rows)`, `ARRAY_2(source, r, c)`, `ARRAY_3(planes)` and `ARRAY_3(source, p, r, c)`, with the pipe form `repeat(0) |> ARRAY_2(3, 3)`. A .NET multidimensional array is a different type, and can't be used from ghūl (see [.NET interop](#net-interop)).
 
+**Linear algebra** is in `Ghul.LinearAlgebra`, which `use default` doesn't import. With `use Ghul.LinearAlgebra`, an `E[]` is a vector and an `E[,]` a matrix, for any numeric `E`. The operators are:
+
+- `+`, `-` and `⊙` (the element-wise product) between two vectors or two matrices of the same shape, and unary `-`.
+- `*` and `/` by a scalar of the element type, with the scalar on either side of `*`; `/` divides as the element type does, so an integer matrix's elements are truncated.
+- `*` between two matrices is the matrix product, and between a matrix and a vector treats the vector as a column (`m * v`) or a row (`v * m`).
+- `⋅` is the dot product of two vectors. `⊗` is the outer product of two vectors, and the Kronecker product of two matrices.
+- `m ** n` raises a square matrix to an `int` power, and `m ** 0` is the identity.
+
+`identity[E](n)` is the `n` by `n` identity, and takes its element type from the context where there is one: `let i: double[,] = identity(3)`. `trace(m)` and `determinant(m)` work for any numeric element type; `determinant` is exact for the integer types. `inverse(m)`, `solve(m, v)` and `solve(m, b)` (with a right-hand side to each column of `b`) work over `double` and `single`, and on .NET over `decimal` and `complex` too. Each result is a new array or two-dimensional array. Operands whose shapes don't fit throw `ArgumentException` with both shapes in the message, as do a matrix that isn't square where one is needed and a singular matrix. The order in which a dot product or a matrix product sums its terms isn't specified, so a floating-point result can differ in its last places between targets.
+
+```ghul
+use Ghul.LinearAlgebra
+
+let a: int[,] = [[1, 2], [3, 4]]
+
+a * a            // [[7, 10], [15, 22]]
+a * [1, 1]       // [3, 7]
+a.transpose * a  // [[10, 14], [14, 20]]
+a ** 3           // [[37, 54], [81, 118]]
+determinant(a)   // -2
+[1, 2, 3] ⋅ [4, 5, 6]   // 32
+
+let s: double[,] = [[2.0, 1.0], [1.0, 3.0]]
+solve(s, [3.0, 5.0])    // [0.8, 1.4]
+```
+
 A **tuple** groups two or more values, which can have different types. A tuple with one element is an error. A tuple has at most 7 elements. Tuple types and tuple literals both use parentheses. Elements can have names. An unnamed element has the name of a backtick and its index. Tuples are immutable, can nest, and can be destructured. Tuples compare element by element with `=~`. `==` on a tuple is an error, as on any other struct (see [equality](#equality)):
 
 ```ghul
