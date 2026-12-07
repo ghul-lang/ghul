@@ -57,6 +57,18 @@ namespace IR.LLVMTarget is
 
         _stack: LIST[LLVM.Value]
 
+        // While discovery lowers a constructor: where the object it builds
+        // can first be seen by other code, the stores into its fields and the
+        // constructors run on it, each at a block and the number of
+        // instructions the block held before it. Reads of the receiver while
+        // `_quiet_receiver` is above zero only reach one of its fields or run
+        // a constructor on it, and let nothing else see it.
+        _tracks_escapes: bool
+        _escapes: LIST[(block: BLOCK, at: int)]
+        _constructor_stores: LIST[(member: Semantic.Symbols.Symbol, block: BLOCK, at: int)]
+        _constructor_calls: LIST[(constructor: Function, block: BLOCK, at: int)]
+        _quiet_receiver: int
+
         // The calls of the `for` loops lowered over their storage.
         _counted_loops: MAP[Value, COUNTED_LOOP]
 
@@ -191,6 +203,10 @@ namespace IR.LLVMTarget is
             _finally_exits = MAP[int, (selector: LLVM.Value, exits: IR.Program.EXIT_NUMBERING)]()
             _resume_blocks = MAP[IR.LABEL, BLOCK]()
             _unsupported = LIST[string]()
+            _escapes = LIST[(block: BLOCK, at: int)]()
+            _constructor_stores = LIST[(member: Semantic.Symbols.Symbol, block: BLOCK, at: int)]()
+            _constructor_calls = LIST[(constructor: Function, block: BLOCK, at: int)]()
+            _tracks_escapes = _is_discovering /\ _receiver_offset == 1 /\ (instance?.definition?.is_constructor ?? false)
 
             _entry = function.add_block("entry")
             _block = _entry
@@ -235,7 +251,116 @@ namespace IR.LLVMTarget is
 
             _entry.branch(start)
 
+            if _tracks_escapes then
+                _report_constructor()
+            fi
+
             _elide_dominated_guards()
+        si
+
+        // Whether this lowering is discovery's, which looks for what the
+        // program uses before anything is laid out.
+        _is_discovering: bool => if let o = _objects then !o.is_built else false fi
+
+        // Notes a read of the receiver, which lets code other than the
+        // constructor see the object unless it only reaches a field or runs a
+        // constructor on it. Taking the receiver's address always does.
+        _note_receiver_read(is_address: bool) is
+            if _tracks_escapes /\ (is_address \/ _quiet_receiver == 0) then
+                _escapes.add((block = _current, at = _current.instructions.count))
+            fi
+        si
+
+        // Hands discovery what this constructor did: whether its object
+        // escapes, each store into the object's fields and each constructor
+        // it ran on the object, with whether each can follow an escape and
+        // which of those constructor calls it can follow, since a constructor
+        // that lets its object escape is an escape where it is called.
+        _report_constructor() is
+            let objects = _objects
+            let instance = _instance
+
+            if !objects? \/ !instance? then
+                return
+            fi
+
+            let blocks = MAP[string, BLOCK]()
+
+            for block in _function.blocks do
+                blocks[block.name] = block
+            od
+
+            let after_escape = _follows(blocks, _escapes)
+            let after_call = LIST[(constructor: Function, follows: (BLOCK, int) -> bool)]()
+
+            for (constructor, block, at) in _constructor_calls do
+                after_call.add((constructor = constructor, follows = _follows(blocks, [(block = block, at = at)])))
+            od
+
+            let calls_before = (block: BLOCK, at: int) -> LIST[Function] is
+                let result = LIST[Function]()
+
+                for (constructor, follows) in after_call do
+                    if follows(block, at) then
+                        result.add(constructor)
+                    fi
+                od
+
+                return result
+            si
+
+            let seen = INIT_ONLY_CONSTRUCTOR(_escapes.count > 0)
+
+            for (member, block, at) in _constructor_stores do
+                seen.stores.add((member = member, after_escape = after_escape(block, at), after_calls = calls_before(block, at)))
+            od
+
+            for (constructor, block, at) in _constructor_calls do
+                seen.calls.add((constructor = constructor, after_escape = after_escape(block, at), after_calls = calls_before(block, at)))
+            od
+
+            objects.init_only.note_constructor(cast Function(instance.definition.root_specialized_from), seen)
+        si
+
+        // Whether a point, a block and the number of instructions before it,
+        // can run after any of `origins`: later in an origin's own block, or
+        // in a block reachable from it, which a loop back to it includes.
+        _follows(blocks: MAP[string, BLOCK], origins: Collections.Iterable[(block: BLOCK, at: int)]) -> (BLOCK, int) -> bool is
+            let reachable = Collections.SET[BLOCK](Collections.ReferenceEqualityComparer.instance)
+            let pending = LIST[BLOCK]()
+            let starts = LIST[(block: BLOCK, at: int)](origins)
+
+            for (block, _) in starts do
+                pending.add(block)
+            od
+
+            while pending.count > 0 do
+                let block = pending[pending.count - 1]
+
+                pending.remove_at(pending.count - 1)
+
+                if block.instructions.count > 0 then
+                    for target in block.last_instruction.targets do
+                        if blocks.contains_key(target) /\ reachable.add(blocks[target]) then
+                            pending.add(blocks[target])
+                        fi
+                    od
+                fi
+            od
+
+            return (block: BLOCK, at: int) -> bool is
+                if reachable.contains(block) then
+                    return true
+                fi
+
+                for (start, start_at) in starts do
+                    if start == block /\ start_at < at then
+                        return true
+                    fi
+                od
+
+                return false
+            si
         si
 
         /// Lowers one value. An absent value lowers to nothing. Where the
@@ -633,6 +758,10 @@ namespace IR.LLVMTarget is
         si
 
         _load_argument(index: int) is
+            if index == 0 /\ _receiver_offset == 1 then
+                _note_receiver_read(false)
+            fi
+
             if index < _arguments.count then
                 let (pointer, type, value_type) = _arguments[index]
 
@@ -924,6 +1053,10 @@ namespace IR.LLVMTarget is
             if _collapsed_maybe_owner(load.symbol)? then
                 _report("the address of a field of {load.symbol.owner}")
                 return
+            fi
+
+            if _is_discovering then
+                _objects!.init_only.disqualify(load.symbol.root_specialized_from)
             fi
 
             if let address = _field_address(load.from, load.symbol) then
@@ -1344,6 +1477,7 @@ namespace IR.LLVMTarget is
             elif _receiver_offset == 0 \/ _arguments.count == 0 then
                 _report("self outside an instance method")
             else
+                _note_receiver_read(true)
                 _push(_arguments[0].pointer)
             fi
         si
@@ -1374,6 +1508,8 @@ namespace IR.LLVMTarget is
                 _report("self outside an instance method")
                 return null
             fi
+
+            _note_receiver_read(true)
 
             return _current.load(Types.pointer, _arguments[0].pointer, 0)
         si
@@ -5033,8 +5169,52 @@ namespace IR.LLVMTarget is
                 return
             fi
 
-            if let address = _field_address(load.from, load.symbol) then
-                _push(_load_stored(load.type, address)!)
+            let on_receiver = isa Values.Load.REFERENCE_SELF(load.from)
+
+            if on_receiver then
+                _quiet_receiver = _quiet_receiver + 1
+            fi
+
+            let address = _field_address(load.from, load.symbol)
+
+            if on_receiver then
+                _quiet_receiver = _quiet_receiver - 1
+            fi
+
+            if let a = address then
+                let block = _current
+                let first = block.instructions.count
+
+                _push(_load_stored(load.type, a)!)
+
+                _mark_invariant(load.symbol, a, block, first)
+            fi
+        si
+
+        // Marks the load of `member` from `address`, among the instructions
+        // `block` gained from `first` on, as reading a value that never
+        // changes, where discovery found the field's value is settled before
+        // code outside the object's constructors can see the object. A
+        // constructor's own loads are left unmarked: one can run before its
+        // field is stored.
+        _mark_invariant(member: Semantic.Symbols.Symbol, address: LLVM.Value, block: BLOCK, first: int) is
+            if _is_discovering \/ (_instance?.definition?.is_constructor ?? false) then
+                return
+            fi
+
+            if let objects = _objects /\ objects.init_only.is_invariant(member) then
+                let instructions = block.instructions
+                let i mut = first
+
+                while i < instructions.count do
+                    let instruction = instructions[i]
+
+                    if let load: LLVM.Operation.LOAD = instruction.operation /\ load.pointer == address then
+                        instruction.attach("invariant.group", _module.empty_metadata())
+                    fi
+
+                    i = i + 1
+                od
             fi
         si
 
@@ -5044,9 +5224,48 @@ namespace IR.LLVMTarget is
                 return
             fi
 
-            if let (object, address) = _field_access(store.from, store.symbol), value = _value_of(store.value) then
+            let on_receiver = isa Values.Load.REFERENCE_SELF(store.from)
+
+            if on_receiver then
+                _quiet_receiver = _quiet_receiver + 1
+            fi
+
+            let access = _field_access(store.from, store.symbol)
+
+            if on_receiver then
+                _quiet_receiver = _quiet_receiver - 1
+            fi
+
+            if let (object, address) = access, value = _value_of(store.value) then
                 _check_receiver(store.from, object)
                 _store_stored(value, store.type, address)
+
+                _note_field_store(store.symbol, on_receiver)
+            fi
+        si
+
+        // Tells discovery about a store into `member`: a candidate for a
+        // field that never changes where a constructor of the field's own
+        // class stores it on the object it builds, and disqualified anywhere
+        // else, or where the field is a struct's.
+        _note_field_store(member: Semantic.Symbols.Symbol, on_receiver: bool) is
+            let objects = _objects
+
+            if !_is_discovering \/ !objects? then
+                return
+            fi
+
+            let root = member.root_specialized_from
+            let owner = _owner_class(member.owner)
+
+            if
+                _tracks_escapes /\ on_receiver /\ owner? /\ !objects.is_struct(owner!) /\
+                _instance!.definition.root_specialized_from.owner == root.owner
+            then
+                objects.init_only.note_candidate(root)
+                _constructor_stores.add((member = root, block = _current, at = _current.instructions.count))
+            else
+                objects.init_only.disqualify(root)
             fi
         si
 
@@ -5309,6 +5528,12 @@ namespace IR.LLVMTarget is
                 return
             fi
 
+            // A constructor called other than directly is taken to run its
+            // stores again.
+            if function.is_constructor /\ !(dispatch == IR.Dispatch.DIRECT \/ dispatch == IR.Dispatch.VIRTUAL /\ function.has_no_overriders) then
+                _note_constructor_call(function, false)
+            fi
+
             if dispatch == IR.Dispatch.VIRTUAL /\ _is_trait_method(function) \/ dispatch == IR.Dispatch.INTERFACE then
                 _call_interface(call)
             elif
@@ -5333,8 +5558,43 @@ namespace IR.LLVMTarget is
                 return
             fi
 
-            if let receiver = _value_of(call.from) then
-                _call_direct_on(call, instance, receiver)
+            let constructs_receiver = call.function.is_constructor /\ isa Values.Load.REFERENCE_SELF(call.from)
+
+            if constructs_receiver then
+                _quiet_receiver = _quiet_receiver + 1
+            fi
+
+            let receiver = _value_of(call.from)
+
+            if constructs_receiver then
+                _quiet_receiver = _quiet_receiver - 1
+            fi
+
+            if let r = receiver then
+                _call_direct_on(call, instance, r)
+            fi
+
+            if call.function.is_constructor then
+                _note_constructor_call(call.function, constructs_receiver)
+            fi
+        si
+
+        // Tells discovery about a call to `constructor`: one a constructor
+        // runs on the object it builds, or one that runs the constructor's
+        // stores again on an object already built.
+        _note_constructor_call(constructor: Function, constructs_receiver: bool) is
+            let objects = _objects
+
+            if !_is_discovering \/ !objects? then
+                return
+            fi
+
+            let root = cast Function(constructor.root_specialized_from)
+
+            if _tracks_escapes /\ constructs_receiver then
+                _constructor_calls.add((constructor = root, block = _current, at = _current.instructions.count))
+            else
+                objects.init_only.note_rerun(root)
             fi
         si
 
