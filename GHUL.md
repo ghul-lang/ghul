@@ -509,6 +509,8 @@ m.transpose      // [[1, 4], [2, 5], [3, 6]]
 
 `MATRIX(...)` builds a mutable two- or three-dimensional array, which `m[i, j] = v` assigns to. It takes the rows or planes to copy, or a source and the extents to fill row by row from it, reading only as many elements as it needs: `MATRIX([[1, 2], [3, 4]])`, `MATRIX([[[1, 2]], [[3, 4]]])`, `repeat('.') |> MATRIX(5, 4)` and `from(1) |> MATRIX(2, 3, 4)`. A rows or planes argument whose rows aren't all one length throws, as does a source with too few elements. The read-only `Collections.ARRAY_2` and `Collections.ARRAY_3` that literals build take the same arguments: `ARRAY_2(rows)`, `ARRAY_2(source, r, c)`, `ARRAY_3(planes)` and `ARRAY_3(source, p, r, c)`, with the pipe form `repeat(0) |> ARRAY_2(3, 3)`. A .NET multidimensional array is a different type, and can't be used from ghūl (see [.NET interop](#net-interop)).
 
+`VECTOR(...)` builds a `Collections.VECTOR[E]`, a mutable list of fixed length that `v[i] = x` assigns to. It takes a sequence to copy, or a source and a length to read that many elements from: `VECTOR([1, 2, 3])` and `repeat(false) |> VECTOR(100)`. A negative length, or a source with too few elements, throws. It is an `E[]`, so it reads, counts and iterates like any list, and `Ghul.LinearAlgebra` takes it as a vector. Use it only where a fixed-length table is assigned by index, and a `LIST` otherwise.
+
 **Linear algebra** is in `Ghul.LinearAlgebra`, which `use default` doesn't import. With `use Ghul.LinearAlgebra`, an `E[]` is a vector and an `E[,]` a matrix, for any numeric `E`. The operators are:
 
 - `+`, `-` and `⊙` (the element-wise product) between two vectors or two matrices of the same shape, and unary `-`.
@@ -2291,6 +2293,8 @@ To make a list of a given size, build a `LIST` from a bounded `repeat`:
 let seen = repeat(false, 100) |> LIST();                 // LIST[bool], a hundred of them
 let squares = from(1) |> map(n => n * n) |> take(5);  // 1, 4, 9, 16, 25
 ```
+
+Where a table of fixed length is assigned by index, `repeat(false) |> VECTOR(100)` builds one that has no `add` or `remove` (see [types and literals](#types-and-literals)).
 
 `Ghul.Pipes.stream(initial, advance)` builds a lazy sequence, which can be infinite. `advance` takes the current state and returns the next element and the next state as a tuple, or `null` to end the sequence: `stream(1, n => if n > 5 then null else (n, n + 1) fi)`. Where the state is a tuple, `advance` can take its parts as separate parameters: `stream((0, 1), (a, b) => (a, (b, a + b)))`. `advance` must be pure, as `iterate`'s step must be: it is called lazily, only when an element is needed, and again each time the sequence is read. An argument the compiler cannot prove pure gets the `impure-function-argument` warning. `peek` is the stage for effects: its action need not be pure, and `peek` itself is not declared pure, because whatever reads its result runs the action. A `stream(...)` is an ordinary `Pipe[T]`, so the pipe combinators chain onto it with `|>`. See <https://ghul.dev/functional-programming.html#lazy-sequences>.
 
