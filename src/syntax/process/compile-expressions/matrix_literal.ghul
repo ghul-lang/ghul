@@ -9,9 +9,10 @@ namespace Syntax.Process is
     use Ghul.Pipes
 
     // An array literal of rows, or of planes, where a `T[,]` or `T[,,]`
-    // is expected: the rows the literal builds are passed to the
-    // read-only `ARRAY_2` or `ARRAY_3` constructor that takes them, so
-    // the literal is a two- or three-dimensional array. Rows written as
+    // is expected, built as the read-only `ARRAY_2` or `ARRAY_3`. Where
+    // every row is written as a literal, one array of all the elements
+    // is passed with the extents; otherwise the rows the literal builds
+    // are passed to the constructor that takes rows. Rows written as
     // literals have a known length, so where they disagree the literal
     // is rejected here rather than by the constructor at run time.
     class MATRIX_LITERAL is
@@ -96,6 +97,10 @@ namespace Syntax.Process is
 
             let array_type = Semantic.Types.GENERIC(sequence.location, array_class, Collections.LIST[Type]([element]))
 
+            if let flat = _try_build_flat(sequence, rows, rank, element, array_type) then
+                return flat
+            fi
+
             if let constructor = Semantic.KNOWN_MEMBERS.find(array_type, "init", Semantic.KNOWN_SIGNATURE(Collections.LIST[Type?]([parameter]), true)) then
                 let arguments = Collections.LIST[Value]([rows])
 
@@ -107,6 +112,121 @@ namespace Syntax.Process is
                 "runtime-library-missing-declaration", "the runtime library's Collections.ARRAY_{rank} has no constructor taking '{parameter}'")
 
             return DUMMY(Semantic.Types.ERROR(), sequence.location)
+        si
+
+        // Where every row, and at rank 3 every plane, is written as a
+        // literal: one array of all the elements, row by row, passed with
+        // the extents to the constructor that takes a sequence and its
+        // extents, so no array is built for each row. Null where a row
+        // isn't a literal, or the runtime doesn't declare that constructor.
+        _try_build_flat(sequence: Trees.Expressions.SEQUENCE, rows: Value, rank: int, element: Type, array_type: Type) -> Value? is
+            let elements = Collections.LIST[Value]()
+            let extents = Collections.LIST[int]()
+
+            if !_collect_flat(sequence, rows, rank, element, 0, elements, extents) then
+                return null
+            fi
+
+            let iterable_trait = cast Semantic.Symbols.Classy?(_innate_symbol_lookup.get_unspecialized_iterable_type().symbol?.root_unspecialized_symbol)
+
+            if !iterable_trait? then
+                return null
+            fi
+
+            let int_type = _innate_symbol_lookup.get_int_type()
+            let parameters = Collections.LIST[Type?]([Semantic.Types.GENERIC(sequence.location, iterable_trait, Collections.LIST[Type]([element]))])
+
+            for _ in 0..rank do
+                parameters.add(int_type)
+            od
+
+            let constructor = Semantic.KNOWN_MEMBERS.find(array_type, "init", Semantic.KNOWN_SIGNATURE(parameters, true))
+
+            if !constructor? then
+                return null
+            fi
+
+            let arguments = Collections.LIST[Value]([SEQUENCE(_innate_symbol_lookup.get_array_type(element), element, elements)])
+
+            for extent in extents do
+                arguments.add(Literal.NUMBER(Literal.CONSTANT.I4(extent), int_type))
+            od
+
+            return NEW(array_type, constructor, _value_boxer.box_arguments(arguments, constructor.arguments))
+        si
+
+        // Adds the elements of `value`, an array literal `rank` deep
+        // compiled from `tree`, to `elements`, and checks its extents from
+        // `depth` on against `extents`, recording the first seen. False
+        // where something at some depth isn't an array literal of the
+        // element type, or the extents disagree.
+        _collect_flat(tree: Trees.Expressions.Expression?, value: Value?, rank: int, element: Type, depth: int, elements: Collections.LIST[Value], extents: Collections.LIST[int]) -> bool is
+            let row = cast Trees.Expressions.SEQUENCE?(tree)
+
+            if !row? \/ !isa Trees.TypeExpressions.INFER(row.type_expression) then
+                return false
+            fi
+
+            if rank == 1 then
+                if let literal: SEQUENCE = value then
+                    if literal.element_type.compare(element) != Semantic.Types.MATCH.SAME then
+                        return false
+                    fi
+
+                    if !_check_extent(depth, literal.values.count, extents) then
+                        return false
+                    fi
+
+                    for v in literal.values do
+                        elements.add(v)
+                    od
+
+                    return true
+                fi
+
+                return false
+            fi
+
+            let parts = row.elements.expressions
+
+            if !_check_extent(depth, parts.count, extents) then
+                return false
+            fi
+
+            // The outermost literal's rows are read from the array it
+            // compiled to; below that, a part is read from what its own tree
+            // compiled to, since a plane builds its own matrix.
+            let outer = if depth == 0 then cast SEQUENCE?(value) else null fi
+
+            if outer? /\ outer.values.count != parts.count then
+                return false
+            fi
+
+            for i in 0..parts.count do
+                let part = parts[i]
+                let part_value =
+                    if let o = outer then
+                        o.values[i]
+                    else
+                        part.compile_expressions_state.value
+                    fi
+
+                if !_collect_flat(part, part_value, rank - 1, element, depth + 1, elements, extents) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _check_extent(depth: int, count: int, extents: Collections.LIST[int]) -> bool is
+            if depth == extents.count then
+                extents.add(count)
+
+                return true
+            fi
+
+            return extents[depth] == count
         si
 
         // Whether the rows `sequence` holds, as far as they are written as
