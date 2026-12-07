@@ -38,7 +38,7 @@ The `llvm` target's code generation is at an early stage. It compiles:
 - generators, asynchronous functions and `await`
 - function values
 - exceptions thrown, caught, and cleaned up after with `finally`
-- local variables, `ref` arguments to locals and to array elements, loops over ranges and other loops, conditionals, integer division checked as on .NET, and calls
+- local variables, `ref` arguments to locals, loops over ranges and other loops, conditionals, integer division checked as on .NET, and calls
 - the host operations, such as writing to the console
 - an `entry` that takes the command-line arguments as a `string[]` or an `ARRAY[string]`
 
@@ -142,7 +142,7 @@ Only values that the machine lays out in the same way on both sides can cross:
 
 - The scalars `bool`, `char`, `byte`, `ubyte`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `word`, `uword`, `single` and `double` cross as the C types of the same width. A C pointer that ghūl only holds and passes back, such as a handle, is a `word`.
 - A `string` argument crosses as a NUL-terminated UTF-8 copy, made for the call and released after it.
-- On .NET and llvm, a reference, such as `int ref` or `word ref`, crosses as the address of the slot, so a C out-parameter such as `int *` or `sqlite3 **` writes into a local, a field or an array element. The address is valid for the call only.
+- On .NET and llvm, a reference, such as `int ref` or `word ref`, crosses as the address of the slot, so a C out-parameter such as `int *` or `sqlite3 **` writes into a local or a field. The address is valid for the call only.
 - On .NET and llvm, an `ARRAY[ubyte]` crosses as the address of its first byte, so the foreign function reads or writes the array's own bytes. The length is a separate argument that the declaration has and the caller passes, as in C. A length greater than the array's count is the caller's bug, and nothing checks it. The address is valid for the call only, and the callee must not keep it.
 - On .NET and llvm, a reference to a struct marked `@layout("c")`, such as `TM ref`, crosses as the address of the struct, so a C function that takes a `struct tm *` reads and writes its fields. The address is valid for the call only. On .NET, a struct that the platform's marshalling cannot pass in place, such as one with a `bool`, `char` or reference field, fails at the call with .NET's marshalling exception.
 - Pointers cross on .NET only.

@@ -446,7 +446,7 @@ let band = "top";
 
 The text inside the braces is an *expression*. So a string literal inside the braces is written normally: `"{format("hello")}"` needs no escapes for its inner quotes. To write a literal brace, double it: `"{{"` and `"}}"`. The escapes are `\t`, `\n`, `\r`, `\\`, and `\u` followed by exactly four hex digits for any character code. So the euro sign is `"\u20AC"` and the escape character is `"\u001B"`. Four hex digits are one UTF-16 code unit, which is one `char`. Write a code point above `U+FFFF` as its surrogate pair: `"\uD83D\uDE00"` is one grinning face, and is two `char` values. The `\u` escape always takes exactly four digits, so it never takes the text after it: `"\u0041cat"` is `Acat`. Any other character after a `\` is that character, so `\"` is a quote.
 
-A **list** of `E` is written `E[]`. `E[]` is `Collections.List[E]`, the .NET `IReadOnlyList<E>`: anything with a `count` and a read-only indexer. The two spellings are the same type, so either is valid wherever the other is, and diagnostics, hover and inlays show `E[]`. An **array** type is written `ARRAY[E]`. An array is a list with a fixed size: it has no assigning indexer, and its length is its `count`. An array literal is a comma-separated list in square brackets. Its element type is the most specific type that every element is compatible with, or `object` if there is no closer common ancestor:
+A **list** of `E` is written `E[]`. `E[]` is `Collections.List[E]`, the .NET `IReadOnlyList<E>`: anything with a `count` and a read-only indexer. The two spellings are the same type, so either is valid wherever the other is, and diagnostics, hover and inlays show `E[]`. An **array** type is written `ARRAY[E]`. An array is a list with a fixed size: it has no assigning indexer, its elements can't be passed by `ref`, and its length is its `count`. An array literal is a comma-separated list in square brackets. Its element type is the most specific type that every element is compatible with, or `object` if there is no closer common ancestor:
 
 ```ghul
 let primes = [2, 3, 5, 7, 11];          // ARRAY[int]
@@ -605,6 +605,8 @@ let (a, (bb = b, cc = d), d) = triple;   // outer positional, middle by-name
 In a refutable context (`if let`, or a `case` `when` pattern), a literal on the left of `=` is a test for equality, not a new variable. `("Alice" = name, a = age)` matches when `source.name` is equal to `"Alice"`, and assigns `source.age` to `a`. The rule is the same everywhere: the left of `=` says what to do with the value (assign it to a new local, or compare it with a literal), and the right of `=` names the member to read.
 
 Postfix `!` on a `T ref` dereferences it: `p!` reads the value, and `p! = v` writes the value. On a `T?`, postfix `!` asserts that the value is present and returns the value (see [optional types](#optional-types)). The parser produces the same node for both, and the operand type decides the meaning. Outside a `deconstruct` body, the dereference form is rarely needed: ghūl code usually takes a `ref` only to pass it to a .NET method that follows the try pattern.
+
+A `ref` refers to a local or a field. A `ref` to an element read through an indexer, such as `xs[i] ref` or `m[i, j] ref`, is an error, whatever the collection: an indexer gives a copy, and an array's elements are read-only.
 
 *More detail on this section: [language details](docs/details.md#types-and-literals).*
 
