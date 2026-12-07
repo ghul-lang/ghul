@@ -1210,6 +1210,7 @@ namespace IR.WasmGC is
 
         visit(load: Values.Load.LOCAL_ARGUMENT) is
             _argument_get(load)
+            _narrow_guard(load, load.snapshot_type)
             _copy_if_mutable(load.type)
         si
 
@@ -1286,6 +1287,7 @@ namespace IR.WasmGC is
                 return
             fi
 
+            _narrow_guard(load, load.snapshot_type)
             _copy_if_mutable(load.type)
         si
 
@@ -2241,10 +2243,12 @@ namespace IR.WasmGC is
 
         visit(projection: Values.NARROW_PROJECT) is
             gen(projection.projected)
+            _narrow_guard(projection.projected, projection.type)
         si
 
         visit(view: Values.NARROW_VIEW) is
             gen(view.underlying)
+            _narrow_guard(view.underlying, view.type)
         si
 
         visit_address(view: Values.NARROW_VIEW) is _report("the address of a value") si
@@ -3491,6 +3495,35 @@ namespace IR.WasmGC is
             _emit(Opcode.I32_EQZ)
             _throw_if(Semantic.Lookups.RuntimeException.INVALID_CAST, LIST[Value]())
             _emit(INDEX_INSTRUCTION(Opcode.LOCAL_GET, held))
+        si
+
+        // Checks the reference on the stack where it is a value narrowed by
+        // eliminating every other alternative of a hierarchy, in a session,
+        // where a later cell can add an alternative the elimination never
+        // saw: a value of another class throws InvalidCastException rather
+        // than reaching the cast a use of the narrowed type makes. Leaves the
+        // reference where it was. See NARROW_GUARD.
+        _narrow_guard(held_value: Value, narrowed: Type?) is
+            if !Values.NARROW_GUARD.is_needed(narrowed) then
+                return
+            fi
+
+            let target = _specialize(narrowed)
+            let source_type = _held_type(held_value)
+
+            if !target? \/ target.is_object \/ !source_type? \/ !source_type.heap_type()? then
+                return
+            fi
+
+            if let index = _registry.type_index(target) then
+                let target_heap = HEAP_TYPE.of_type_index(index)
+
+                if !_registry.is_held_as(source_type.heap_type()!, target_heap) then
+                    _check_cast(source_type, target_heap)
+                fi
+            else
+                _report("a narrowing to {target} checked in a session")
+            fi
         si
 
         // Takes the i32 condition on the stack, true where a cast has failed,
