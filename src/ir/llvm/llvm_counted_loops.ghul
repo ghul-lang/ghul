@@ -27,7 +27,8 @@ namespace IR.LLVMTarget is
         LIST,
         MAP,
         SET,
-        MEMO
+        MEMO,
+        SLICE
     si
 
     // How a counted loop steps: through every element of an array up to a
@@ -158,12 +159,12 @@ namespace IR.LLVMTarget is
             let family = Collections.LIST[(type: CLASS_INSTANCE, kind: StorageKind)]()
             let route: CountedRoute mut
 
-            if let exact = _exact_class(receiver), kind = _storage_kind(exact) /\ kind != StorageKind.MEMO /\ _contains(candidates, exact) then
+            if let exact = _exact_class(receiver), kind = _storage_kind(exact) /\ !_is_tested(kind) /\ _contains(candidates, exact) then
                 family.add((exact, kind))
                 route = CountedRoute.EXACT
             elif !has_other /\ candidates.count <= COUNTED_FAMILY_LIMIT /\ _one_shape(candidates) then
                 family.add_range(candidates)
-                route = if candidates.count == 1 /\ !objects.trait_of(receiver_type)? /\ candidates[0].kind != StorageKind.MEMO then CountedRoute.EXACT else CountedRoute.GUARDED fi
+                route = if candidates.count == 1 /\ !objects.trait_of(receiver_type)? /\ !_is_tested(candidates[0].kind) then CountedRoute.EXACT else CountedRoute.GUARDED fi
             elif let arrays_and_lists = _plain_members(candidates) /\ arrays_and_lists.count > 0 /\ arrays_and_lists.count <= COUNTED_FAMILY_LIMIT then
                 // A trait some class implements without storage to walk, or
                 // with storage of another shape, still tests for the arrays
@@ -233,6 +234,8 @@ namespace IR.LLVMTarget is
 
                     if member.kind == StorageKind.MEMO then
                         _load_complete_memo(loop, member, receiver, flag, join, other)
+                    elif member.kind == StorageKind.SLICE then
+                        _load_fitting_slice(loop, member, receiver, flag, join, other)
                     else
                         _current.store(LLVM.Values.boolean(true), flag, 0)
                         _load_storage(loop, member, receiver)
@@ -277,10 +280,17 @@ namespace IR.LLVMTarget is
                 return StorageKind.SET
             elif let memo = lookup.get_memo_class() /\ type.definition == memo then
                 return StorageKind.MEMO
+            elif let slice = lookup.get_list_slice_class() /\ type.definition == slice then
+                return StorageKind.SLICE
             fi
 
             return null
         si
+
+        // Whether a collection of `kind` is walked only after a run-time test
+        // of its state, taking the iterator where the test fails, even where
+        // its class is known.
+        _is_tested(kind: StorageKind) -> bool => kind == StorageKind.MEMO \/ kind == StorageKind.SLICE
 
         _shape_of(kind: StorageKind) -> CountedShape =>
             if kind == StorageKind.MAP then CountedShape.PAIRS elif kind == StorageKind.SET then CountedShape.KEYS else CountedShape.PLAIN fi
@@ -406,6 +416,52 @@ namespace IR.LLVMTarget is
             _start(complete)
             _current.store(LLVM.Values.boolean(true), flag, 0)
             _load_storage(loop, (elements_type, StorageKind.LIST), elements)
+            _current.branch(join)
+        si
+
+        // Where `receiver`, a slice, is of an array it fits within, walks the
+        // slice's part of that array, as the array is walked, and goes to
+        // `other`, the iterator, where it isn't: a slice of anything else, or
+        // one that runs past the end of its array, reads its source through
+        // the source's own indexer, which throws what it throws.
+        _load_fitting_slice(loop: COUNTED_LOOP, member: (type: CLASS_INSTANCE, kind: StorageKind), receiver: LLVM.Value, flag: LLVM.Value, join: LLVM.BLOCK, other: LLVM.BLOCK) is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let array = if member.type.arguments.count == 1 then _arrays!.array_of(lookup.get_array_type(member.type.arguments[0])) else null fi
+            let source = _load_field(member.type, receiver, "_source", Types.pointer)
+            let from = _load_field(member.type, receiver, "_from", Types.i32)
+            let counted = _load_field(member.type, receiver, "_count", Types.i32)
+
+            if !array? \/ !source? \/ !from? \/ !counted? then
+                _report("a slice's storage")
+                _current.branch(other)
+                return
+            fi
+
+            let present = _new_block()
+            let is_array = _new_block()
+            let starts = _new_block()
+            let fits = _new_block()
+
+            _current.branch(_current.compare(IntegerPredicate.NE, source, LLVM.Values.null_pointer), present, other)
+
+            _start(present)
+            _current.branch(_current.compare(IntegerPredicate.EQ, _strings!.load_descriptor(_current, source), LLVM.Values.global(_objects!.descriptor_name(array))), is_array, other)
+
+            // A slice's start and count are never negative, so where the start
+            // is within the array and the count within what follows it, the
+            // whole slice is.
+            _start(is_array)
+            let available = _arrays!.count(_current, source)
+            _current.branch(_current.compare(IntegerPredicate.ULE, from, available), starts, other)
+
+            _start(starts)
+            _current.branch(_current.compare(IntegerPredicate.ULE, counted, _current.binary(BinaryOperator.SUB, IntegerFlags.NONE, available, from)), fits, other)
+
+            _start(fits)
+            _current.store(LLVM.Values.boolean(true), flag, 0)
+            _current.store(source, loop.storage!, 0)
+            _current.store(_current.binary(BinaryOperator.SUB, IntegerFlags.NONE, from, _i32(1)), loop.index!, 0)
+            _current.store(_current.binary(BinaryOperator.ADD, IntegerFlags.NONE, from, counted), loop.count!, 0)
             _current.branch(join)
         si
 
