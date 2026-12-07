@@ -1,0 +1,288 @@
+namespace IR.LLVMTarget is
+    use IR.Program
+
+    use Semantic.Types.Type
+
+    use LLVM.BLOCK
+    use LLVM.BinaryOperator
+    use LLVM.IntegerFlags
+    use LLVM.IntegerPredicate
+    use LLVM.Types
+
+    use Values.Value
+
+    partial LLVM_LOWERING is
+        // Lowers `call`, where it reads `m[i][j]` from a two-dimensional
+        // array or matrix, as the read of one element of the matrix's own
+        // storage, answering whether it did.
+        //
+        // `m[i]` makes a view of row `i` and `[j]` reads that view, so the
+        // view is made and discarded once per element. Where `m` is exactly
+        // an `ARRAY_2` or a `MATRIX_2`, known or tested here, and both
+        // indices are in range, the element is read from its storage
+        // directly. Anything else, including an index out of range, takes
+        // `m[i][j]` as written, so it throws just as it would have.
+        //
+        // The column index is evaluated before the row is checked, which
+        // `m[i][j]` as written does after, so this applies only where
+        // evaluating it can neither throw nor change anything.
+        _lower_matrix_element(call: Values.Call.INSTANCE) -> bool is
+            let objects = _objects
+
+            if !objects? \/ call.arguments.count != 1 then
+                return false
+            fi
+
+            let row_call = cast Values.Call.INSTANCE?(call.from)
+
+            if !row_call? \/ row_call.arguments.count != 1 then
+                return false
+            fi
+
+            let matrix = row_call.from
+            let row = row_call.arguments[0]
+            let column = call.arguments[0]
+
+            if !matrix.is_lightweight_pure \/ !row.is_lightweight_pure \/ !_cannot_fault(column) then
+                return false
+            fi
+
+            if !_is_int_indexer(call) \/ !_is_int_indexer(row_call) then
+                return false
+            fi
+
+            let element = _held(_specialize(call.type))
+            let receiver_type = _specialize(matrix.type)
+
+            if !element? \/ !receiver_type? then
+                return false
+            fi
+
+            let candidates = _matrix_candidates(receiver_type, _specialize(call.type))
+
+            if candidates.count == 0 then
+                return false
+            fi
+
+            let receiver = _value_of(matrix)
+            let row_index = _value_of(row)
+            let column_index = _value_of(column)
+
+            if !receiver? \/ !row_index? \/ !column_index? then
+                return true
+            fi
+
+            let result = _slot(element)
+            let slow = _new_block()
+            let join = _new_block()
+
+            let exact = _exact_class(receiver)
+            let known = if let e = exact then _contains_class(candidates, e) else false fi
+
+            if known then
+                _read_matrix_element(exact!, receiver, row_index, column_index, element, result, slow, join)
+            else
+                let check = _new_block()
+
+                _current.branch(_current.compare(IntegerPredicate.NE, receiver, LLVM.Values.null_pointer), check, slow)
+
+                _start(check)
+
+                let descriptor = _strings!.load_descriptor(_current, receiver)
+
+                for candidate in candidates do
+                    let matched = _new_block()
+                    let next = _new_block()
+
+                    _current.branch(_current.compare(IntegerPredicate.EQ, descriptor, LLVM.Values.global(objects.descriptor_name(candidate))), matched, next)
+
+                    _start(matched)
+                    _read_matrix_element(candidate, receiver, row_index, column_index, element, result, slow, join)
+
+                    _start(next)
+                od
+
+                _current.branch(slow)
+            fi
+
+            _start(slow)
+            _call_instance(call)
+
+            if let made = _pop() then
+                _current.store(made, result, 0)
+            fi
+
+            _current.branch(join)
+
+            _start(join)
+            _push(_current.load(element, result, 0))
+
+            return true
+        si
+
+        // Reads the element of `receiver`, exactly of class `type`, in row
+        // `row` at `column` into `result` and goes to `join`, or goes to
+        // `slow` where either index is out of range.
+        _read_matrix_element(
+            type: CLASS_INSTANCE,
+            receiver: LLVM.Value,
+            row: LLVM.Value,
+            column: LLVM.Value,
+            element: LLVM.Type,
+            result: LLVM.Value,
+            slow: BLOCK,
+            join: BLOCK
+        ) is
+            let storage_field = _matrix_field(type, _matrix_storage_name(type))
+            let height_field = _matrix_field(type, "_height")
+            let width_field = _matrix_field(type, "_width")
+
+            if !storage_field? \/ !height_field? \/ !width_field? then
+                _current.branch(slow)
+                return
+            fi
+
+            let array = _arrays!.array_of(storage_field.type)
+
+            if !array? then
+                _current.branch(slow)
+                return
+            fi
+
+            let height = _load_matrix_field(type, receiver, height_field, Types.i32)
+            let width = _load_matrix_field(type, receiver, width_field, Types.i32)
+
+            let row_in = _new_block()
+            let both_in = _new_block()
+
+            _current.branch(_current.compare(IntegerPredicate.ULT, row, height), row_in, slow)
+
+            _start(row_in)
+            _current.branch(_current.compare(IntegerPredicate.ULT, column, width), both_in, slow)
+
+            _start(both_in)
+
+            let storage = _load_matrix_field(type, receiver, storage_field, Types.pointer)
+            let index = _current.binary(BinaryOperator.ADD, IntegerFlags.NONE, _current.binary(BinaryOperator.MUL, IntegerFlags.NONE, row, width), column)
+
+            _check_index(storage, index)
+
+            _current.store(_arrays!.load(_current, array, storage, index), result, 0)
+            _current.branch(join)
+        si
+
+        // The field holding a matrix's elements: `_array` in an `ARRAY_2`
+        // and `_store` in a `MATRIX_2`.
+        _matrix_storage_name(type: CLASS_INSTANCE) -> string =>
+            if let array_2 = IoC.CONTAINER.instance.innate_symbol_lookup.get_array_2_class() /\ type.definition == array_2 then "_array" else "_store" fi
+
+        _matrix_field(type: CLASS_INSTANCE, name: string) -> (`field: Semantic.Symbols.Symbol, type: Type, position: int)? is
+            for (`field, field_type, position) in _objects!.fields_of(type) do
+                if `field.name =~ name then
+                    return (`field, field_type, position)
+                fi
+            od
+
+            return null
+        si
+
+        // Loads a field of a matrix, marked as reading a value that never
+        // changes where the field is stored only while the matrix is built.
+        _load_matrix_field(type: CLASS_INSTANCE, receiver: LLVM.Value, `field: (`field: Semantic.Symbols.Symbol, type: Type, position: int), as: LLVM.Type) -> LLVM.Value is
+            let address = _current.element_pointer(_objects!.struct_type(type), receiver, [_i32(0), _i32(`field.position)], true)
+            let loaded = _current.load(as, address, 0)
+
+            if _objects!.init_only.is_invariant(`field.`field) then
+                _current.last_instruction.attach("invariant.group", _module.empty_metadata())
+            fi
+
+            return loaded
+        si
+
+        // The classes whose elements `m[i][j]` is read from directly where
+        // `m` is exactly one of them: `ARRAY_2` and `MATRIX_2` of `element`,
+        // where `receiver_type` is one of those classes or the `Matrix2`
+        // trait and the program makes any.
+        _matrix_candidates(receiver_type: Type, element: Type?) -> Collections.LIST[CLASS_INSTANCE] is
+            let objects = _objects!
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let result = Collections.LIST[CLASS_INSTANCE]()
+
+            let array_2 = lookup.get_array_2_class()
+            let matrix_2 = lookup.get_matrix_2_class()
+            let matrix2 = lookup.get_matrix2_trait()
+
+            if !array_2? \/ !matrix_2? \/ !matrix2? then
+                return result
+            fi
+
+            let is_matrix = (type: CLASS_INSTANCE) -> bool =>
+                (type.definition == array_2 \/ type.definition == matrix_2) /\ type.arguments.count == 1 /\
+                element? /\ type.arguments[0].compare(element) == Semantic.Types.MATCH.SAME
+
+            if let static_class = objects.class_of(receiver_type) then
+                if is_matrix(static_class) /\ objects.is_allocated(static_class) then
+                    result.add(static_class)
+                fi
+            elif let trait_type = objects.trait_of(receiver_type) /\ trait_type.definition == matrix2, implementors = objects.implementors(trait_type) then
+                for implementor in implementors do
+                    if is_matrix(implementor) /\ objects.is_allocated(implementor) then
+                        result.add(implementor)
+                    fi
+                od
+            fi
+
+            return result
+        si
+
+        _contains_class(classes: Collections.LIST[CLASS_INSTANCE], type: CLASS_INSTANCE) -> bool is
+            for c in classes do
+                if c == type then
+                    return true
+                fi
+            od
+
+            return false
+        si
+
+        // Whether `call` is a read through the one-index indexer that takes
+        // an `int`, of the type it is called on.
+        _is_int_indexer(call: Values.Call.INSTANCE) -> bool =>
+            if let indexer = Semantic.KNOWN_MEMBERS.find(call.from.type, Semantic.Symbols.INDEXER_NAMES.read, [IoC.CONTAINER.instance.innate_symbol_lookup.get_int_type()]) then
+                indexer.root_specialized_from == call.function.root_specialized_from
+            else
+                false
+            fi
+
+        // Whether evaluating `value` earlier than written can't be told
+        // apart: a constant, a local, an argument, `self` or a field of it,
+        // or `+`, `-` and `*` of those.
+        _cannot_fault(value: Value) -> bool is
+            if isa Values.Literal.NUMBER(value) \/ isa Values.Load.LOCAL_VARIABLE(value) \/ isa Values.Load.LOCAL_ARGUMENT(value) \/
+                isa Values.Load.TEMP(value) \/ isa Values.Load.REFERENCE_SELF(value)
+            then
+                return true
+            fi
+
+            if let load: Values.Load.INSTANCE_FIELD = value then
+                return isa Values.Load.REFERENCE_SELF(load.from)
+            fi
+
+            if let arithmetic: Values.ARITHMETIC = value then
+                if arithmetic.operation != ArithmeticOperation.ADD /\ arithmetic.operation != ArithmeticOperation.SUBTRACT /\ arithmetic.operation != ArithmeticOperation.MULTIPLY then
+                    return false
+                fi
+
+                for operand in arithmetic.operands do
+                    if !_cannot_fault(operand) then
+                        return false
+                    fi
+                od
+
+                return true
+            fi
+
+            return false
+        si
+    si
+si
