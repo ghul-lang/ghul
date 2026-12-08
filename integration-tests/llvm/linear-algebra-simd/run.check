@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+#
+# Passes when the output is as expected and each kernel vectorized: its own
+# machine code, or that of the library function it tail-jumps to, has packed
+# double arithmetic on ymm registers. The machine code comes from ghul-llvm
+# compiling the program's kept IR to assembly at the level it was built at.
+
+set -uo pipefail
+
+status=0
+
+if ! diff -u run.expected "$1"; then
+    status=1
+fi
+
+if ! ghul-llvm -O2 --emit=asm kernels.ll -o kernels.s; then
+    echo "ghul-llvm couldn't compile kernels.ll to assembly"
+    exit 1
+fi
+
+listing() {
+    awk -v name="$1" '
+        $0 == name ":" || $0 == "\"" name "\":" { inside = 1; next }
+        inside && /^\.Lfunc_end/ { exit }
+        inside { print }
+    ' kernels.s
+}
+
+packed() {
+    listing "$1" | grep -cE 'v(mul|add|fmadd[0-9]+)pd[[:space:]].*%ymm'
+}
+
+for kernel in Test.add Test.dot Test.multiply Test.apply Test.row; do
+    judged=$kernel
+    count=$(packed "$kernel")
+
+    if [ "$count" -eq 0 ]; then
+        target=$(listing "$kernel" | sed -nE 's/^[[:space:]]*jmp[[:space:]]+"?(Ghul\.LinearAlgebra[^"@]*)"?.*$/\1/p' | head -1)
+
+        if [ -n "$target" ]; then
+            judged=$target
+            count=$(packed "$target")
+        fi
+    fi
+
+    if [ "$count" -eq 0 ]; then
+        echo "$kernel: $judged has no packed arithmetic on ymm, so its loop didn't vectorize"
+        status=1
+    fi
+done
+
+exit $status
