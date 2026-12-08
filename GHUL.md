@@ -494,7 +494,20 @@ A **two-dimensional array** of `E` is written `E[,]`, and a three-dimensional on
 - On an `E[,]`, `columns` is the list of its columns, and `transpose` is the `E[,]` with rows and columns swapped, so `m.transpose[j, i]` is `m[i, j]`. Both are read-only views, not copies, so they show later changes to a `MATRIX`; `ARRAY_2(m.transpose)` makes a copy.
 - `=~` compares element by element, and is true only for equal extents.
 
-An array literal of rows builds an `E[,]` where one is expected: from an annotation, a return type or a parameter. A literal of planes builds an `E[,,]` in the same way. Rows written as literals must all have the same length, and planes the same shape, and a literal where they don't is an error. A literal with no `E[,]` expected is an array of arrays, as before:
+A **matrix literal** writes an `E[,]` directly: inside one pair of brackets, `;` ends a row, so `[1, 2; 3, 4]` is a 2 by 2 `int[,]` with nothing around it saying so. Its element type is joined from its elements as a list literal's is, or taken from an `E[,]` expected of it, and `[...]: E` names it. The rows must all have the same length, and an empty row is an error. A `;` may end the last row, and a literal written over several lines usually puts one row on each:
+
+```ghul
+let a = [1, 2; 3, 4]             // int[,]
+let d: double[,] = [1, 2; 3, 4]
+let rotation = [
+    0, -1;
+    1, 0
+]
+```
+
+A `;` inside a paren block, an `if`, or a function literal's `is ... si` body belongs to it, not to the matrix, so `[(let q = 1; q + 1), 2; 3, 4]` is 2 by 2. A function literal written with `=>` ends at the `;`, so `[(x: int) => x + 1; (x: int) => x]` is a column of two functions. There is no three-dimensional form, and a matrix literal can't be a `when` value.
+
+A nested array literal of rows also builds an `E[,]` where one is expected: from an annotation, a return type or a parameter. A literal of planes builds an `E[,,]` in the same way. Rows written as literals must all have the same length, and planes the same shape, and a literal where they don't is an error. A literal with no `E[,]` expected is an array of arrays, as before:
 
 ```ghul
 let m: int[,] = [[1, 2, 3], [4, 5, 6]]
