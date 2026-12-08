@@ -1654,7 +1654,13 @@ namespace Syntax.Process.Printer is
                 write("]")
             else
                 _builder.begin_nest(4)
-                _emit_matrix_rows(matrix, elements, true)
+
+                if _is_tabular(matrix, elements) then
+                    _emit_aligned_rows(matrix, elements)
+                else
+                    _emit_matrix_rows(matrix, elements, true)
+                fi
+
                 _builder.end_nest()
                 write_line()
                 write("]")
@@ -1666,6 +1672,122 @@ namespace Syntax.Process.Printer is
                 write(": ")
                 emit_type_group(type_expression)
             fi
+        si
+
+        // Written one row to a line, with every element on one line: the
+        // shape whose columns can be lined up.
+        _is_tabular(matrix: Expressions.MATRIX, elements: Collections.List[Expressions.Expression]) -> bool is
+            let previous: Expressions.Expression? mut = null
+            let index mut = 0
+
+            for row in 0..matrix.row_lengths.count do
+                for column in 0..matrix.row_lengths[row] do
+                    let e = elements[index]
+
+                    if e.location.start_line != e.location.end_line then
+                        return false
+                    fi
+
+                    if previous? /\ (e.location.start_line > previous.location.end_line) != (column == 0) then
+                        return false
+                    fi
+
+                    previous = e
+                    index = index + 1
+                od
+            od
+
+            return true
+        si
+
+        // The longest element, in columns, whose matrix still has its
+        // columns lined up. A column of long expressions padded to its
+        // widest reads as gaps rather than as a grid.
+        MAX_ALIGNED_ELEMENT_WIDTH: int static => 16
+
+        // One row to a line, with each column right-justified to its widest
+        // element when every element is short, renders on one line, and the
+        // padded rows still fit the width; otherwise each row as written,
+        // single-spaced. Each element is captured once, in order, so its
+        // trivia is consumed once, then measured flat.
+        _emit_aligned_rows(matrix: Expressions.MATRIX, elements: Collections.List[Expressions.Expression]) is
+            let leads = Collections.LIST[DOC]()
+            let cells = Collections.LIST[DOC]()
+            let cell_widths = Collections.LIST[int]()
+            let column_widths = Collections.LIST[int]()
+            let aligned mut = true
+            let index mut = 0
+
+            for row in 0..matrix.row_lengths.count do
+                for column in 0..matrix.row_lengths[row] do
+                    let e = elements[index]
+
+                    _builder.begin_capture()
+
+                    if index > 0 then
+                        write(if column == 0 then ";" else "," fi)
+                    fi
+
+                    if column == 0 then
+                        write_line()
+                        flush_leading(e.location.start)
+                    else
+                        write(" ")
+                    fi
+
+                    leads.add(_builder.end_capture())
+
+                    _builder.begin_capture()
+                    _emit_row_element(e)
+                    let cell = _builder.end_capture()
+                    cells.add(cell)
+
+                    let text = DOC_RENDERER(1_000_000).render(cell)
+                    let width = text.length
+                    cell_widths.add(width)
+
+                    if
+                        width > MAX_ALIGNED_ELEMENT_WIDTH \/
+                        text.index_of('\n') >= 0 \/
+                        text.index_of(TERMINATOR_MARKER) >= 0
+                    then
+                        aligned = false
+                    fi
+
+                    if column == column_widths.count then
+                        column_widths.add(width)
+                    elif width > column_widths[column] then
+                        column_widths[column] = width
+                    fi
+
+                    index = index + 1
+                od
+            od
+
+            if aligned then
+                let row_width mut = 0
+
+                for width in column_widths do
+                    row_width = row_width + width + 2
+                od
+
+                aligned = _builder.current_indent() + row_width <= _width
+            fi
+
+            index = 0
+
+            for row in 0..matrix.row_lengths.count do
+                for column in 0..matrix.row_lengths[row] do
+                    _builder.emit(leads[index])
+
+                    if aligned /\ cell_widths[index] < column_widths[column] then
+                        write("".pad_left(column_widths[column] - cell_widths[index]))
+                    fi
+
+                    _builder.emit(cells[index])
+                    index = index + 1
+                od
+            od
         si
 
         _emit_matrix_rows(matrix: Expressions.MATRIX, elements: Collections.List[Expressions.Expression], broken: bool) is
