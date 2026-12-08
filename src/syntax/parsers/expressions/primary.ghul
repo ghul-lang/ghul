@@ -175,6 +175,70 @@ namespace Syntax.Parsers.Expressions is
             return null
         si
 
+        // The rows after the first of a matrix literal, `[1, 2; 3, 4]`: each
+        // `;` at the literal's own depth ends a row. Their elements are added
+        // to `elements` after the first row's, and the number written in
+        // each row is answered. A `;` just before the `]` ends the last row.
+        _parse_matrix_rows(context: CONTEXT, start: LOCATION, elements: Trees.Expressions.LIST) -> Collections.LIST[int] is
+            let lengths = Collections.LIST[int]([elements.expressions.count])
+            let row_start mut = start
+
+            while context.current.token == Lexical.TOKEN.SEMICOLON do
+                if !_continues_matrix(context, start) then
+                    break
+                fi
+
+                if lengths[lengths.count - 1] == 0 then
+                    context.error(row_start::context.location, "matrix-literal-empty-row", "empty row in matrix literal")
+                fi
+
+                row_start = context.location
+                context.next_token()
+
+                if context.current.token == Lexical.TOKEN.SQUARE_CLOSE then
+                    break
+                fi
+
+                if context.current.token == Lexical.TOKEN.SEMICOLON then
+                    lengths.add(0)
+
+                    continue
+                fi
+
+                let first = _list_parser.parse_element(context)
+
+                if !first? then
+                    break
+                fi
+
+                let row = _list_parser.parse_after(context, context.location, first)
+
+                for e in row.expressions do
+                    elements.expressions.add(e)
+                od
+
+                lengths.add(row.expressions.count)
+            od
+
+            return lengths
+        si
+
+        // Whether what follows the `;` current in a matrix literal opened at
+        // `start` continues it. A token on a later line, indented no further
+        // than the line the literal opened on, isn't a row of it: the `;`
+        // is then far more likely a statement's, after a `]` left out.
+        _continues_matrix(context: CONTEXT, start: LOCATION) -> bool is
+            let use diagnostics_snapshot = context.diagnostics_speculate_then_backtrack()
+            let use snapshot = context.tokenizer_speculate_then_backtrack()
+
+            context.next_token()
+
+            return
+                context.current.token == Lexical.TOKEN.SQUARE_CLOSE \/
+                !context.current.first_on_line \/
+                context.current.location.start_column > context.tokenizer.indent_of_line(start.start_line)
+        si
+
         // A comprehension written without its element: `{for i in xs}`,
         // `[for i in xs if p(i)]`. Entered with `for` current where the
         // element belongs. A loop is a valid element, so the text is read
@@ -474,6 +538,8 @@ namespace Syntax.Parsers.Expressions is
                     let first =
                         if context.current.token == Lexical.TOKEN.SQUARE_CLOSE then
                             null
+                        elif context.current.token == Lexical.TOKEN.SEMICOLON then
+                            null
                         else
                             _list_parser.parse_element(context)
                         fi
@@ -489,6 +555,13 @@ namespace Syntax.Parsers.Expressions is
                             Trees.Expressions.LIST(context.location, Collections.LIST[Trees.Expressions.Expression]())
                         fi
 
+                    let row_lengths =
+                        if context.current.token == Lexical.TOKEN.SEMICOLON then
+                            _parse_matrix_rows(context, start, elements)
+                        else
+                            null
+                        fi
+
                     let end mut = context.location
                     context.next_token(Lexical.TOKEN.SQUARE_CLOSE)
                     let type_expression: Trees.TypeExpressions.TypeExpression =
@@ -500,6 +573,10 @@ namespace Syntax.Parsers.Expressions is
                         else
                             Trees.TypeExpressions.INFER(start::end)
                         fi
+
+                    if let lengths = row_lengths then
+                        return Trees.Expressions.MATRIX(start::end, Trees.Expressions.SEQUENCE(start::end, elements, type_expression), lengths)
+                    fi
 
                     return Trees.Expressions.SEQUENCE(start::end, elements, type_expression)
                 si,

@@ -114,6 +114,71 @@ namespace Syntax.Process is
             return DUMMY(Semantic.Types.ERROR(), sequence.location)
         si
 
+        // The element type a `T[,]` expected of a matrix literal gives its
+        // elements, or null where `expected` isn't one.
+        matrix_element_of(expected: Type?) -> Type? is
+            if rank_of(expected) != 2 then
+                return null
+            fi
+
+            let unwrapped = expected!.optional_inner_type ?? expected
+
+            return unwrapped.arguments[0]
+        si
+
+        // The `ARRAY_2` a matrix literal builds, from `cells`, what its
+        // elements compiled to as one array, row by row. Its rows must all
+        // be the same length; the first that isn't is reported.
+        build_rows(matrix: Trees.Expressions.MATRIX, cells: Value?) -> Value is
+            let literal = cast SEQUENCE?(cells)
+            let lengths = matrix.row_lengths
+
+            if !literal? \/ lengths |> any(length => length == 0) then
+                return DUMMY(Semantic.Types.ERROR(), matrix.location)
+            fi
+
+            let columns = lengths[0]
+            let elements = matrix.cells.elements.expressions
+            let offset mut = 0
+
+            for row in 0..lengths.count do
+                let length = lengths[row]
+
+                if length != columns then
+                    _logger.error(
+                        elements[offset].location::elements[offset + length - 1].location,
+                        "matrix-literal-shape-mismatch", "row {row + 1} '{_describe([length], 1)}', where row 1 '{_describe([columns], 1)}'")
+
+                    return DUMMY(Semantic.Types.ERROR(), matrix.location)
+                fi
+
+                offset = offset + length
+            od
+
+            let element = literal.element_type
+
+            let array_class =
+                if let array_type = _innate_symbol_lookup.find_unspecialized_matrix_array_type(2) then
+                    cast Semantic.Symbols.Classy?(array_type.symbol?.root_unspecialized_symbol)
+                else
+                    null
+                fi
+
+            if array_class? then
+                let array_type = Semantic.Types.GENERIC(matrix.location, array_class, Collections.LIST[Type]([element]))
+
+                if let built = _construct_flat(matrix.location, element, array_type, Collections.LIST[Value](literal.values), Collections.LIST[int]([lengths.count, columns])) then
+                    return built
+                fi
+            fi
+
+            _logger.environment_error(
+                matrix.location,
+                "runtime-library-missing-declaration", "the runtime library does not declare Collections.ARRAY_2 with a constructor taking a sequence and its extents, which builds a matrix literal")
+
+            return DUMMY(Semantic.Types.ERROR(), matrix.location)
+        si
+
         // Where every row, and at rank 3 every plane, is written as a
         // literal: one array of all the elements, row by row, passed with
         // the extents to the constructor that takes a sequence and its
@@ -127,6 +192,13 @@ namespace Syntax.Process is
                 return null
             fi
 
+            return _construct_flat(sequence.location, element, array_type, elements, extents)
+        si
+
+        // The constructor call that builds `array_type` from `elements`, all
+        // of them row by row, and its `extents`; null where the runtime
+        // doesn't declare that constructor.
+        _construct_flat(location: Source.LOCATION, element: Type, array_type: Type, elements: Collections.LIST[Value], extents: Collections.LIST[int]) -> Value? is
             let iterable_trait = cast Semantic.Symbols.Classy?(_innate_symbol_lookup.get_unspecialized_iterable_type().symbol?.root_unspecialized_symbol)
 
             if !iterable_trait? then
@@ -134,9 +206,9 @@ namespace Syntax.Process is
             fi
 
             let int_type = _innate_symbol_lookup.get_int_type()
-            let parameters = Collections.LIST[Type?]([Semantic.Types.GENERIC(sequence.location, iterable_trait, Collections.LIST[Type]([element]))])
+            let parameters = Collections.LIST[Type?]([Semantic.Types.GENERIC(location, iterable_trait, Collections.LIST[Type]([element]))])
 
-            for _ in 0..rank do
+            for _ in 0..extents.count do
                 parameters.add(int_type)
             od
 
