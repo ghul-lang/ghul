@@ -821,6 +821,48 @@ namespace IR.LLVMTarget is
         // no values of.
         _declare(instance: FUNCTION_INSTANCE, name: string) -> FUNCTION? => _declare(instance, name, false)
 
+        // Says of each parameter and the result of `function`, the lowering
+        // of `instance`, that holds a reference what is known of any
+        // reference: it is aligned as every object is, and where it is not
+        // null as many bytes from it can be read as its static type's
+        // objects have. That lets LLVM read a field of it ahead of the code
+        // that reads the field, once it knows the reference is not null.
+        // Sizes are known once the objects are built, before any function is
+        // lowered.
+        _add_reference_attributes(objects: LLVM_OBJECTS, instance: FUNCTION_INSTANCE, function: FUNCTION) is
+            let definition = instance.definition
+            let parameters = function.parameters
+            let first mut = 0
+
+            if LLVM_TYPES.injected_receiver(definition)? then
+                first = 1
+            elif definition.is_emitted_with_receiver then
+                _add_reference_attributes(parameters[0].attributes, LLVM_OBJECTS.HEADER_SIZE)
+                first = 1
+            fi
+
+            for (i, argument) in definition.arguments |> Ghul.Pipes.index() do
+                if first + i < parameters.count then
+                    _add_reference_attributes(parameters[first + i].attributes, objects.reference_extent(instance.specialize(argument)))
+                fi
+            od
+
+            _add_reference_attributes(function.result_attributes, objects.reference_extent(instance.specialize(definition.return_type)))
+        si
+
+        _add_reference_attributes(attributes: LIST[LLVM.Attribute], extent: int?) is
+            if let bytes = extent then
+                for attribute in attributes do
+                    if let integer: LLVM.Attribute.INTEGER = attribute /\ integer.name =~ "dereferenceable_or_null" then
+                        return
+                    fi
+                od
+
+                attributes.add(LLVM.Attribute.ALIGN(LLVM_OBJECTS.OBJECT_ALIGNMENT))
+                attributes.add(LLVM.Attribute.INTEGER("dereferenceable_or_null", cast long(bytes)))
+            fi
+        si
+
         // `is_quiet` leaves a signature the target holds no values of unreported,
         // for a function declared only so a table can point at it.
         _declare(instance: FUNCTION_INSTANCE, name: string, is_quiet: bool) -> FUNCTION? is
@@ -880,6 +922,8 @@ namespace IR.LLVMTarget is
 
         _lower(module: MODULE, strings: LLVM_STRINGS, arrays: LLVM_ARRAYS, objects: LLVM_OBJECTS, instance: FUNCTION_INSTANCE, function: FUNCTION, callee: (FUNCTION_INSTANCE) -> FUNCTION?) is
             let definition = instance.definition
+
+            _add_reference_attributes(objects, instance, function)
 
             let lowering = LLVM_LOWERING(module, function, instance, instance.specialize(definition.return_type), callee, strings, arrays, objects)
 
