@@ -17,7 +17,7 @@ This is the compiler for the [ghūl programming language](https://ghul.dev). It 
 
 The compiler builds native executables, WebAssembly modules and .NET assemblies.
 
-- **Native** builds an executable for Linux on x64 or arm64. It is statically linked by default, with `ghul-llvm`, so it runs on any Linux machine of the same architecture; `"link-mode": "dynamic"` in the manifest's `llvm` section links it against the system's glibc and shared libraries instead. It is built with the `ghul` command from a `ghul-project.json` manifest, and needs no .NET SDK or C compiler. A native program can call C with `@extern`.
+- **Native** builds an executable for Linux on x64 or arm64. It is statically linked by default, with `ghul-llvm`, so it runs on any Linux machine of the same architecture; `"link-mode": "dynamic"` in the manifest's `llvm` section links it against the system's glibc and shared libraries instead. It is built with the `ghul` command from a `ghul-project.json` manifest. A native program can call C with `@extern`.
 - **WebAssembly** builds a WasmGC module and a JavaScript loader, which run under Node.js or in a browser that supports WasmGC. It is built with `ghul` from the same manifest, and one project can list both targets.
 - **.NET** builds standard .NET 10 assemblies and NuGet packages. It is built with the .NET SDK from a `.ghulproj` project file, and a ghūl program built for .NET can use any .NET library.
 
