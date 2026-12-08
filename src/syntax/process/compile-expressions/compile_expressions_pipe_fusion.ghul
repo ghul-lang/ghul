@@ -1156,20 +1156,20 @@ namespace Syntax.Process is
                 return
             fi
 
-            // A counted source has no source local; its own count, where
-            // it is known, is clamped at zero as a repeat's is.
+            // A counted source has no source local: the loop evaluates its
+            // arguments once, before the result is built, and the count
+            // is read from what that left, so a count of any form is
+            // evaluated just once.
             let count: IR.Values.Value? =
-                if let counted = plan.counted_source then
-                    if let known = counted.known_count() then
-                        IR.Values.INT_MAX_ZERO(known, _innate_symbol_lookup.get_int_type())
-                    else
-                        null
-                    fi
+                if let counted = fused.counted then
+                    counted.count
                 else
                     known_counts.count_of(plan.source, fused.source!.load(), plan.source.value!.type!, call.location)
                 fi
 
             if !count? then
+                _try_presize_from_run_time_count(fused, plan, call, consumer_kind)
+
                 return
             fi
 
@@ -1195,6 +1195,52 @@ namespace Syntax.Process is
 
                 fused.seed_init = IR.Values.NEW(list_type, ctor, capacity)
             fi
+        si
+
+        // Where the count is known only at run time, give a list result
+        // the capacity the runtime's `PIPE_FUSION.capacity_of` reads from
+        // the source local: the count a `KnownCount` source or a .NET
+        // collection holds, or zero. It is a capacity, not a count, so an
+        // array result is still built through its list and copied. Nothing
+        // changes against a runtime without `capacity_of`, or for a source
+        // that is or may be a value type, which would be boxed to ask.
+        _try_presize_from_run_time_count(
+            fused: IR.Values.FUSED_CONSUMER,
+            plan: PIPE_FUSION,
+            call: Trees.Expressions.CALL,
+            consumer_kind: string
+        ) is
+            let source = fused.source
+
+            if !source? \/ source.type.is_value_type \/ source.type.is_type_variable then
+                return
+            fi
+
+            let object_type = _innate_symbol_lookup.get_object_type()
+
+            let capacity_of = Semantic.KNOWN_MEMBERS.declared(
+                _innate_symbol_lookup.get_pipe_fusion_class(),
+                "capacity_of",
+                Semantic.KNOWN_SIGNATURE([cast Type?(object_type)], false))
+
+            if !capacity_of? then
+                return
+            fi
+
+            let list_type = fused.result_local_type ?? call.value!.type!
+            let ctor = _resolve_ctor_taking_int(list_type)
+
+            if !ctor? \/ !fused.seed_init? then
+                return
+            fi
+
+            let arguments = Collections.LIST[IR.Values.Value]()
+            arguments.add(source.load())
+
+            let capacity = Collections.LIST[IR.Values.Value]()
+            capacity.add(capacity_of.call(call.location, null, arguments, null, _function_caller))
+
+            fused.seed_init = IR.Values.NEW(list_type, ctor, capacity)
         si
 
         // Whether every stage passes each element through: map and index
