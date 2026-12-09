@@ -1151,6 +1151,7 @@ The compiler checks a `case` over a union value for exhaustiveness:
 
 - Missing variants give a `non-exhaustive-case` warning on a `case` statement. On a `case` expression they are an error, because the expression must produce a value.
 - `redundant-case-arm` reports an arm that matches nothing the earlier arms do not already match.
+- `redundant-case-alternative` reports one of an arm's several patterns that matches nothing the earlier arms and patterns do not already match (see [case](#case)).
 - `dead-case-else` reports an `else` arm that never runs, because the earlier arms cover every value.
 
 These checks also apply to a `case` over `bool`, `bool?`, an optional union `T?`, a closed class hierarchy, and an enum. The values of a closed class hierarchy are its subclasses in the same assembly, plus the root class when the root class is concrete, because a concrete root class can be constructed.
@@ -1871,6 +1872,28 @@ esac
 When a guard fails, control goes to the next arm, exactly as when the pattern does not match. An arm with a guard never counts towards exhaustiveness, because it can fail even when its pattern matches. So `non-exhaustive-case` still reports a variant that only guarded arms match.
 
 An arm narrows in the same way as `if let`. `when v: T` narrows the scrutinee to `T` inside the arm body. A test in a guard, such as a `?` presence test or an `isa`, also narrows inside the body. Narrowing in an arm is local to that arm. Nothing that an arm proves applies in another arm, or after the `case`.
+
+A pattern arm can list several patterns, separated by commas, and matches when any of them matches. The patterns are tried in order, and the body runs for the first one that matches:
+
+```ghul
+let edges = case s
+when _: SQUARE, _: TRIANGLE then "straight"
+when _: CIRCLE then "round"
+esac;
+
+let position = case point
+when (0, n) /\ n != 0, (n, 0) /\ n != 0 then "on an axis at {n}"
+when (0, 0) then "origin"
+else "elsewhere"
+esac;
+```
+
+- Every pattern in the arm declares the same variables, each with the same type in every pattern. `_` declares nothing, so discards can differ. A variable that one pattern declares and another does not is an error, and so is a variable with a different type in a later pattern.
+- A `/\` guard belongs to the pattern it follows, as each clause of an `if let` has its own guard. A pattern matches only when its guard also succeeds, and when it does not, the next pattern is tried, then the next arm. So `when a, b /\ g then` matches `a`, or `b` when `g` holds. A guard for the whole arm is written after each pattern.
+- An arm's patterns count towards exhaustiveness as separate arms would, so the first `case` above needs no `else`. A guarded pattern counts for nothing, but the arm's other patterns still count. A pattern that matches nothing the arms and patterns before it leave open gets the `redundant-case-alternative` warning.
+- Each pattern narrows the scrutinee in its own guard, as an arm does. The body sees only what every pattern proves: after `when _: SQUARE, _: TRIANGLE`, the scrutinee is not narrowed to either variant.
+- An arm's entries are all patterns or all values. A value listed among patterns, such as `when (0, _), 5 then`, is an error.
+- A list of tuple values is a list of patterns with literal leaves: `when (1, 2), (3, 4) then`.
 
 ### sequence patterns
 

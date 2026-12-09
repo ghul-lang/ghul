@@ -343,7 +343,7 @@ namespace Syntax.Process is
 
             let has_else mut = false
             for m in `case.matches do
-                if !m.expressions? /\ !m.pattern? then
+                if m.is_else then
                     has_else = true
                 fi
             od
@@ -425,82 +425,37 @@ namespace Syntax.Process is
                     fi
 
                     m.walk(self)
-                elif m.pattern? then
-                    // Pattern arm: enter the arm's scope, narrow the
-                    // case temp against the pattern's type (ascription
-                    // → isinst; option-shape value type → has_value),
-                    // branch to `next` on failure, then bind. Mirrors
-                    // `if let`'s presence-test + bind shape, applied
-                    // against the case's scrutinee TEMP instead of a
-                    // per-branch initializer TEMP.
+                elif let alternatives = m.alternatives then
+                    // Pattern arm: enter the arm's scope, then try each
+                    // alternative in turn. One that matches, guard and
+                    // all, goes on to the body; when none does, the arm
+                    // is left for the next.
                     self.pre(m)
 
-                    let pattern = m.pattern!
-                    let init_type: Semantic.Types.Type mut = `case.expression.value!.type!
-                    let arm_source: IR.Values.Value mut = scrutinee_load
+                    let declared = Collections.LIST[Semantic.Symbols.Symbol]()
 
-                    if
-                        !(_variable_left_state.get(pattern.left)?.is_spread ?? false) /\
-                        pattern.is_explicit_type /\
-                        pattern.type_expression.type?
-                    then
-                        let source_type = init_type
+                    for alternative in alternatives do
+                        _declare_pattern_locals(alternative.pattern, declared)
+                    od
 
-                        init_type = PATTERN_CHECKER.runtime_test_type(pattern.type_expression.type, init_type, _innate_symbol_lookup)
-
-                        if PATTERN_CHECKER.is_lifted_test(pattern.type_expression.type, source_type) then
-                            // A test against the optional of a plain value
-                            // type unboxes as well as testing.
-                            if !source_type.matches(init_type) then
-                                arm_source = _type_caster.cast_value(m.location, arm_source, init_type, true, false)
-                            fi
-                        else
-                            arm_source = IR.Values.CAST(init_type, arm_source, false)
-                        fi
-                    fi
-
-                    let arm_temp = TEMP(current_block, "case_let", arm_source)
-
-                    // An option-shape value type is one with both
-                    // `has_value` and `value` members. Requiring both
-                    // matters: a plain value type can legitimately have
-                    // a member named `value` — a tuple with an element
-                    // so named, for instance — and unwrapping through
-                    // it would bind the pattern against that element
-                    // instead of the whole value.
-                    let value_member: Semantic.Symbols.Symbol? mut = null
-                    let presence: IR.Values.Value? mut = null
-                    if init_type.is_value_type then
-                        let has_value_member = init_type.find_member("has_value")
-                        if has_value_member? then
-                            presence = has_value_member.load(LOCATION.internal, arm_temp.load(), _symbol_loader)
-                            value_member = init_type.find_member("value")
-                        fi
+                    if alternatives.count == 1 then
+                        _gen_case_alternative(`case, m, alternatives[0], scrutinee_load, arm)
                     else
-                        presence = arm_temp.load()
-                    fi
+                        let matched = _open_region(LABEL())
 
-                    if presence? then
-                        add(Values.BREAK(arm, BRANCH.Z, presence))
-                    fi
+                        for alternative in alternatives do
+                            let next = _open_region(LABEL())
 
-                    self.pre(pattern)
+                            _gen_case_alternative(`case, m, alternative, scrutinee_load, next)
 
-                    if value_member? then
-                        // Option-shape value type: bind from the
-                        // unwrapped `.value` member.
-                        gen_destructuring_initialize(
-                            pattern.left,
-                            value_member.load(LOCATION.internal, arm_temp.load(), _symbol_loader),
-                            arm
-                        )
-                    else
-                        gen_destructuring_initialize(pattern.left, arm_temp.load(), arm)
-                    fi
+                            add(Values.BREAK(matched))
 
-                    if m.guard? then
-                        m.guard.walk(self)
-                        add(Values.BREAK(arm, BRANCH.Z, m.guard!.value!))
+                            _close_structured(next)
+                        od
+
+                        add(Values.BREAK(arm))
+
+                        _close_structured(matched)
                     fi
 
                     self.visit(m)
@@ -577,6 +532,87 @@ namespace Syntax.Process is
             super.visit(`case)
 
             spiller.leave()
+        si
+
+        // Test one alternative of a pattern arm against the case's value
+        // and assign its locals: narrow the case temp against the
+        // pattern's type (ascription → isinst; option-shape value type →
+        // has_value), then bind, then test the alternative's guard.
+        // Every failure leaves `fail`. Mirrors `if let`'s presence-test
+        // + bind shape, applied against the case's scrutinee TEMP
+        // instead of a per-branch initializer TEMP.
+        _gen_case_alternative(
+            `case: Statements.CASE,
+            arm: Statements.CASE_MATCH,
+            alternative: Statements.CASE_ALTERNATIVE,
+            scrutinee_load: Values.Value,
+            fail: Values.Breakable
+        ) is
+            let pattern = alternative.pattern
+            let init_type: Semantic.Types.Type mut = `case.expression.value!.type!
+            let arm_source: IR.Values.Value mut = scrutinee_load
+
+            if
+                !(_variable_left_state.get(pattern.left)?.is_spread ?? false) /\
+                pattern.is_explicit_type /\
+                pattern.type_expression.type?
+            then
+                let source_type = init_type
+
+                init_type = PATTERN_CHECKER.runtime_test_type(pattern.type_expression.type, init_type, _innate_symbol_lookup)
+
+                if PATTERN_CHECKER.is_lifted_test(pattern.type_expression.type, source_type) then
+                    // A test against the optional of a plain value
+                    // type unboxes as well as testing.
+                    if !source_type.matches(init_type) then
+                        arm_source = _type_caster.cast_value(arm.location, arm_source, init_type, true, false)
+                    fi
+                else
+                    arm_source = IR.Values.CAST(init_type, arm_source, false)
+                fi
+            fi
+
+            let arm_temp = TEMP(current_block, "case_let", arm_source)
+
+            // An option-shape value type is one with both
+            // `has_value` and `value` members. Requiring both
+            // matters: a plain value type can legitimately have
+            // a member named `value` — a tuple with an element
+            // so named, for instance — and unwrapping through
+            // it would bind the pattern against that element
+            // instead of the whole value.
+            let value_member: Semantic.Symbols.Symbol? mut = null
+            let presence: IR.Values.Value? mut = null
+            if init_type.is_value_type then
+                let has_value_member = init_type.find_member("has_value")
+                if has_value_member? then
+                    presence = has_value_member.load(LOCATION.internal, arm_temp.load(), _symbol_loader)
+                    value_member = init_type.find_member("value")
+                fi
+            else
+                presence = arm_temp.load()
+            fi
+
+            if presence? then
+                add(Values.BREAK(fail, BRANCH.Z, presence))
+            fi
+
+            if value_member? then
+                // Option-shape value type: bind from the
+                // unwrapped `.value` member.
+                gen_destructuring_initialize(
+                    pattern.left,
+                    value_member.load(LOCATION.internal, arm_temp.load(), _symbol_loader),
+                    fail
+                )
+            else
+                gen_destructuring_initialize(pattern.left, arm_temp.load(), fail)
+            fi
+
+            if let guard = alternative.guard then
+                guard.walk(self)
+                add(Values.BREAK(fail, BRANCH.Z, guard.value!))
+            fi
         si
 
         // Emit a `when null` test against the case scrutinee: a presence

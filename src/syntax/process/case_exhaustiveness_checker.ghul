@@ -101,16 +101,13 @@ namespace Syntax.Process is
                     continue
                 fi
 
-                // An arm testing a variant at written type arguments, under
-                // union variance, matches only some of the variant's values,
-                // unless every value of that variant the scrutinee can hold
-                // is one at those arguments.
-                let arm_rows =
-                    if let pattern = arm.pattern /\ (has_failing_test(pattern.left) \/ (tests_written_arguments(pattern) /\ !covers_held_variant(scrutinee_type, pattern.type_expression?.type ?? scrutinee_type))) then
-                        null
-                    else
-                        _builder.build_rows(arm, domain)
-                    fi
+                if let alternatives = arm.alternatives then
+                    _add_alternatives(arm, alternatives, rows, domains, domain, scrutinee_type, covers_held_variant)
+
+                    continue
+                fi
+
+                let arm_rows = _builder.build_rows(arm, domain)
 
                 // An arm whose shape could not be modelled covers
                 // nothing as far as this check is concerned, and is
@@ -194,22 +191,92 @@ namespace Syntax.Process is
             fi
         si
 
+        // Add the rows of a pattern arm's alternatives. Each alternative
+        // covers what it would as an arm of its own, so one that is
+        // guarded or cannot be modelled adds nothing while the others
+        // still do. An alternative adding nothing to what the arms and
+        // alternatives before it cover is redundant; when every one of
+        // them is, the arm is reported instead.
+        _add_alternatives(
+            arm: Trees.Statements.CASE_MATCH,
+            alternatives: Collections.LIST[Trees.Statements.CASE_ALTERNATIVE],
+            rows: Collections.LIST[CASE_PATTERN[]],
+            domains: PATTERN_DOMAIN?[],
+            domain: PATTERN_DOMAIN,
+            scrutinee_type: Type,
+            covers_held_variant: (Type, Type) -> bool
+        ) is
+            let redundant = Collections.LIST[Trees.Statements.CASE_ALTERNATIVE]()
+
+            for alternative in alternatives do
+                let pattern = alternative.pattern
+
+                // An alternative testing a variant at written type
+                // arguments, under union variance, matches only some of
+                // the variant's values, unless every value of that
+                // variant the scrutinee can hold is one at those
+                // arguments.
+                if _has_failing_test(pattern.left) \/ (tests_written_arguments(pattern) /\ !covers_held_variant(scrutinee_type, pattern.type_expression?.type ?? scrutinee_type)) then
+                    continue
+                fi
+
+                let alternative_rows = _builder.build_alternative_rows(alternative, domain)
+
+                if !alternative_rows? then
+                    continue
+                fi
+
+                if !_adds_anything(rows, domains, alternative_rows) then
+                    redundant.add(alternative)
+                fi
+
+                for row in alternative_rows do
+                    rows.add(row)
+                od
+            od
+
+            if redundant.count == 0 then
+                return
+            fi
+
+            if redundant.count == alternatives.count then
+                _logger.warn(
+                    arm.location,
+                    "redundant-case-arm",
+                    "this arm is already covered by a preceding arm"
+                )
+
+                return
+            fi
+
+            for alternative in redundant do
+                _logger.warn(
+                    alternative.pattern.location,
+                    "redundant-case-alternative",
+                    "this alternative is already covered by a preceding pattern"
+                )
+            od
+        si
+
         // A scrutinee with no enumerable domain is covered only by an
         // arm that cannot fail to match.
         _check_open_domain(`case: Trees.Statements.CASE, scrutinee_type: Type) is
             for arm in `case.matches do
-                if arm.guard? then
-                    continue
-                fi
-
-                if !arm.expressions? /\ !arm.pattern? then
+                if arm.is_else then
                     return
                 fi
 
-                if let pattern = arm.pattern then
-                    if !pattern.is_explicit_type /\ !pattern.left.has_intrinsic_refutability /\ !_has_failing_test(pattern.left) then
-                        return
-                    fi
+                if let alternatives = arm.alternatives then
+                    for alternative in alternatives do
+                        let pattern = alternative.pattern
+
+                        if
+                            !alternative.guard? /\
+                            !pattern.is_explicit_type /\ !pattern.left.has_intrinsic_refutability /\ !_has_failing_test(pattern.left)
+                        then
+                            return
+                        fi
+                    od
                 fi
             od
 
@@ -302,7 +369,6 @@ namespace Syntax.Process is
             return isa Trees.TypeExpressions.GENERIC(written) /\ CONDITION_ANALYZER.tests_written_variant_arguments(pattern.type_expression?.type)
         si
 
-        _is_else_arm(arm: Trees.Statements.CASE_MATCH) -> bool static =>
-            !arm.expressions? /\ !arm.pattern?
+        _is_else_arm(arm: Trees.Statements.CASE_MATCH) -> bool static => arm.is_else
     si
 si
