@@ -240,8 +240,7 @@ namespace Syntax.Parsers.Statements is
                     do
                         let match_start = context.location
                         let match_expressions: Trees.Expressions.LIST? mut = null
-                        let match_pattern: Trees.Variables.VARIABLE? mut = null
-                        let match_guard: Trees.Expressions.Expression? mut = null
+                        let match_alternatives: Collections.LIST[Trees.Statements.CASE_ALTERNATIVE]? mut = null
                         let is_malformed_pattern mut = false
                         if context.current.token == Lexical.TOKEN.WHEN then
                             context.next_token(Lexical.TOKEN.WHEN)
@@ -249,46 +248,23 @@ namespace Syntax.Parsers.Statements is
                             let classification = classify_when_arm(context)
 
                             if classification.is_pattern then
-                                let parsed = _parse_pattern(context)
+                                let alternatives = _parse_alternatives(context)
 
-                                if parsed? then
-                                    parsed.mark_refutable()
-                                    match_pattern = parsed
+                                if alternatives.count == 0 then
+                                    is_malformed_pattern = true
+                                    saw_malformed_pattern = true
                                 fi
 
-                                if is_guard_operator(context) then
-                                    context.next_token()
-                                    match_guard = expression_parser.parse(context)
-                                fi
+                                match_alternatives = alternatives
                             elif classification.error_message? then
-                                context.error(classification.error_location!, "invalid-destructure-pattern", classification.error_message!)
+                                context.error(classification.error_location!, classification.error_slug, classification.error_message!)
 
                                 is_malformed_pattern = true
                                 saw_malformed_pattern = true
 
-                                // classify_when_arm only speculated, so parse
-                                // the pattern for real before recovering the
-                                // offending shape.
-                                _parse_pattern(context)
-
-                                if is_guard_operator(context) then
-                                    context.next_token()
-                                    expression_parser.parse(context)
-                                fi
-
-                                if context.current_token == Lexical.TOKEN.PAREN_OPEN then
-                                    expression_parser.parse(context)
-                                else
-                                    while context.current_token == Lexical.TOKEN.COMMA do
-                                        context.next_token()
-                                        _parse_pattern(context)
-
-                                        if is_guard_operator(context) then
-                                            context.next_token()
-                                            expression_parser.parse(context)
-                                        fi
-                                    od
-                                fi
+                                // classify_when_arm only speculated, so the
+                                // arm's tokens are still to be consumed.
+                                _skip_to_then(context)
                             else
                                 match_expressions = _parse_when_values(context)
 
@@ -309,7 +285,7 @@ namespace Syntax.Parsers.Statements is
                             context.next_token(Lexical.TOKEN.ELSE)
                         fi
                         let match_statements = statement_list_parser.parse(context)!
-                        let match = Trees.Statements.CASE_MATCH(match_start::match_statements.location, match_expressions, match_pattern, match_guard, match_statements)
+                        let match = Trees.Statements.CASE_MATCH(match_start::match_statements.location, match_expressions, match_alternatives, match_statements)
 
                         if is_malformed_pattern then
                             match.poison()
@@ -682,22 +658,6 @@ namespace Syntax.Parsers.Statements is
             yrt
         si
 
-        // Disambiguate a `when` arm's pattern from a value-equality
-        // expression list. Speculatively parse a variable (and, if
-        // present, its guard); treat it as a pattern only if it carries
-        // actual pattern shape — an ascription (`v: T`, `_: T`, or
-        // per-element-ascribed destructure) or a destructure (`(a, b)`).
-        // A bare identifier without ascription is an expression
-        // (equality test against the resolved constant), not a binding
-        // — bindings always carry shape information.
-        //
-        // Also flags two pattern-shaped forms that parse just far enough
-        // to look like a pattern before diverging from `then`: a
-        // constructor-argument group after the ascribed type (`when _:
-        // T(args) then`) and a comma-separated list of binding patterns
-        // in one arm. Neither is grammatical, and both would otherwise
-        // reach a later pass half-built, so each is reported here as the
-        // syntax error it is and its arm skipped.
         // The values of a `when` arm. Each may carry the `~` match
         // marker, which a whole-arm value already matches without, so it
         // is accepted and dropped: `when ~(0.0..1.0)` and
@@ -713,46 +673,122 @@ namespace Syntax.Parsers.Statements is
             yrt
         si
 
-        classify_when_arm(context: CONTEXT) -> (is_pattern: bool, error_message: string?, error_location: Source.LOCATION?) is
+        // The comma-separated patterns of a `when` arm, each with the
+        // `/\ guard` that follows it, if any.
+        _parse_alternatives(context: CONTEXT) -> Collections.LIST[Trees.Statements.CASE_ALTERNATIVE] is
+            let alternatives = Collections.LIST[Trees.Statements.CASE_ALTERNATIVE]()
+
+            do
+                let parsed = _parse_pattern(context)
+                let guard: Trees.Expressions.Expression? mut = null
+
+                if is_guard_operator(context) then
+                    context.next_token()
+                    guard = expression_parser.parse(context)
+                fi
+
+                if parsed? then
+                    parsed.mark_refutable()
+                    alternatives.add(Trees.Statements.CASE_ALTERNATIVE(parsed, guard))
+                fi
+
+                if context.current_token != Lexical.TOKEN.COMMA then
+                    break
+                fi
+
+                context.next_token()
+            od
+
+            return alternatives
+        si
+
+        // Recovery from a malformed `when` arm: consume its tokens up to
+        // the `then`, stopping short of the next arm or the `esac`
+        // should the `then` be missing.
+        _skip_to_then(context: CONTEXT) is
+            while
+                context.current_token != Lexical.TOKEN.THEN /\
+                context.current_token != Lexical.TOKEN.WHEN /\
+                context.current_token != Lexical.TOKEN.ELSE /\
+                context.current_token != Lexical.TOKEN.ESAC /\
+                context.current_token != Lexical.TOKEN.END_OF_INPUT
+            do
+                context.next_token()
+            od
+        si
+
+        // Whether a speculatively parsed `when` entry has the shape of a
+        // pattern: an ascription (`v: T`, `_: T`, or per-element-ascribed
+        // destructure) or a destructure (`(a, b)`). A bare identifier
+        // without ascription is an expression (an equality test against
+        // the resolved constant), not a binding: bindings always carry
+        // shape information.
+        _has_pattern_shape(probe: Trees.Variables.VARIABLE) -> bool static =>
+            probe.is_explicit_type \/ !probe.left.is_simple_name
+
+        // Disambiguate a `when` arm's patterns from a value-equality
+        // expression list. Speculatively parse the first entry (and, if
+        // present, its guard); the arm is a pattern arm only if that
+        // entry has the shape of a pattern, and then every entry after
+        // a comma has to be a pattern too.
+        //
+        // Also flags the pattern-shaped forms that parse just far enough
+        // to look like a pattern before diverging from `then`: a
+        // constructor-argument group after the ascribed type (`when _:
+        // T(args) then`), and a value listed among patterns. Neither is
+        // grammatical, and both would otherwise reach a later pass
+        // half-built, so each is reported here and its arm skipped.
+        classify_when_arm(context: CONTEXT) -> (is_pattern: bool, error_slug: string, error_message: string?, error_location: Source.LOCATION?) is
             use context.diagnostics_speculate_then_backtrack()
             use context.tokenizer_speculate_then_backtrack()
 
             let probe = _parse_pattern(context)
 
-            if !probe? then
-                return (false, null, null)
+            if !probe? \/ !_has_pattern_shape(probe) then
+                return (false, "", null, null)
             fi
 
-            if is_guard_operator(context) then
+            do
+                if is_guard_operator(context) then
+                    context.next_token()
+                    expression_parser.parse(context)
+                fi
+
+                if context.current_token != Lexical.TOKEN.COMMA then
+                    break
+                fi
+
                 context.next_token()
-                expression_parser.parse(context)
-            fi
 
-            let has_pattern_shape = probe.is_explicit_type \/ !probe.left.is_simple_name
-
-            if context.current_token == Lexical.TOKEN.THEN then
-                return (has_pattern_shape, null, null)
-            fi
-
-            if has_pattern_shape then
                 // Captured before the speculation unwinds, so the caller
-                // can report at the offending token rather than at the
-                // arm's leading pattern-variable token.
-                let offending_location = context.location
+                // reports at the entry rather than at the arm's start.
+                let entry_location = context.location
+                let alternative = _parse_pattern(context)
 
-                if
-                    context.current_token == Lexical.TOKEN.PAREN_OPEN \/
-                    context.current_token == Lexical.TOKEN.COMMA
-                then
+                if !alternative? \/ !_has_pattern_shape(alternative) then
                     return (
                         false,
-                        "syntax error: expected {Lexical.TOKEN_NAMES.quoted(Lexical.TOKEN.THEN)} but found {context.current_token_name}",
-                        offending_location
+                        "when-arm-mixes-patterns-and-values",
+                        "cannot mix patterns and values in one {Lexical.TOKEN_NAMES.quoted(Lexical.TOKEN.WHEN)} arm",
+                        entry_location
                     )
                 fi
+            od
+
+            if context.current_token == Lexical.TOKEN.THEN then
+                return (true, "", null, null)
             fi
 
-            return (false, null, null)
+            if context.current_token == Lexical.TOKEN.PAREN_OPEN then
+                return (
+                    false,
+                    "invalid-destructure-pattern",
+                    "syntax error: expected {Lexical.TOKEN_NAMES.quoted(Lexical.TOKEN.THEN)} but found {context.current_token_name}",
+                    context.location
+                )
+            fi
+
+            return (false, "", null, null)
         si
 
         parse_let_binding(context: CONTEXT, kind: string) -> Trees.Statements.REFUTABLE_BINDING? is

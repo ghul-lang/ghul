@@ -227,8 +227,91 @@ namespace Syntax.Process is
 
         pre(case_match: Statements.CASE_MATCH) -> bool is
             create_and_enter_block_scope(case_match)
+
+            if let alternatives = case_match.alternatives /\ alternatives.count > 1 then
+                _declare_case_alternatives(alternatives)
+                case_match.statements.walk(self)
+
+                return true
+            fi
+
             return false
         si
+
+        // The first alternative declares the arm's locals. Each later one
+        // assigns the same locals rather than declaring its own, so it
+        // must name exactly the same ones: a name another alternative
+        // lacks is reported, and still declared, so that it cannot
+        // resolve to a variable outside the arm.
+        _declare_case_alternatives(alternatives: Collections.LIST[Statements.CASE_ALTERNATIVE]) is
+            let first = alternatives[0]
+
+            first.pattern.walk(self)
+
+            if let first.guard? then
+                guard.walk(self)
+            fi
+
+            // A list as well as a set, so the names missing from an
+            // alternative are reported in the order they were written.
+            let declared = Collections.LIST[string]()
+            let declared_set = Collections.SET[string]()
+            let extras = Collections.SET[string]()
+
+            for name in first.pattern.names do
+                if !_is_discard_name(name.name) then
+                    declared.add(name.name)
+                    declared_set.add(name.name)
+                fi
+            od
+
+            for i in 1..alternatives.count do
+                let alternative = alternatives[i]
+                let pattern = alternative.pattern
+
+                pattern.left.walk(self)
+                pattern.type_expression.walk(self)
+
+                let seen = Collections.SET[string]()
+
+                for name in pattern.names do
+                    if _is_discard_name(name.name) then
+                        if name.name =~ "_" then
+                            name.name = next_discard_name()
+                        fi
+
+                        current_declaration_context.declare_variable(name.location, name.name, false, _symbol_definition_listener).mark_synthesized()
+                    elif !declared_set.contains(name.name) then
+                        _logger.error(name.location, "alternative-names-differ", "'{name.name}' is not declared by every alternative")
+
+                        if !extras.contains(name.name) then
+                            extras.add(name.name)
+                            current_declaration_context.declare_variable(name.location, name.name, false, _symbol_definition_listener)
+                        fi
+                    elif seen.contains(name.name) then
+                        // Reports the redefinition, as in a single pattern.
+                        current_declaration_context.declare_variable(name.location, name.name, false, _symbol_definition_listener)
+                    fi
+
+                    seen.add(name.name)
+                od
+
+                for name in declared do
+                    if !seen.contains(name) then
+                        _logger.error(pattern.location, "alternative-names-differ", "'{name}' is not declared by every alternative")
+                    fi
+                od
+
+                if let alternative.guard? then
+                    guard.walk(self)
+                fi
+            od
+        si
+
+        // A discard, before or after declare-members gives it a name of
+        // its own: a repeated walk sees the given name.
+        _is_discard_name(name: string) -> bool static =>
+            name =~ "_" \/ name.starts_with("$discard_")
 
         visit(case_match: Statements.CASE_MATCH) is
             leave_scope(case_match)

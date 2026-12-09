@@ -985,7 +985,7 @@ namespace Syntax.Process is
         si
 
         pre_case_match(arm: Trees.Statements.CASE_MATCH) -> bool is
-            let pattern = arm.pattern
+            let alternatives = arm.alternatives
 
             // Expression-list arm (`when expr, ...`): walk each label,
             // build its value-equality test against the once-spilled
@@ -996,7 +996,7 @@ namespace Syntax.Process is
             // or a presence test. Doing this here keeps the operator
             // resolution - and any overload-resolution failure - in the
             // compile-expressions pass.
-            if !pattern? then
+            if !alternatives? then
                 // An expression-list arm narrows nothing, but its body
                 // still walks from the shared entry environment and still
                 // has to contribute its exit to the join — a kill inside
@@ -1083,6 +1083,83 @@ namespace Syntax.Process is
                 scrutinee_type = _case_scrutinee_stack[_case_scrutinee_stack.count - 1]
             fi
 
+            if alternatives.count == 1 then
+                _walk_case_alternative(arm, alternatives[0], scrutinee_type)
+            else
+                // Each alternative is walked from the case's entry, as an
+                // arm is, and the body from the join of where they leave
+                // the flow: any one of them can be the one that matched.
+                let first_types = Collections.LIST[(Trees.Identifiers.Identifier, Semantic.Symbols.Symbol, Type?)]()
+                let after mut = NARROW_ENV.bottom()
+
+                for i in 0..alternatives.count do
+                    let alternative = alternatives[i]
+
+                    _walk_case_alternative(arm, alternative, scrutinee_type)
+
+                    if i == 0 then
+                        for name in alternative.pattern.names do
+                            if let symbol = _visitor.find(name) /\ isa Semantic.Types.SettableTyped(symbol) then
+                                first_types.add((name, symbol, symbol.type))
+                            fi
+                        od
+                    else
+                        _check_alternative_types(alternative, first_types)
+                    fi
+
+                    after = NARROW_ENV.join(after, _flow.current_env)
+                od
+
+                _flow.set_env(after)
+            fi
+
+            arm.statements.walk(_visitor)
+
+            _record_case_arm_exit(false)
+
+            return true
+        si
+
+        // A later alternative assigns the locals the first declared, so
+        // each name has to have the type there that it has in the first.
+        // The first alternative's type stands, whichever alternative was
+        // walked last.
+        _check_alternative_types(
+            alternative: Trees.Statements.CASE_ALTERNATIVE,
+            first_types: Collections.LIST[(Trees.Identifiers.Identifier, Semantic.Symbols.Symbol, Type?)]
+        ) is
+            for name in alternative.pattern.names do
+                for (first_name, symbol, first_type) in first_types do
+                    if symbol == _visitor.find(name) then
+                        let here = symbol.type
+
+                        if first_type? /\ here? /\ first_type != here then
+                            if !first_type.is_settled \/ !here.is_settled then
+                                Semantic.OBLIGATIONS.defer("case-alternative", if first_type.is_settled then here else first_type fi, name.location)
+                            elif
+                                !first_type.is_error /\ !here.is_error /\
+                                here.compare(first_type) != Semantic.Types.MATCH.SAME
+                            then
+                                _logger.error(name.location, "alternative-type-mismatch", "'{first_name.name}' has type '{here}' here but '{first_type}' in the first alternative")
+                            fi
+
+                            (cast Semantic.Types.SettableTyped(symbol)).set_type(first_type)
+                        fi
+                    fi
+                od
+            od
+        si
+
+        // Walk one alternative of a pattern arm: its pattern, then its
+        // guard, leaving the flow where a match of that alternative
+        // leaves it.
+        _walk_case_alternative(
+            arm: Trees.Statements.CASE_MATCH,
+            alternative: Trees.Statements.CASE_ALTERNATIVE,
+            scrutinee_type: Type?
+        ) is
+            let pattern = alternative.pattern
+
             // Controlled walk of the pattern. The standard
             // `pre(VARIABLE)` flow expects an `=` initializer to thread
             // through into `left.right_value`; case arms don't have
@@ -1143,9 +1220,8 @@ namespace Syntax.Process is
                 left_state.variable_location = arm.location
             fi
 
-            // The pattern is non-null from here (the expression-list
-            // arm left above); captured before the try below, whose
-            // finally the pattern's narrowing does not survive.
+            // Captured before the try below, whose finally the
+            // pattern's narrowing does not survive.
             let pattern_left = pattern.left
 
             // A lazy sequence group in the pattern shares the case's
@@ -1212,13 +1288,13 @@ namespace Syntax.Process is
                 fi
             fi
 
-            // Per-arm guard — walked after the pattern's names are in
-            // scope, so identifiers the pattern bound resolve inside it.
-            // Run the guard through the condition analyzer and apply its
-            // then-environment to the arm body, mirroring an `if let`
+            // The alternative's guard — walked after the pattern's names
+            // are in scope, so identifiers the pattern bound resolve inside
+            // it. Run the guard through the condition analyzer and apply
+            // its then-environment to the arm body, mirroring an `if let`
             // guard (see _check_refutable_binding_clause): a presence or
             // `isa` test in the guard narrows within the body.
-            if let guard = arm.guard then
+            if let guard = alternative.guard then
                 guard.walk(_visitor)
 
                 let facts = _condition_analyzer.analyze_condition(guard, _flow.current_env)
@@ -1231,12 +1307,6 @@ namespace Syntax.Process is
 
                 _flow.set_env(facts.then_env)
             fi
-
-            arm.statements.walk(_visitor)
-
-            _record_case_arm_exit(false)
-
-            return true
         si
 
         visit_case_match(arm: Trees.Statements.CASE_MATCH) is
