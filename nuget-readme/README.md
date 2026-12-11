@@ -17,15 +17,15 @@ This package contains the [ghūl programming language](https://ghul.dev) [compil
 
 The compiler builds for three targets: .NET 10, WebAssembly and native executables through LLVM.
 
-- **.NET** builds standard assemblies and NuGet packages. The compiler is driven by MSBuild from a `.ghulproj` project file, and needs the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0), which provides both the runtime the compiler tool runs on and the reference assemblies your projects build against. A ghūl program can use any .NET library. This is the best target for a real project today.
-- **WebAssembly** builds a WasmGC module and a JavaScript loader. It runs under Node.js, or in a browser that supports WasmGC. It is built with the `ghul` command-line tool from the [ghul-cli](https://github.com/ghul-lang/ghul-cli) repository, from a `ghul-project.json` manifest, and needs no .NET SDK to build or run on Linux x64 and arm64.
-- **Native** builds a statically linked executable for Linux on x64 or arm64, linked with `ghul-llvm`. It is built with `ghul` and needs no .NET SDK or C compiler.
+- **.NET** builds standard assemblies and NuGet packages. The compiler is driven by MSBuild from a `.ghulproj` project file, and needs the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0), which provides both the runtime the compiler tool runs on and the reference assemblies your projects build against. A ghūl program can use any .NET library.
+- **WebAssembly** builds a WasmGC module and a JavaScript loader. It runs under Node.js, or in a browser that supports WasmGC. You build it from a `ghul-project.json` manifest with the `ghul` command-line tool from the [ghul-cli](https://github.com/ghul-lang/ghul-cli) repository. On Linux x64 and arm64, it doesn't need the .NET SDK to build or run.
+- **Native** builds a statically linked executable for Linux on x64 or arm64, linked with `ghul-llvm`. You build it with `ghul`, and it doesn't need the .NET SDK or a C compiler.
 
 The WebAssembly and native targets use ghūl's own library, [ghul-runtime](https://github.com/ghul-lang/ghul-runtime), in place of the .NET libraries. The compiler builds itself with it, and most of the Rosetta Code solutions run on it. See [WebAssembly](https://ghul.dev/webassembly.html) and [native executables](https://ghul.dev/native.html) for what each target compiles, and [the runtime library](https://ghul.dev/runtime-library.html) for what the library declares.
 
 ## Prerequisites
 
-For the .NET target, the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). For the other two, only the `ghul` command, which installs as a native executable on Linux x64 and arm64 and as a .NET tool anywhere else, and Node.js to run WebAssembly programs (`ghul install node` fetches one).
+For the .NET target, you need the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). For the other two, you need only the `ghul` command, which installs as a native executable on Linux x64 and arm64 and as a .NET tool anywhere else, and Node.js to run WebAssembly programs (`ghul install node` fetches one).
 
 ## Getting the compiler
 
@@ -33,7 +33,7 @@ There are a few different ways to get the compiler - you might not need to use t
 
 ### Use a ghūl .NET project template
 
-If you initialize your project using one of the [ghūl .NET project templates](https://www.nuget.org/packages/ghul.templates/), the template will add the compiler to your project folder as a local .NET tool - just run `dotnet tool restore` to restore it. 
+If you initialize your project using one of the [ghūl .NET project templates](https://www.nuget.org/packages/ghul.templates/), the template will add the compiler to your project folder as a local .NET tool - run `dotnet tool restore` to restore it. 
 
 ### Clone the ghūl GitHub repository template
 
@@ -47,7 +47,7 @@ If none of the above options suits, you can manually install the compiler from t
 
 ### Project file
 
-The compiler expects to be driven by MSBuild using a `.ghulproj` project file.
+MSBuild drives the compiler from a `.ghulproj` project file.
 See the [ghūl test](https://github.com/ghul-lang/ghul-test) project for
 a real-world example, or use one of the project templates to get started.
 
@@ -105,7 +105,7 @@ dotnet tool install ghul.compiler # install the latest release of the compiler l
 dotnet ghul-compiler # run the compiler
 ```
 
-A local tool install means you get a predictable compiler version on every build, provided you check in the tool manifest. It also means you can easily use different versions of the compiler for different projects on the same machine. 
+A local tool install means you get a predictable compiler version on every build, provided you check in the tool manifest. It also means you can use different versions of the compiler for different projects on the same machine. 
 
 ### Global tool install
 
@@ -120,7 +120,7 @@ ghul-compiler # run the compiler
 
 ## Gotchas
 
-The ghūl language is sufficiently expressive and the compiler is stable enough for the compiler itself to be written in ghūl. Like any compiler it has [bugs](https://github.com/ghul-lang/ghul/issues?q=is%3Aissue+is%3Aopen+label%3Abug) - issue reports are welcome.
+Like any compiler, the ghūl compiler has [bugs](https://github.com/ghul-lang/ghul/issues?q=is%3Aissue+is%3Aopen+label%3Abug) - issue reports are welcome.
 
 ## Contributing
 
