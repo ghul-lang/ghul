@@ -132,7 +132,7 @@ cd ghul
 build/native-gate.sh
 ```
 
-`build/native-gate.sh` fetches the released native compiler, `ghul-llvm` and `ghul-test`, and clones the newest releases of ghul-runtime and ghul-testing into `libraries/` unless it finds them beside the repository. Then it builds the compiler from this source in two stages, as CI does, installs the result in `hosts/llvm/ghul`, builds the compiler for WebAssembly with it, and runs the test suites that CI runs on llvm and WebAssembly, which `--help` lists. `--stage-1` builds one stage, which is enough for a change to tests only. The suites that only run on .NET run in CI.
+`build/native-gate.sh` fetches the released native compiler, `ghul-llvm` and `ghul-test`, and clones the newest releases of ghul-runtime and ghul-testing into `libraries/` unless it finds them beside the repository. Then it builds the compiler from this source in two stages, as CI does, installs the result in `hosts/llvm/ghul`, builds the compiler for WebAssembly with it, and runs the test suites that CI runs on llvm and WebAssembly. `--help` lists these suites. `--stage-1` builds one stage, which is enough for a change to tests only. The suites that only run on .NET run in CI.
 
 To build the compiler once without testing it, run `ghul build` from the repository root, which builds `ghul-project.json` into `out/llvm/ghul`. Visual Studio Code analyses the source from the same manifest with the native compiler, which this repository's settings select.
 
