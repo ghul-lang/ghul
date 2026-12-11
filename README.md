@@ -17,17 +17,17 @@ This is the compiler for the [ghūl programming language](https://ghul.dev). It 
 
 The compiler builds native executables, WebAssembly modules and .NET assemblies.
 
-- **Native** builds an executable for Linux on x64 or arm64. It is statically linked by default, with `ghul-llvm`, so it runs on any Linux machine of the same architecture; `"link-mode": "dynamic"` in the manifest's `llvm` section links it against the system's glibc and shared libraries instead. It is built with the `ghul` command from a `ghul-project.json` manifest. A native program can call C with `@extern`.
-- **WebAssembly** builds a WasmGC module and a JavaScript loader, which run under Node.js or in a browser that supports WasmGC. It is built with `ghul` from the same manifest, and one project can list both targets.
-- **.NET** builds standard .NET 10 assemblies and NuGet packages. It is built with the .NET SDK from a `.ghulproj` project file, and a ghūl program built for .NET can use any .NET library.
+- **Native** builds an executable for Linux on x64 or arm64. It is statically linked by default, with `ghul-llvm`, so it runs on any Linux machine of the same architecture; to link it against the system's glibc and shared libraries instead, set `"link-mode": "dynamic"` in the manifest's `llvm` section. You build it with the `ghul` command from a `ghul-project.json` manifest.
+- **WebAssembly** builds a WasmGC module and a JavaScript loader, which run under Node.js or in a browser that supports WasmGC. You build it with `ghul` from the same manifest, and one project can list both targets.
+- **.NET** builds standard .NET 10 assemblies and NuGet packages. You build it with the .NET SDK from a `.ghulproj` project file, and a ghūl program built for .NET can use any .NET library.
 
 The native and WebAssembly targets use ghūl's own library, [ghul-runtime](https://github.com/ghul-lang/ghul-runtime), in place of the .NET libraries. The compiler builds itself with it, and most of the Rosetta Code solutions run on it. See [native executables](https://ghul.dev/native.html) and [WebAssembly](https://ghul.dev/webassembly.html) for what each target compiles, and [the runtime library](https://ghul.dev/runtime-library.html) for what the library declares.
 
 ## Prerequisites
 
-On Linux, x64 or arm64, only the `ghul` command, installed as [below](#with-the-ghul-command). The first build fetches the compiler and ghūl's libraries, `ghul-llvm` for a native build, and a Node.js to run a WebAssembly program if the machine has none. On x64, native executables need an x86-64-v3 processor (AVX2 and BMI2, from about 2013 on).
+On Linux, x64 or arm64, you need only the `ghul` command, installed as [below](#with-the-ghul-command). The first build fetches the compiler and ghūl's libraries, `ghul-llvm` for a native build, and a Node.js to run a WebAssembly program if the machine doesn't have one. On x64, native executables need an x86-64-v3 processor (AVX2 and BMI2, from about 2013 on).
 
-For the .NET target, and for `ghul` on macOS and Windows, the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). The native target is released for Linux only, so macOS and Windows build for WebAssembly and .NET.
+For the .NET target, and for `ghul` on macOS and Windows, you need the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). The native target is released for Linux only, so on macOS and Windows you can build for WebAssembly and .NET.
 
 ## Getting the compiler
 
@@ -44,11 +44,11 @@ ghul run
 
 `ghul` installs and updates its own compiler: the first build fetches it into `~/.cache/ghul-cli`, and `ghul update` brings `ghul`, the compiler and the rest of its tools up to their newest releases. On Linux x64 and arm64, `ghul new` makes a project that lists the native target first and WebAssembly second, so `ghul run` builds and runs a native executable, and `ghul run --target wasm` runs the same program under Node.js.
 
-Where `ghul` has no native build, on macOS and Windows, it installs as a .NET tool instead: `dotnet tool install -g ghul.cli`.
+On macOS and Windows, `ghul` doesn't have a native build, so install it as a .NET tool instead: `dotnet tool install -g ghul.cli`.
 
 ### For a .NET SDK project
 
-A project built with the .NET SDK gets the compiler as a local .NET tool, [`ghul.compiler`](https://www.nuget.org/packages/ghul.compiler/), pinned in the project's tool manifest, and `dotnet tool restore` fetches it. There are three ways to start one:
+A project built with the .NET SDK uses the compiler as a local .NET tool, [`ghul.compiler`](https://www.nuget.org/packages/ghul.compiler/), pinned in the project's tool manifest, and `dotnet tool restore` fetches it. There are three ways to start one:
 
 - From a [project template](https://www.nuget.org/packages/ghul.templates/): `dotnet new install ghul.templates`, then `dotnet new ghul-console` or `dotnet new ghul-classlib`. A template pins the compiler release it was published with, and `dotnet tool update --local ghul.compiler` brings it up to the newest.
 - From the [ghūl repository template](https://github.com/ghul-lang/ghul-repository-template), by creating a new GitHub repository from it.
@@ -85,9 +85,9 @@ ghul test           # build the tests and run every @test() method
 ghul build --debug  # build with debug information into out/llvm-debug/
 ```
 
-A build is for the first target the manifest lists that the machine can build, and `--target llvm` or `--target wasm` names one. `ghul build` leaves an ordinary executable that can be copied to another Linux machine of the same architecture and run there. A WebAssembly build goes into `out/wasm/`, and needs Node.js 22.19 or later on the 22 line, 24.15 or later on the 24 line, or 25 or later, or a browser that supports WasmGC, to run.
+`ghul` builds for the first target in the manifest that the machine can build, and `--target llvm` or `--target wasm` picks one. `ghul build` leaves an ordinary executable that you can copy to another Linux machine of the same architecture and run there. A WebAssembly build goes into `out/wasm/`. To run it, you need Node.js 22.19 or later on the 22 line, 24.15 or later on the 24 line, or 25 or later, or a browser that supports WasmGC.
 
-`ghul` also runs a single `.ghul` file with no project, as `ghul hello.ghul`, and `ghul repl` starts an interactive session. See [the ghul command](https://ghul.dev/ghul-command.html) for the manifest and the rest of the commands.
+`ghul` also runs a single `.ghul` file without a project, as `ghul hello.ghul`, and `ghul repl` starts an interactive session. See [the ghul command](https://ghul.dev/ghul-command.html) for the manifest and the rest of the commands.
 
 ### With the .NET SDK
 
@@ -120,11 +120,11 @@ For a short ghūl programming language tutorial and reference, see [GHUL.md](./G
 
 ## Gotchas
 
-The ghūl language is sufficiently expressive and the compiler is stable enough for the compiler itself to be written in ghūl. Like any compiler it has [bugs](https://github.com/ghul-lang/ghul/issues?q=is%3Aissue+is%3Aopen+label%3Abug) - issue reports are welcome.
+Like any compiler, the ghūl compiler has [bugs](https://github.com/ghul-lang/ghul/issues?q=is%3Aissue+is%3Aopen+label%3Abug) - issue reports are welcome.
 
 ## Building and testing the compiler without .NET
 
-On Linux, x64 or arm64, the compiler builds and tests with its native release, with no .NET SDK. Git, curl and Node.js 24.23 or later are needed, and nothing else; an older Node.js rejects some of the WebAssembly the tests produce:
+On Linux, x64 or arm64, you can build and test the compiler with its native release, without the .NET SDK. You need only Git, curl and Node.js 24.23 or later; an older Node.js rejects some of the WebAssembly the tests produce:
 
 ```sh
 git clone https://github.com/ghul-lang/ghul
@@ -132,9 +132,9 @@ cd ghul
 build/native-gate.sh
 ```
 
-`build/native-gate.sh` fetches the released native compiler, `ghul-llvm` and `ghul-test`, and clones the newest releases of ghul-runtime and ghul-testing into `libraries/` unless it finds them beside the repository. Then it builds the compiler from this source in two stages, as CI does, installs the result in `hosts/llvm/ghul`, builds the compiler for WebAssembly with it, and runs the unit tests, the WebAssembly and LLVM library tests, the analysis tests (their client built for llvm, with that compiler as the analyser), the WebAssembly engine check, the integration tests for llvm and WebAssembly, and the formatter round trip. `--stage-1` builds one stage, which is enough for a change to tests only, and `--help` lists the steps. The suites that only run on .NET (the .NET bootstrap, the .NET-only integration tests, the cross-assembly and source-library tests, and the analysis tests whose fixtures are .NET assemblies) run in CI.
+`build/native-gate.sh` fetches the released native compiler, `ghul-llvm` and `ghul-test`, and clones the newest releases of ghul-runtime and ghul-testing into `libraries/` unless it finds them beside the repository. Then it builds the compiler from this source in two stages, as CI does, installs the result in `hosts/llvm/ghul`, builds the compiler for WebAssembly with it, and runs the test suites that CI runs on llvm and WebAssembly. `--help` lists these suites. `--stage-1` builds one stage, which is enough for a change to tests only. The suites that only run on .NET run in CI.
 
-To build the compiler once without testing it, `ghul build` from the repository root builds `ghul-project.json` into `out/llvm/ghul`. Visual Studio Code analyses the source from the same manifest, with the native compiler, as this repository's settings select it.
+To build the compiler once without testing it, run `ghul build` from the repository root, which builds `ghul-project.json` into `out/llvm/ghul`. Visual Studio Code analyses the source from the same manifest with the native compiler, which this repository's settings select.
 
 ## Contributing
 

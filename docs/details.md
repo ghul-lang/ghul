@@ -4,30 +4,30 @@ Read this file when you need a specific rule. It continues sections of [GHUL.md]
 
 ## naming conventions
 
-GHUL.md says that a name starting with an underscore is private to the assembly that declares it. Inside that assembly, the rule depends on the kind of declaration. A **member** (a method, field or property) is restricted further, by default to its own declaring class. A **type**, **global function** or **global variable** has no declaring class, so for these the underscore means only "private to this assembly".
+GHUL.md says that a name starting with an underscore is private to the assembly that declares it. Inside that assembly, the rule depends on the kind of declaration. A **member** (a method, field or property) is restricted further, by default to its own declaring class. A **type**, **global function** or **global variable** doesn't have a declaring class, so for these the underscore means only "private to this assembly".
 
 A compiler flag sets how far the member restriction reaches:
 
 - `--underscore-access private` (the default): an underscore member is visible only to its declaring class.
 - `--underscore-access protected`: an underscore member is visible to its declaring class and its subclasses in the same assembly.
-- `--underscore-access legacy`: the old behaviour. The compiler enforces nothing, and emits underscore methods and types as public, so they are visible outside the assembly.
+- `--underscore-access legacy`: the old behaviour. The compiler doesn't enforce anything, and emits underscore methods and types as public, so they are visible outside the assembly.
 
 A reference from elsewhere *inside* the assembly that breaks the policy is an error. The compiler still allows the access, so the error does not cause further errors.
 
-An identifier can be written in any script:
+You can write an identifier in any script:
 
 - A letter of any script can start an identifier.
 - A letter, a digit, a combining mark or a connecting punctuation mark can continue an identifier.
 
-This is the set that C# allows, without the format characters. A zero-width joiner and a bidirectional control are format characters. They render as nothing, so a name that contains one looks like a different name. A format character inside an identifier is an error, and the error names the character. Only the basic multilingual plane is covered. A character above it is written as a surrogate pair, and the scanner reads a surrogate pair as two characters. A symbol is an operator character, and a letter is an identifier character, so no character is both. So an operator spelled `×` and an identifier spelled `naïve` are each what they look like.
+This is the set that C# allows, without the format characters. A zero-width joiner and a bidirectional control are format characters. They render as nothing, so a name that contains one looks like a different name. A format character inside an identifier is an error, and the error names the character. Only the basic multilingual plane is covered. A character above it is written as a surrogate pair, and the scanner reads a surrogate pair as two characters. A symbol is an operator character, and a letter is an identifier character, so a character can't be both. So an operator spelled `×` and an identifier spelled `naïve` are each what they look like.
 
-The naming conventions use Unicode case. A character that has an upper-case and a lower-case form is checked in any script. So `ТИП` is a concrete class name, and `μέγεθος` is a property name. A character with neither form says nothing about case. So a name written entirely in a script without case, such as Chinese, Japanese, Arabic or Hebrew, is valid for any kind of declaration, and gives no warning.
+The naming conventions use Unicode case. A character that has an upper-case and a lower-case form is checked in any script. So `ТИП` is a concrete class name, and `μέγεθος` is a property name. A character that doesn't have either form doesn't count as upper or lower case. So a name written entirely in a script without case, such as Chinese, Japanese, Arabic or Hebrew, is valid for any kind of declaration, and the compiler doesn't give a warning for it.
 
 ## namespaces and `use`
 
-The compiler puts the definitions of a source file with no namespace declarations in the root namespace, so a global defined in one file is visible in every other file, including a file that declares a namespace, and in any assembly that references the project. A type defined there has no namespace on every target. Two such files that define the same name redefine it, which is an error. `--global-namespace` is still accepted, and has no effect. When a file declares any namespace, every definition in the file must be inside a namespace.
+The compiler puts the definitions of a source file without namespace declarations in the root namespace, so a global defined in one file is visible in every other file, including a file that declares a namespace, and in any assembly that references the project. A type defined there doesn't have a namespace on any target. Two such files that define the same name redefine it, which is an error. The compiler still accepts `--global-namespace`, but the flag doesn't have any effect. When a file declares any namespace, every definition in the file must be inside a namespace.
 
-A whole-file namespace (`namespace N` with no `is` ... `si` body) is one instance of its namespace like a namespace block is: instances of the same name across files combine. It must be the first declaration in the file, after any `@@` pragmas, and cannot be nested inside another namespace. A file with a whole-file namespace can carry top-level statements; a file with a namespace block cannot.
+A whole-file namespace (`namespace N` without an `is` ... `si` body) is one instance of its namespace, as a namespace block is: instances of the same name across files combine. It must be the first declaration in the file, after any `@@` pragmas, and cannot be nested inside another namespace. A file with a whole-file namespace can carry top-level statements; a file with a namespace block cannot.
 
 The compiler collects a file's top-level statements into a synthesised entry-point function.
 
@@ -39,23 +39,23 @@ A `let` among the top-level statements declares a global variable:
 - The top-level statements after the `let` can read it, and so can the functions and types that the file defines below it.
 - Its type is inferred exactly as a local variable's type is.
 - A bare `let` cannot be assigned anywhere. A `let ... mut` can be reassigned by later top-level statements and by functions, so it is shared state.
-- A `let` among the top-level statements is a statement, so it is in scope from where it is written and not before. Reading or assigning it above its `let` is an error. This applies to another top-level statement, to a function literal written in one, to the `let`'s own initializer, and to the body of a function or type that the file defines above it. The statements run in order, so above the `let` the value does not exist yet. A reader written below the `let` is meant to see it.
+- A `let` among the top-level statements is a statement, so it is in scope from where it is written and not before. Reading or assigning it above its `let` is an error. This applies to another top-level statement, to a function literal written in one, to the `let`'s own initializer, and to the body of a function or type that the file defines above it. The statements run in order, so above the `let` the value does not exist yet. Code written below the `let` is meant to be able to use it.
 - This rule is about where the name is written. It does not guarantee when the code runs: a function written below the `let` can still be called from above it. The rule is the same for every reader, and it states what the `let` is for.
-- For state that the whole file should see, in any order, use a namespace-scope declaration (`count: int;`). A declaration is a definition, not a statement, so it has no position to be read above.
+- For state that code anywhere in the file should be able to use, in any order, use a namespace-scope declaration (`count: int;`). A declaration is a definition, not a statement, so it doesn't have a position that code could read it above.
 - A `let` inside a nested block among the top-level statements is an ordinary local of that block.
 - A top-level `let` is a global, like the file's other definitions. So a top-level `let` and a global function, global variable or type with the same name, in any file, is a redefinition error. Only its own file can read or assign it.
 
-A program has at most one file of top-level statements, and those statements are its entry point. Top-level statements in more than one file are an error, and so are top-level statements beside a function that the `--entry` name matches (`entry` when the flag is not given). Each error names both places. A function of another name marked with an `@entry` pragma is where the program starts even beside top-level statements: they compile, so it can call the functions their file declares, but they don't run, and they get a `top-level-statements-not-run` warning.
+A program has at most one file of top-level statements, and those statements are its entry point. Top-level statements in more than one file are an error, and so are top-level statements beside a function that the `--entry` name matches (`entry` when the flag is not given). Each error names both places. If a function with another name is marked with an `@entry` pragma, the program starts there, even if the program has top-level statements. The compiler still compiles the top-level statements, so the function can call the functions that their file declares. The top-level statements don't run, and the compiler reports a `top-level-statements-not-run` warning for them.
 
 The run-time checks that a `--submission` build adds (see [sessions and submissions](sessions.md#namespaces-and-use)) report what went wrong. They do not make the earlier step correct. The earlier step's compiled code still assumes the hierarchy that it was compiled against. To make it correct again, run that step again against the hierarchy as it is now.
 
-When `--entry` names a function that doesn't exist, the file's top-level statements get a `top-level-statements-not-run` warning at the first statement, and an executable build reports that no function matches the name.
+When `--entry` names a function that doesn't exist, the compiler reports a `top-level-statements-not-run` warning at the file's first top-level statement, and an executable build reports that no function matches the name.
 
-An ordinary pragma applies to the one definition or statement after it. So it cannot reach a warning reported at a top-level statement, because no definition contains the statement. `@@pragma(...)`, with a doubled `@`, is a **file-level** pragma. File-level pragmas are written before everything else in the file, and cover the whole file, not one definition:
+An ordinary pragma applies to the one definition or statement after it. So it can't apply to a warning reported at a top-level statement, because the statement isn't inside any definition. `@@pragma(...)`, with a doubled `@`, is a **file-level** pragma. Write file-level pragmas before everything else in the file. They cover the whole file, not one definition:
 
 - `@@suppress("slug")` covers every diagnostic in the file, including those at top-level statements.
 - `@@precedence(...)` sets an operator's precedence for the rest of the file's parse. Unlike the per-definition `@precedence`, it is not restored at the end.
-- `@@IF.<name>()` leaves the whole file out of the build when `<name>` is off, both definitions and top-level statements. A source shared between targets uses this to keep a file to one target (`@@IF.dotnet()`, `@@IF.wasm()`, `@@IF.source_core()`).
+- `@@IF.<name>()` leaves the whole file out of the build when `<name>` is off, both definitions and top-level statements. In a source shared between targets, use this to keep a file to one target (`@@IF.dotnet()`, `@@IF.wasm()`, `@@IF.source_core()`).
 
 A `@@` pragma anywhere except the very start of the file, such as after a `use`, a definition or a top-level statement, is an error:
 
@@ -67,7 +67,7 @@ use IO.Std.write_line;
 write_line("hello");
 ```
 
-A file's first two bytes can be `#!`, starting a line in the style of a Linux shebang that names an interpreter. The compiler recognises this line only as the very first thing in the file, and skips it, so a file with one still compiles. Parsing ignores the line completely, including the rule that a file-level `@@` pragma must be the first thing in the file. So write a `@@` pragma directly after the shebang line.
+A file's first two bytes can be `#!`, starting a line in the style of a Linux shebang that names an interpreter. The compiler recognises this line only as the very first thing in the file, and skips it, so a file with one still compiles. The parser ignores the line completely, and the line doesn't count for the rule that a file-level `@@` pragma must be the first thing in the file. So write a `@@` pragma directly after the shebang line.
 
 `use X.*` imports every usable member of `X` at once. `X` is a namespace, a class, a struct, a union or an enum:
 
@@ -75,7 +75,7 @@ A file's first two bytes can be `#!`, starting a line in the style of a Linux sh
 - On a class, struct or union, it imports every static field, property, method and operator. On a union it also imports every variant. It never imports instance members or constructors, because neither means anything without a receiver.
 - On an enum, it imports every member.
 
-Each name comes into scope exactly as if it were imported by its own `use`. So a name that a wildcard import collides with gives the ordinary duplicate-use error:
+Each name comes into scope exactly as if it were imported by its own `use`. So if a wildcard import collides with a name, the compiler reports the ordinary duplicate-use error:
 
 ```ghul
 use Collections.*;               // every public symbol in the namespace - same as `use Collections;`
@@ -86,11 +86,11 @@ use Result.*;                    // every variant (and static member) of a union
 
 An alias cannot name a wildcard import. `use name = X.*;` is an error, because a wildcard stands for several imports, not one value that a name could refer to.
 
-One namespace cannot be named at all. `Ghul.Internal` holds the attributes that carry language facts from the compiled assembly to the assembly that reads it, such as whether a class is closed, or which variant of a union a type is. These attributes record what the compiler established, not something a program chooses. So naming one from source reports that the symbol is not found, and completion offers none of them. The assembly that declares them sees its own declarations as ordinary symbols.
+You can't name one namespace at all. `Ghul.Internal` holds the attributes that carry language facts from the compiled assembly to the assembly that reads it, such as whether a class is closed, or which variant of a union a type is. These attributes record what the compiler established, not something a program chooses. So if you name one from source, the compiler reports that the symbol is not found, and completion doesn't list any of them. In the assembly that declares them, the compiler treats those declarations as ordinary symbols.
 
-A type alias is another name for the type it names, not a type of its own. So the alias and the type are interchangeable in both directions. A `(index: int, value: string)` value is an `IndexedString`, and an `IndexedString` is accepted wherever the tuple type is. This holds for every kind of aliased type, so nothing that accepts the aliased type needs to know about the alias.
+A type alias is another name for the type it names, not a type of its own. So the alias and the type are interchangeable in both directions. A `(index: int, value: string)` value is an `IndexedString`, and an `IndexedString` is accepted wherever the tuple type is. This holds for every kind of aliased type, so code that accepts the aliased type doesn't need to know about the alias.
 
-Constructing through an alias constructs the aliased type, so `Numbers()` builds a `Collections.LIST[int]`. A generic alias is constructed with its type arguments written, `StringMap[int]()`. The type arguments can be left off only when the alias passes its own type parameters directly to a class, as `use Box[T] = BOX[T]` does. Then `Box(42)` infers them as `BOX(42)` would. A tuple has no constructor, so an alias of a tuple has none either.
+Constructing through an alias constructs the aliased type, so `Numbers()` builds a `Collections.LIST[int]`. Construct a generic alias with its type arguments written: `StringMap[int]()`. You can leave off the type arguments only when the alias passes its own type parameters directly to a class, as `use Box[T] = BOX[T]` does. Then the compiler infers them for `Box(42)` as it would for `BOX(42)`. A tuple doesn't have a constructor, so an alias of a tuple doesn't have one either.
 
 An alias can have type parameters, which its aliased type uses like any other type parameters:
 
@@ -101,32 +101,32 @@ use StringMap[V] = Collections.MAP[string, V];
 swap[A, B](p: Pair[A, B]) -> Pair[B, A] => (first = p.second, second = p.first);
 ```
 
-`StringMap` names `MAP` with its first type argument supplied. Nothing else in the language can express this. Aliases can be defined in terms of each other (`use IntPair = Pair[int, int];`), in any order, because the compiler resolves an alias where it is first used, not where it is written.
+`StringMap` names `MAP` with its first type argument supplied. You can't express this in ghūl without an alias. You can define aliases in terms of each other (`use IntPair = Pair[int, int];`), in any order, because the compiler resolves an alias where it is first used, not where it is written.
 
-An alias is transparent, so it cannot be defined in terms of itself, directly or through other aliases, because the type would have no end. Such a definition is an error. A type that refers to itself must be a `class` or a `union`, which are types of their own.
+An alias is transparent, so you can't define it in terms of itself, directly or through other aliases, because the type wouldn't have an end. Such a definition is an error. A type that refers to itself must be a `class` or a `union`, which are types of their own.
 
-An alias has the same scope as any other `use`. It belongs to the namespace block that contains it, and another block that wants the same alias must declare it again. Callers are not affected, because a signature written with an alias is a signature in the aliased type.
+An alias has the same scope as any other `use`. It belongs to the namespace block that contains it, and to use the same alias in another block, you must declare it again there. Callers are not affected, because a signature written with an alias is a signature in the aliased type.
 
-GHUL.md describes `use default`. Importing a name that the set already includes adds nothing, and is not a duplicate. So `use default` together with `use Ghul.Pipes` is valid. A function of your own with the same name as a function in the set joins it in one overload group, and the compiler resolves each call against both:
+GHUL.md describes `use default`. Importing a name that the set already includes doesn't add anything, and isn't a duplicate. So `use default` together with `use Ghul.Pipes` is valid. A function of your own with the same name as a function in the set joins it in one overload group, and the compiler resolves each call against both:
 
-- When your function fits the arguments as well as an imported generic function does, and each of its parameters is at least as specific, your function is chosen.
-- The imported function is chosen when it fits better, or when your parameter is a catch-all type such as `object`.
+- When your function fits the arguments as well as an imported generic function does, and each of its parameters is at least as specific, the compiler chooses your function.
+- The compiler chooses the imported function when it fits better, or when your parameter is a catch-all type such as `object`.
 
 To make every call use your own function, leave that name out of the imports, by replacing `use default` with the specific `use` statements that the file needs. Or give your function a different name.
 
-`--default-use` replaces the set with a project's own set. It takes a comma-separated list, and can be given more than once. Naming any name at all leaves the default set out completely. So a project that wants only the collections asks for only the collections. A project built by MSBuild names them in one property: `<GhulDefaultUses>Collections;IO.Std.write_line</GhulDefaultUses>`. A name in a project's own set that is not defined is an error. An entry may be `alias=name`, which imports the name under a different name: `dbl=double` imports `double` as `dbl`, usable both as a type and as a conversion. An explicit `use` of the alias in a file wins over the set's, as it does for a plain name.
+`--default-use` replaces the set with a project's own set. It takes a comma-separated list, and you can give it more than once. Naming any name at all leaves the default set out completely. So to import only the collections, name only the collections. In a project built by MSBuild, name them in one property: `<GhulDefaultUses>Collections;IO.Std.write_line</GhulDefaultUses>`. A name in a project's own set that is not defined is an error. An entry can be `alias=name`, which imports the name under a different name: `dbl=double` imports `double` as `dbl`, usable both as a type and as a conversion. An explicit `use` of the alias in a file wins over the set's, as it does for a plain name.
 
-`--implicit-default-use` gives every file that declares no namespace an implicit `use default`, after the file's pragmas and before everything else. A one-file script run directly uses this to get `write_line`, the pipes and the collections without importing them. A file that declares a namespace gets no implicit import, because its namespace blocks choose their own imports. An explicit `use default` in the file as well is harmless. A function that the file defines joins a function of the same name from the set, as with an explicit `use default`.
+`--implicit-default-use` gives every file that doesn't declare a namespace an implicit `use default`, after the file's pragmas and before everything else. Use this flag when you run a one-file script directly, so that the script can use `write_line`, the pipes and the collections without importing them. A file that declares a namespace doesn't get an implicit import, because each of its namespace blocks declares its own imports. An explicit `use default` in the file as well is harmless. A function that the file defines joins a function of the same name from the set, as with an explicit `use default`.
 
 ## comments
 
-A doc comment block is the sequence of `///` lines that ends on the line directly above the declaration. When the declaration has pragmas, the block ends directly above the first pragma. A blank line, another comment or any code in between means the block documents nothing. Classes, structs, traits, unions and their variants, enums and their members, functions, methods, properties and global variables can have a doc comment. A member added in a `partial` or `impl` block can have one, like any other member.
+A doc comment block is the sequence of `///` lines that ends on the line directly above the declaration. When the declaration has pragmas, the block ends directly above the first pragma. If a blank line, another comment or any code comes in between, the block doesn't document anything. Classes, structs, traits, unions and their variants, enums and their members, functions, methods, properties and global variables can have a doc comment. A member added in a `partial` or `impl` block can have one, like any other member.
 
-The text is Markdown. The compiler removes each line's `///` and one following space, and shows the rest as written. So a `///` line with nothing else on it is a paragraph break. Describe arguments in a bullet list, with one `- name: description` line for each argument. A comment that starts with four or more slashes is an ordinary comment, so a row of slashes can be used as a divider.
+The text is Markdown. The compiler removes each line's `///` and one following space, and shows the rest as written. So a `///` line without anything else on it is a paragraph break. Describe arguments in a bullet list, with one `- name: description` line for each argument. A comment that starts with four or more slashes is an ordinary comment, so you can use a row of slashes as a divider.
 
 ## source file size
 
-A source file can have up to 130,000 lines, each up to 16,000 characters long. The compiler reports the first character past either limit, `line-too-long` or `file-too-long`. It reads nothing more of that file, and the file contributes no definitions to the build.
+A source file can have up to 130,000 lines, each up to 16,000 characters long. The compiler reports the first character past either limit, `line-too-long` or `file-too-long`. It doesn't read any more of that file, and the file doesn't contribute any definitions to the build.
 
 ## statement terminators
 
@@ -144,16 +144,16 @@ A bare `let` and a `let ... mut` can both take their value from `_`, the default
 - A `_` argument is never used to infer a generic type parameter. A type parameter that only the `_` argument could decide is an error (`cannot infer type of '_' here`), and so is a call that stays ambiguous between overloads.
 - `_[T]` always means the zero value of `T`, in every position. It never takes a callee's declared default.
 
-`_(...)`, with an argument list, *constructs* the type that the context expects, instead of giving its zero value. So code can build a value without writing its type a second time:
+`_(...)`, with an argument list, *constructs* the type that the context expects, instead of giving its zero value. So you can build a value without writing its type a second time:
 
 ```ghul
 let xs: LIST[int] = _();
 let b: BOX[int] = _(42);
 ```
 
-The type comes from the same places as for a bare `_`: the annotation on a `let`, the left side of an assignment, or the parameter type of a call argument. An untyped immutable `let` initialized with `_()` takes its type from how the local is used later in the body, as a local initialized with `[]` does. So `let result = _()` followed by `return result` builds the declared return type. An optional context is unwrapped first: `let b: BOX? = _(1)` constructs a `BOX`, which then widens to the optional. With nothing to infer the type from, `_(...)` is an error (`cannot infer the type to construct here`). `_[T](...)` is not valid, because `T(...)` already does the same with the type written.
+The type comes from the same places as for a bare `_`: the annotation on a `let`, the left side of an assignment, or the parameter type of a call argument. An untyped immutable `let` initialized with `_()` takes its type from how the local is used later in the body, as a local initialized with `[]` does. So `let result = _()` followed by `return result` builds the declared return type. An optional context is unwrapped first: `let b: BOX? = _(1)` constructs a `BOX`, which then widens to the optional. If the compiler can't infer the type from anything, `_(...)` is an error (`cannot infer the type to construct here`). `_[T](...)` is not valid, because `T(...)` already does the same with the type written.
 
-`use E` evaluates `E`, and disposes the value when the innermost enclosing block ends, on every path out of the block, including an exception. A control construct owns a `use` in its header instead: one in a `for` source is disposed when the loop ends, one in an `if` or `elif` condition after the whole `if`, and one in a `case` subject or a `when` guard after the whole `case`, each on every path out, including an exception. A loop used as a value, such as `let v = for x in use E do break x od`, has its source disposed when the statement holding it ends. The value of `use E` is the value of `E`, so `use E` can be written wherever `E` can: as an initializer, an argument or an operand. The value's type must be `Ghul.Disposable`. An absent value is not disposed. Values are disposed in the reverse of the order in which their `use` ran:
+`use E` evaluates `E`, and disposes the value when the innermost enclosing block ends, on every path out of the block, including an exception. A `use` in the header of a control construct is disposed with the construct instead. A `use` in a `for` source is disposed when the loop ends. A `use` in an `if` or `elif` condition is disposed after the whole `if`. A `use` in a `case` subject or a `when` guard is disposed after the whole `case`. Each one is disposed on every path out, including an exception. A loop used as a value, such as `let v = for x in use E do break x od`, has its source disposed when the statement holding it ends. The value of `use E` is the value of `E`, so you can write `use E` wherever you can write `E`: as an initializer, an argument or an operand. The value's type must be `Ghul.Disposable`. An absent value is not disposed. Values are disposed in the reverse of the order in which their `use` ran:
 
 ```ghul
 let file = use IO.File.open_read(path)
@@ -162,22 +162,22 @@ let reader = use IO.StreamReader(file)
 return reader.read_line()
 ```
 
-`use` disposes the value it evaluated. So reassigning a `mut` local initialized from a `use` does not change what is disposed. Inside a body, a statement can start with `use`: `use R()` alone holds a value for the rest of the block. At file or namespace level, a `use` is an import, so a top-level statement that starts with the operator is written in parentheses: `(use E)`. Disposal belongs to the block or the construct, not to the expression. So `f(use R())` disposes `R()` when the block ends, not when the call returns, and `for x in use f().iterator do ... od` disposes the iterator when the loop ends. `return use E` returns a value that is already disposed.
+`use` disposes the value it evaluated. So reassigning a `mut` local initialized from a `use` does not change what is disposed. Inside a body, a statement can start with `use`: `use R()` alone holds a value for the rest of the block. At file or namespace level, a `use` is an import, so write a top-level statement that starts with the operator in parentheses: `(use E)`. Disposal belongs to the block or the construct, not to the expression. So `f(use R())` disposes `R()` when the block ends, not when the call returns, and `for x in use f().iterator do ... od` disposes the iterator when the loop ends. `return use E` returns a value that is already disposed.
 
-`let use x = E` is the old spelling of `let x = use E`. It cannot be combined with `mut`.
+`let use x = E` is the old spelling of `let x = use E`. You can't combine it with `mut`.
 
-`let use ... in` is the expression form. The local is disposed when the statement that contains the expression has run. In an expression-bodied function, the local is disposed when the body has been evaluated. So the form works where a block does not:
+`let use ... in` is the expression form. The local is disposed when the statement that contains the expression has run. In an expression-bodied function, the local is disposed when the body has been evaluated. So you can use the form where you can't use a block:
 
 ```ghul
 first_line(path: string) -> string? =>
     (let use lines = IO.File.read_lines(path).iterator in cursor(lines) |> first())
 ```
 
-In the expression body of an asynchronous function that awaits, there is no point at which to dispose the local, so the form is an error there.
+In the expression body of an asynchronous function that awaits, there isn't a point at which to dispose the local, so the form is an error there.
 
 ## types and literals
 
-For `cast(v)` with no target type (see [GHUL.md](../GHUL.md#types-and-literals)), the target type comes from the declaration that the expression resolves against, not from any other operand. So a `cast(v)` in an argument or operand position takes the type of the parameter it fills. Resolution must therefore reach exactly one candidate. `cast(v)` is an error where the position supplies no type at all, and where more than one overload or operator would accept it. So `cast(a) + cast(b)` is an error, and the compiler does not guess. So is a call whose overloads differ only in the parameter that the `cast(v)` fills. Hover over the `cast` keyword shows the type that the cast resolved to.
+For `cast(v)` without a target type (see [GHUL.md](../GHUL.md#types-and-literals)), the target type comes from the declaration that the expression resolves against, not from any other operand. So a `cast(v)` in an argument or operand position takes the type of the parameter it fills. Resolution must therefore reach exactly one candidate. `cast(v)` is an error if the position doesn't supply a type at all, or if more than one overload or operator would accept it. So `cast(a) + cast(b)` is an error, and the compiler does not guess. So is a call whose overloads differ only in the parameter that the `cast(v)` fills. Hover over the `cast` keyword shows the type that the cast resolved to.
 
 A cast that is called supplies its own target type. The arguments give the parameter types, and the context gives the return type. So the target is the function type that the call describes.
 
@@ -187,7 +187,7 @@ let handler: object = read_handler();
 let result: int = cast(handler)(4);    // handler converts to int -> int
 ```
 
-A target in parentheses has two possible meanings, and what the name in it refers to decides which:
+A target in parentheses has two possible meanings, and which one applies depends on what the name in it refers to:
 
 - `cast (T)(v)` converts `v` to `T` when `T` names a type.
 - When `T` does not name a type, `cast (T)(v)` casts the value `T` and calls the result.
@@ -199,13 +199,13 @@ let widened = cast (double)(count);    // a type: count converts to double
 let called = cast (handler)(count);    // a value: handler is cast, then called
 ```
 
-A pipe declares its own `to_string`, which writes its elements in brackets, the same text that `$` gives it. A type's own `to_string` is always used first. So to change how a value is interpolated, give its type a `to_string`.
+A pipe declares its own `to_string`, which writes its elements in brackets, the same text that `$` gives it. Interpolation always uses a type's own `to_string` first. So to change how a value is interpolated, give its type a `to_string`.
 
-A sequence of octal digits after a `\` is the old way to write a character code (`"\33"` for an escape character). It still works, and has the same meaning, but it is deprecated. It takes as many digits as follow it, so it also takes any digits after it that were meant as text. It gives a `deprecated-octal-escape` warning. Write `\u` instead.
+A sequence of octal digits after a `\` is the old way to write a character code (`"\33"` for an escape character). It still works, and has the same meaning, but it is deprecated. It takes as many digits as follow it, so it also takes any digits after it that were meant as text. The compiler reports a `deprecated-octal-escape` warning for it. Write `\u` instead.
 
 ## functions
 
-A bare name in call position (`foo(args)`) normally resolves to the nearest enclosing declaration of that name, as any other reference does. When that declaration cannot be called (a local variable, field or property that holds no function), and an enclosing scope has a function or a function-typed value with the same name, the call goes to that function instead. The call site gets a `shadowed-non-callable` warning:
+A bare name in call position (`foo(args)`) normally resolves to the nearest enclosing declaration of that name, as any other reference does. When that declaration cannot be called (a local variable, field or property that doesn't hold a function), and an enclosing scope has a function or a function-typed value with the same name, the call goes to that function instead. The compiler reports a `shadowed-non-callable` warning at the call site:
 
 ```ghul
 tally(xs: int[]) -> int => xs.count;
@@ -218,7 +218,7 @@ si
 
 A bare name with type arguments (`foo[int]`, whether or not it is called) follows the same rule, because a name with type arguments can only mean a type or a function.
 
-This fallback applies only when the nearest declaration cannot be called at all. A function whose overloads do not accept the arguments still gives the ordinary argument-mismatch error, and the compiler does not look further. A name that refers to itself from inside a function literal in its own initializer is still reported as a reference to a value that does not exist yet. This differs from the direct case above:
+This fallback applies only when the nearest declaration cannot be called at all. If a function's overloads do not accept the arguments, the compiler still reports the ordinary argument-mismatch error and does not look further. A name that refers to itself from inside a function literal in its own initializer is still reported as a reference to a value that does not exist yet. This differs from the direct case above:
 
 ```ghul
 let f = (x: int) -> int => f(x);   // error: variable is not defined here
@@ -226,13 +226,13 @@ let f = (x: int) -> int => f(x);   // error: variable is not defined here
 
 A partial application, a call with `*` for some of its arguments, evaluates everything that is not a `*` exactly once, where it is written: the receiver of a method call, the callee of a call through a function-typed value, and each written argument. The function value then holds those values, and each call of it supplies only the `*` positions. So `items |> each(counter.bump(*))` reads `counter` once, and `xs |> map(scale(*, cost()))` calls `cost` once rather than once per element. A written argument is converted to its formal's type where it is evaluated, so a value that does not fit is reported there, as in any call.
 
-Each `*` is typed by the formal it stands in, and the overload is chosen from the written arguments, with each `*` matching any parameter type. Where that leaves a `*` with no single type, the call is an error at the `*`: a lone `*` to an overloaded function, or a `*` in the position of a type parameter that nothing else pins. A `*` standing for an argument-pack formal (`v: T..`) is one parameter of whatever type that formal has at the call.
+Each `*` is typed by the formal it stands in, and the overload is chosen from the written arguments, with each `*` matching any parameter type. If that leaves a `*` without a single type, the call is an error at the `*`. This happens with a lone `*` passed to an overloaded function, or a `*` in the position of a type parameter that no other argument fixes. A `*` standing for an argument-pack formal (`v: T..`) is one parameter of whatever type that formal has at the call.
 
-A partial application of a call that stores nothing, one whose callee is declared `pure`, is a value of a pure function type. Whether the call stores is judged by the callee's declaration, not by what the compiler later proves of its body.
+A partial application of a call that doesn't store, one whose callee is declared `pure`, is a value of a pure function type. The compiler judges whether the call stores from the callee's declaration, not from what it later proves about the callee's body.
 
 ## classes
 
-An `@equality()` pragma before a class asks the compiler to synthesise the class's `=~` and a matching `get_hash_code`. They compare the members that hold the class's state: each auto-property and each `field`, in order, with that member type's own equality. A property with a body computes its value from the state, so it does not take part. A static member belongs to the type, so it does not take part either. Non-public members take part like any other members. The pragma is the author's request for the comparison, so a member's visibility says nothing about whether it distinguishes two values.
+An `@equality()` pragma before a class asks the compiler to synthesise the class's `=~` and a matching `get_hash_code`. They compare the members that hold the class's state: each auto-property and each `field`, in order, with that member type's own equality. A property with a body computes its value from the state, so it does not take part. A static member belongs to the type, so it does not take part either. Non-public members take part like any other members. The pragma is the author's request for the comparison, so a member's visibility doesn't show whether the member distinguishes two values.
 
 Two values are equal only when they have the same runtime type. So a base class value and a subclass value are never equal, in either order, and the relation is symmetric.
 
@@ -254,17 +254,17 @@ class CIRCLE: Shape is
 si
 ```
 
-The pragma applies only to the class that it is written on. So each class in a hierarchy requests its own. An abstract class with no state of its own can request it too. This makes a comparison written against the base type resolve: `a =~ b` on two `Shape` variables dispatches to the subclass that the values actually are, and each subclass compares what it adds to its base class.
+The pragma applies only to the class that it is written on. So each class in a hierarchy requests its own. An abstract class that doesn't have state of its own can request it too. This makes a comparison written against the base type resolve: `a =~ b` on two `Shape` variables dispatches to the subclass that the values actually are, and each subclass compares what it adds to its base class.
 
 A synthesised operator serves only the class that it was synthesised for. It accepts operands of exactly that runtime type, and reads only that class's members. So a subclass of a class that has a synthesised operator must supply its own, either by requesting one with `@equality()` or by declaring `=~` and `get_hash_code`. A subclass that does neither is an error. This applies however little the subclass adds. The rule is the same for every subclass, so that every class in a hierarchy states its own equality, and the obligation never depends on whether the subclass declares a field. A subclass whose base class declares equality by hand is not affected, because the author of the base class is responsible for what they wrote.
 
-The synthesised pair also decides how .NET compares the value, through the `Equals` bridge. So a class that requests equality becomes a dictionary key that finds an equal value, not only the same object. A class used as a key that must compare by identity in a `MAP` or a `SET` does not request equality.
+The synthesised pair also decides how .NET compares the value, through the `Equals` bridge. So when you use a class that requests equality as a dictionary key, a lookup finds an equal value, not only the same object. If a class must compare by identity when you use it as a key in a `MAP` or a `SET`, don't request equality for it.
 
 Requesting equality on a class that already declares `=~`, `<>`, `get_hash_code`, or an `equals` that takes an `object`, is an error, because the request contradicts what is declared. Requesting it on an `open` class is also an error. Enforcing the subclass rule above needs every subclass to be visible, and another assembly can extend an `open` class.
 
-A `@no_equality()` pragma on a class, struct or union stops the compiler synthesising its `=~`, `get_hash_code` and `equals(object)`. It wins over an `@equality()` on the same class. It is how equality is declared in a `partial` or `impl` block: a block that declares any of the three for a type whose equality is synthesised is an error, because the type already has them. A type marked `@no_equality()` that declares no `=~` anywhere has none.
+A `@no_equality()` pragma on a class, struct or union stops the compiler synthesising its `=~`, `get_hash_code` and `equals(object)`. It wins over an `@equality()` on the same class. Use it to declare equality in a `partial` or `impl` block: a block that declares any of the three for a type whose equality is synthesised is an error, because the type already has them. If a type is marked `@no_equality()` and doesn't declare `=~` anywhere, it doesn't have a `=~`.
 
-A **static constructor**, `init() static`, runs once, before the type is first used, to initialise its static state. It takes no parameters and has no `self`. The runtime calls it; code never calls it directly. A class or struct can declare one as well as its instance constructors:
+A **static constructor**, `init() static`, runs once, before the type is first used, to initialise its static state. It doesn't take parameters and doesn't have a `self`. The runtime calls it; code never calls it directly. A class or struct can declare one as well as its instance constructors:
 
 ```ghul
 class COUNTER is
@@ -283,26 +283,26 @@ class COUNTER is
 si
 ```
 
-GHUL.md says that a method with no body is abstract. One case cannot be abstract: a method with no body that overrides a **class** method that has a body. A caller that holds the base type would still reach the override. So the compiler synthesises a body that throws `Ghul.NotImplementedException`, naming the method, so that the call does what the declaration says. This method is not a contract, so subclasses do not have to implement it. A trait's default is not this case. A class that declares a trait member again with no body removes the default, as GHUL.md describes, and the new declaration is a contract like any other.
+GHUL.md says that a method without a body is abstract. One case cannot be abstract: a method without a body that overrides a **class** method that has a body. A caller that holds the base type would still reach the override. So the compiler synthesises a body that throws `Ghul.NotImplementedException`, naming the method, so that the call does what the declaration says. This method is not a contract, so subclasses do not have to implement it. A trait's default is not this case. A class that declares a trait member again without a body removes the default, as GHUL.md describes, and the new declaration is a contract like any other.
 
 ## structs
 
 The compiler synthesises a struct's `=~` and `get_hash_code` (see [structs](../GHUL.md#structs)) only when three conditions hold.
 
-The first condition: the struct declares no part of the pair. Declaring any one of `=~`, `<>`, `get_hash_code`, or an `equals` that takes an `object`, opts the struct out of both. The compiler looks only at the struct's own members. So a global `=~` declared for the struct does not opt it out. The compiler still synthesises the operator, and where both exist, the member operator is used. To give a struct equality that differs from the member-by-member result, declare it on the struct itself, which opts out of synthesis. A hand-written `=~` is the author's own definition. A hand-written hash next to a synthesised operator could disagree with it, and the two must agree.
+The first condition: the struct doesn't declare any part of the pair. Declaring any one of `=~`, `<>`, `get_hash_code`, or an `equals` that takes an `object`, opts the struct out of both. The compiler looks only at the struct's own members. So a global `=~` declared for the struct does not opt it out. The compiler still synthesises the operator, and if both exist, the compiler uses the member operator. To give a struct equality that differs from the member-by-member result, declare it on the struct itself, which opts out of synthesis. A hand-written `=~` is the author's own definition. A hand-written hash next to a synthesised operator could disagree with it, and the two must agree.
 
-The second condition: every member that holds state is public. Private state is an implementation detail, and only its author knows whether it takes part in equality. Comparing only the public members would report two values as equal when a private member distinguishes them. So a struct with any non-public state has no synthesised `=~`, and has no `=~` until one is declared. `protected` counts as non-public here.
+The second condition: every member that holds state is public. Private state is an implementation detail, and only its author knows whether it takes part in equality. Comparing only the public members would report two values as equal when a private member distinguishes them. So a struct with any non-public state doesn't get a synthesised `=~`, and it doesn't have a `=~` until you declare one. `protected` counts as non-public here.
 
 The third condition: the struct is not marked `@no_equality()` (see [classes](#classes)).
 
 A synthesised `=~` also decides how .NET compares the value, through the same `Equals` bridge that a declared operator gets. So such a struct works as a dictionary key. The hash reads what the comparison reads:
 
 - A member that is compared element by element adds its count to the hash, because two equal sequences are different objects.
-- A member whose comparison is finer than its hash adds nothing to the hash, so that equal values never have different hashes.
+- A member whose comparison is finer than its hash doesn't add anything to the hash, so that equal values never have different hashes.
 
 See [equality](../GHUL.md#equality).
 
-A function literal inside a struct's instance member cannot read `self` or any of the struct's instance members. Such a read is an error at the read. A literal becomes a delegate, and a delegate's target is an object. A struct's instance member holds `self` as a pointer to the value, not as a reference to an object, so the literal has nothing to capture. Copy what the literal needs into a local first. The literal then captures the local, as it captures any other local:
+A function literal inside a struct's instance member cannot read `self` or any of the struct's instance members. Such a read is an error at the read. A literal becomes a delegate, and a delegate's target is an object. A struct's instance member holds `self` as a pointer to the value, not as a reference to an object, so the literal doesn't have an object to capture. Copy what the literal needs into a local first. The literal then captures the local, as it captures any other local:
 
 ```ghul
 struct SCALER(factor: int) is
@@ -314,13 +314,13 @@ struct SCALER(factor: int) is
 si
 ```
 
-Static members are not affected, because they have no `self`. A struct reached through anything other than `self` is not affected either. A local, a parameter, or a field of another object is an ordinary value, and the literal captures it.
+Static members are not affected, because they don't have a `self`. A struct reached through anything other than `self` is not affected either. A local, a parameter, or a field of another object is an ordinary value, and the literal captures it.
 
 ## traits
 
 Inheriting two *concrete* defaults for the same member from different traits is an error. The compiler does not choose one. So the implementing type must resolve the diamond by overriding the member.
 
-Like a class, a trait is closed to other assemblies unless it has the postfix `open` modifier. A closed trait can be implemented, and derived from, only in the assembly that declares it. Implementing or deriving from it anywhere else is a compile error. `open` allows other assemblies to extend the trait. Use it when a trait exists to be implemented by other code:
+Like a class, a trait is closed to other assemblies unless it has the postfix `open` modifier. A closed trait can be implemented, and derived from, only in the assembly that declares it. Implementing or deriving from it anywhere else is a compile error. With `open`, other assemblies can extend the trait. Use it when a trait exists to be implemented by other code:
 
 ```ghul
 trait Displayable open is
@@ -328,11 +328,11 @@ trait Displayable open is
 si
 ```
 
-Inside the declaring assembly, nothing changes: a closed trait is implemented and derived from exactly as an open trait is. A trait imported from an assembly built before closed traits existed is treated as open.
+Inside the declaring assembly, you implement and derive from a closed trait exactly as you do an open trait. A trait imported from an assembly built before closed traits existed is treated as open.
 
 An override or trait implementation can narrow its return type to a subtype of the overridden member's return type, as `make() -> CIRCLE` narrows `make() -> SHAPE`. It is still the override. So a caller that holds the base class or the trait calls it, and a caller that holds the narrower type gets the narrower return type. Only a reference type can narrow in this way. A value type in place of a reference type is a different representation, not a narrower type. A trait member's implementation with any other return type is an error at the member.
 
-A class member with the same name and arguments as a member it inherits from another class, but with a return type that is neither the same nor narrower, does not override the inherited member. It hides it. The new member has its own slot. A caller that holds the subclass calls the subclass's member. A caller that holds the base class calls the base class's member, even for an instance of the subclass. This looks like an override and is not one, so it gives a `hides-inherited` warning, which can be suppressed on the member. A task with a result is the case that hiding exists for, in the same way that .NET's `Task<TResult>` hides the awaiter of `Task`:
+A class member with the same name and arguments as a member it inherits from another class, but with a return type that isn't the same or narrower, does not override the inherited member. It hides it. The new member has its own slot. A caller that holds the subclass calls the subclass's member. A caller that holds the base class calls the base class's member, even for an instance of the subclass. This looks like an override but isn't one, so the compiler reports a `hides-inherited` warning, which you can suppress on the member. A task with a result is the case that hiding exists for, in the same way that .NET's `Task<TResult>` hides the awaiter of `Task`:
 
 ```ghul
 class Future is
@@ -352,13 +352,13 @@ An override or trait implementation must keep the overridden member's optionalit
 - Returning `T?` where the base member promises `T` would give null to callers that use the base type.
 - Requiring a non-optional parameter where the base member accepts `T?` would receive null from those callers.
 
-A property with an assign accessor is both an input and an output, so its type's optionality must match the base exactly. The equality and order operators `=~` and `<>` are the one exception for parameters. The compiler handles presence where the operator is used, and the body receives only present values. So an implementation can declare its parameter non-optional even where the overridden member declares it optional.
+A property with an assign accessor is both an input and an output, so its type's optionality must match the base exactly. The equality and order operators `=~` and `<>` are the one exception for parameters. The compiler handles presence where the operator is used, and the body receives only present values. So an implementation can declare its parameter non-optional even if the overridden member declares it optional.
 
 ## unions
 
-Exhaustiveness checking also works through a destructure. A scrutinee that can be destructured, such as a tuple or any type with a `deconstruct`, is covered when the arms cover every *combination* of values of its elements. This works as long as each element has a closed set of values of its own. The same rule applies again to a nested destructure. So four arms cover a `(bool, bool)` with no `else`. Two arms cover it when each arm leaves one element unmatched. Coverage counts combinations, not each element separately. So `when (true, _)` and `when (_, true)` together do not cover `(false, false)`. An element whose values cannot be listed (`int`, `string`, an open class hierarchy) means the whole scrutinee is not covered. So does a field that the arms only test and do not assign to a variable: `when (0): WHOLE` covers part of `WHOLE`, not all of it.
+Exhaustiveness checking also works through a destructure. A scrutinee that can be destructured, such as a tuple or any type with a `deconstruct`, is covered when the arms cover every *combination* of values of its elements. This works as long as each element has a closed set of values of its own. The same rule applies again to a nested destructure. So four arms cover a `(bool, bool)` without an `else`. Two arms cover it when each arm leaves one element unmatched. Coverage counts combinations, not each element separately. So `when (true, _)` and `when (_, true)` together do not cover `(false, false)`. An element whose values cannot be listed (`int`, `string`, an open class hierarchy) means the whole scrutinee is not covered. So does a field that the arms only test and do not assign to a variable: `when (0): WHOLE` covers part of `WHOLE`, not all of it.
 
-A field whose type is declared in ghūl source, and could declare `=~` but does not, gives a `synthesized-equality-fallback` warning on the field's declaration. The union's structural equality then compares that field with the default equality comparer, not with an operator. Types that cannot declare an operator fall back with no warning: imported types, tuples, sets, maps and function types. An array or a list never falls back, because it compares element by element. Suppress the warning with `@suppress("synthesized-equality-fallback")` on a declaration or a file, or with `--suppress synthesized-equality-fallback` for the whole project.
+If a field's type is declared in ghūl source and could declare `=~` but doesn't, the compiler reports a `synthesized-equality-fallback` warning on the field's declaration. The union's structural equality then compares that field with the default equality comparer, not with an operator. Types that cannot declare an operator fall back without a warning: imported types, tuples, sets, maps and function types. An array or a list never falls back, because it compares element by element. Suppress the warning with `@suppress("synthesized-equality-fallback")` on a declaration or a file, or with `--suppress synthesized-equality-fallback` for the whole project.
 
 A union can declare the traits it implements after its header, with a leading `:`, and after any primary-constructor parameters:
 
@@ -375,13 +375,13 @@ union COLOUR(name: string): NAMED is
 si
 ```
 
-The property synthesised from the union's `name` primary parameter implements `NAMED.name`. Every variant inherits `NAMED.label`. A `NAMED` reference accepts any `COLOUR` value, and calls dispatch through the union's base class. A union can declare only traits after the `:`. It cannot declare a base class. Every trait member used through this header form must have a default, or must be a property that the union already supplies, usually through a primary parameter. This is because neither the union body nor its variants can contain method bodies. To give a union method implementations for a trait, use an [`impl` block](../GHUL.md#partial-and-impl-blocks).
+The property synthesised from the union's `name` primary parameter implements `NAMED.name`. Every variant inherits `NAMED.label`. A `NAMED` reference accepts any `COLOUR` value, and calls dispatch through the union's base class. A union can declare only traits after the `:`. It cannot declare a base class. Every trait member used through this header form must have a default, or must be a property that the union already supplies, usually through a primary parameter. This is because the union body and its variants can't contain method bodies. To give a union method implementations for a trait, use an [`impl` block](../GHUL.md#partial-and-impl-blocks).
 
-A method or property accessor added to a union, or to one of its variants, through a [`partial` or `impl`](../GHUL.md#partial-and-impl-blocks) block must be pure: declared `pure`, or provably store-free. One that stores gives an `impure-union-method` warning.
+A method or property accessor added to a union, or to one of its variants, through a [`partial` or `impl`](../GHUL.md#partial-and-impl-blocks) block must be pure: declared `pure`, or provably store-free. If one stores, the compiler reports an `impure-union-method` warning.
 
 ## enums
 
-An enum marked `@Ghul.Flags()` also has the bitwise operators `&`, `|`, `^` and the unary `\`, for combining and testing flag values. The attribute is `Ghul.FlagsAttribute`, which is .NET's `System.FlagsAttribute` under its ghūl name, so `@System.Flags()` also works. Each operator takes and returns the enum's own type. There is no conversion to or from the underlying integer. Combining values of two different enum types is a compile error, the ordinary overload-resolution failure. An enum without the attribute has none of the four operators, because the members of an ordinal enum are not meant to be combined. So `Suit.SPADES & Suit.HEARTS` is an error, like any other undefined operator.
+An enum marked `@Ghul.Flags()` also has the bitwise operators `&`, `|`, `^` and the unary `\`, for combining and testing flag values. The attribute is `Ghul.FlagsAttribute`, which is .NET's `System.FlagsAttribute` under its ghūl name, so `@System.Flags()` also works. Each operator takes and returns the enum's own type. You can't convert the enum to or from the underlying integer. Combining values of two different enum types is a compile error, the ordinary overload-resolution failure. An enum without the attribute doesn't have any of the four operators, because the members of an ordinal enum are not meant to be combined. So `Suit.SPADES & Suit.HEARTS` is an error, like any other undefined operator.
 
 ```ghul
 @Ghul.Flags()
@@ -398,7 +398,7 @@ if read_write & Access.READ == Access.READ then
 fi
 ```
 
-This is different from C#. In C#, `[Flags]` does not change which operators an enum has, because `&`, `|`, `^` and `~` are built into the language for every enum. In ghūl, `Ghul.Flags` enables the four operators. It also has its usual effect on `to_string()`, exactly as in C#: the default text of a combined value lists its member names (`READ, WRITE`) instead of the number. ghūl cannot name a combined value as a member (`ALL = A | B | C`), because an enum member's initializer must be a plain integer literal.
+This is different from C#. In C#, `[Flags]` does not change which operators an enum has, because `&`, `|`, `^` and `~` are built into the language for every enum. In ghūl, `Ghul.Flags` enables the four operators. It also has its usual effect on `to_string()`, exactly as in C#: the default text of a combined value lists its member names (`READ, WRITE`) instead of the number. You can't name a combined value as a member (`ALL = A | B | C`), because an enum member's initializer must be a plain integer literal.
 
 ## partial and impl blocks
 
@@ -415,7 +415,7 @@ partial VISITOR is
 si
 ```
 
-A `partial` block has no interface clause. A type's interfaces are declared in its header. `partial` applies to classes, structs and unions. A union's body contains only variants, so `partial` is the only way to give a union methods.
+A `partial` block doesn't have an interface clause. You declare a type's interfaces in its header. `partial` applies to classes, structs and unions. A union's body contains only variants, so `partial` is the only way to give a union methods.
 
 An `impl` block also makes the target type implement an interface:
 
@@ -433,7 +433,7 @@ impl Printer for List[T] is
 si
 ```
 
-The interface's type parameters are the target's own, written on the target after `for` (`impl Printer for List[T]`). Inside the body, `self` has the concrete target type, so code can match a union's variants directly. The target then implements the interface exactly as if the header declared it: a `List[T]` is accepted wherever a `Printer` is expected, and calls dispatch through the type's base class. An interface that relates a type to itself takes the target as its type argument: `impl Eq[List[T]] for List[T]`. The interface must be a trait. The target must be a type in the same assembly, because an imported type cannot be reopened. When the target is a union or a single variant, every method and property accessor in the block must be pure (see [unions](../GHUL.md#unions)).
+The interface's type parameters are the target's own, written on the target after `for` (`impl Printer for List[T]`). Inside the body, `self` has the concrete target type, so you can match a union's variants directly. The target then implements the interface exactly as if the header declared it: a `List[T]` is accepted wherever a `Printer` is expected, and calls dispatch through the type's base class. An interface that relates a type to itself takes the target as its type argument: `impl Eq[List[T]] for List[T]`. The interface must be a trait. The target must be a type in the same assembly, because an imported type cannot be reopened. When the target is a union or a single variant, every method and property accessor in the block must be pure (see [unions](../GHUL.md#unions)).
 
 The target of an `impl` block, and of a `partial` block, can be a qualified name: a type in a namespace (`impl Printer for Some.Namespace.TYPE`) or one union variant (`impl Printer for List.NIL`). Implementing an interface on one variant attaches it to that variant only. A value whose static type is the variant implements the interface. The union as a whole does not, unless it also implements the interface.
 
@@ -452,14 +452,14 @@ namespace Ghul.Internal is
 si
 ```
 
-Code that references the assembly then sees `is_vowel` and `twice` as members of `char`. Such a member is not stored in the imported type. It is a static of `Ghul.Internal` that takes the receiver as its first argument, named `self`. So it differs from an ordinary member:
+Code that references the assembly can then use `is_vowel` and `twice` as members of `char`. Such a member is not stored in the imported type. It is a static of `Ghul.Internal` that takes the receiver as its first argument, named `self`. So it differs from an ordinary member:
 
 - The block can declare only instance methods and read-only properties. A field, a stored or assignable property, a static, a constructor or a nested declaration is an error.
-- The member is not virtual. It cannot override a member of the type, and nothing can override it.
+- The member is not virtual. It cannot override a member of the type, and it can't be overridden.
 - A value-type receiver is passed by value, so the member cannot change it.
 - A member with the same name and parameter types as one the type already has is an error, and so is the same member added by two blocks.
-- The compiler names a few of an imported type's own members that a member added under the same name replaces: on `char`, the static classification predicates, such as `is_digit` and `is_white_space`, and `to_upper` and `to_lower`. Where the replacement is added, the type's own member is not imported, so `char.is_digit(c)` is not found and `c.is_digit` is.
-- A generic imported type is refused as not supported.
+- The compiler names a few of an imported type's own members that you can replace by adding a member with the same name. On `char`, these are the static classification predicates, such as `is_digit` and `is_white_space`, and `to_upper` and `to_lower`. If the replacement is added, the type's own member is not imported, so `char.is_digit(c)` is not found and `c.is_digit` is.
+- The compiler refuses a generic imported type as not supported.
 
 Without the flag, or outside `Ghul.Internal`, a `partial` block naming an imported type is an error.
 
@@ -475,7 +475,7 @@ When the first character does not give the precedence you want, a `@precedence` 
 ∘(f: (int) -> int, g: (int) -> int) -> (int) -> int => x => f(g(x));
 ```
 
-An operator is an ordinary function, so its name is a value wherever a function of its type is expected. The name is written with the backtick escape, because an operator is not an identifier:
+An operator is an ordinary function, so its name is a value wherever a function of its type is expected. Write the name with the backtick escape, because an operator is not an identifier:
 
 ```ghul
 struct N(v: int public);
@@ -485,7 +485,7 @@ struct N(v: int public);
 let totals = values |> reduce(N(0), `⊕);
 ```
 
-A static member operator is named through its type, in the same way:
+Name a static member operator through its type, in the same way:
 
 ```ghul
 struct V(x: int public) is
@@ -495,7 +495,7 @@ si
 let total = vectors |> reduce(V(0), V.`+);
 ```
 
-A built-in operator is named the same way. It has no method behind it, so the compiler synthesises one that applies the operator to its parameters, shared by every use of the operator at that type in the function body, and the delegate over it is built once. A bare spelling is resolved as the written operator expression would be over operands of the expected function type's parameter types - or of the tuple's element types where the type takes one tuple, as it does for a combinator that takes an argument pack as one tuple. The candidates and the overload resolution are those of the expression, so the operator is never taken from any one operand's type alone: it may be a static member of the right operand's type, or declared at namespace scope. In callee position - `` `-(10, *) ``, `` `+(*, 1) `` - the call resolves the spelling as it resolves any function group, from the candidates the written arguments' types supply, and a `*` is typed by the formal of the overload chosen. Instance operators take their left operand as a receiver and are reached by a function literal in either position.
+Name a built-in operator the same way. It doesn't have a method behind it, so the compiler synthesises one that applies the operator to its parameters. Every use of the operator at that type in the function body shares this method, and the compiler builds the delegate over it once. The compiler resolves a bare spelling the same way it would resolve the written operator expression, with operands of the expected function type's parameter types. If that type takes one tuple, as it does for a combinator that takes an argument pack as one tuple, the operands have the tuple's element types. The candidates and the overload resolution are those of the expression, so the operator is never taken from any one operand's type alone: it can be a static member of the right operand's type, or declared at namespace scope. In callee position - `` `-(10, *) ``, `` `+(*, 1) `` - the call resolves the spelling as it resolves any function group, from the candidates the written arguments' types supply, and a `*` gets the type of the matching parameter of the chosen overload. Instance operators take their left operand as a receiver, so in either position you reach them with a function literal.
 
 ```ghul
 let total = xs |> reduce(0, `+);                     // int.`+
@@ -504,9 +504,9 @@ let scaled = zip(xs, ys, `*);
 let compare: System.Comparison[int] = `<>;
 ```
 
-A type named as a value is its constructor, and takes the same route: the expected function type's parameter types pick the constructor through overload resolution, as a call's argument types would, and the synthesised function constructs the type from its parameters. A generic type binds its type arguments from those parameter types, or from the expected return type where it is settled, so `words |> map(BOX)` constructs `BOX[string]` over a `string{}`. Type arguments that neither pins are an error, and are written on the name: `BOX[int]`. A slot that takes an argument pack as one tuple takes a constructor of the tuple's elements where none takes the tuple itself, so `pairs |> map(PERSON)` constructs from each pair. A scalar's converting constructor is a value too: `xs |> map(double)`. An abstract class, a trait and a tuple have no constructor to take.
+A type named as a value is its constructor, and takes the same route: the compiler picks the constructor by overload resolution on the expected function type's parameter types, as it would on a call's argument types, and the synthesised function constructs the type from its parameters. A generic type binds its type arguments from those parameter types, or from the expected return type if that is settled, so `words |> map(BOX)` constructs `BOX[string]` over a `string{}`. If neither of these fixes a type argument, that is an error. Write such type arguments on the name: `BOX[int]`. If no constructor takes the tuple itself, a slot that takes an argument pack as one tuple takes a constructor of the tuple's elements, so `pairs |> map(PERSON)` constructs from each pair. A scalar's converting constructor is a value too: `xs |> map(double)`. An abstract class, a trait and a tuple don't have a constructor to take.
 
-A built-in operator that mentions a type parameter of the enclosing function is a value at that type too, under the same rules as applying it in the body: `` `== `` is a `(T, T) -> bool` inside `same[T]`. A spelling that is derived from another operator - `<`, `<=`, `>` and `>=` from `<>`, `!=` from `==`, `!~` from `=~` - names no function.
+A built-in operator that mentions a type parameter of the enclosing function is a value at that type too, under the same rules as applying it in the body: `` `== `` is a `(T, T) -> bool` inside `same[T]`. A spelling that is derived from another operator - `<`, `<=`, `>` and `>=` from `<>`, `!=` from `==`, `!~` from `=~` - doesn't name a function.
 
 ## collections and pipes
 
@@ -516,15 +516,15 @@ GHUL.md describes how to dispose a sequence that holds a resource, by taking its
 return cursor(use IO.File.read_lines(path).iterator) |> skip(wanted - 1) |> first()
 ```
 
-The `undisposed-source` warning reports a read that can stop before the end of a resource-holding source when nothing holds the source. Such a read is an early-exit terminal or stage, such as `first`, `find`, `any`, `all`, `only` or `take`, or a `for` loop whose body can `break` out of the loop or `return`. The call to the source must be the read's source, or be reached from the read's source through other pipe stages. A read to the end lets the source close itself, and gives no warning. A stage that reads all of its source before it passes anything on, such as `sort` or `reverse`, gives no warning either. The warning does not follow a sequence that is first stored in a local variable, a field or anywhere else.
+The `undisposed-source` warning reports a read that can stop before the end of a resource-holding source when the source isn't held. Such a read is an early-exit terminal or stage, such as `first`, `find`, `any`, `all`, `only` or `take`, or a `for` loop whose body can `break` out of the loop or `return`. The call to the source must be the read's source, or be reached from the read's source through other pipe stages. A read to the end lets the source close itself, so the compiler doesn't warn. The compiler doesn't warn about a stage that reads all of its source before it passes anything on, such as `sort` or `reverse`, either. The warning does not follow a sequence that is first stored in a local variable, a field or anywhere else.
 
-`undisposed-source` also reports a reader, a stream or a writer made in the argument list of a `Ghul.Pipes` function that borrows it, such as `lines`, `chars`, `bytes`, `chunks` or `write_lines`: `IO.File.open_text(path) |> lines()` with no `use`. The function never disposes what it borrows. A reader that arrives as a parameter, or is held in a local, gives no warning.
+`undisposed-source` also reports a reader, a stream or a writer made in the argument list of a `Ghul.Pipes` function that borrows it, such as `lines`, `chars`, `bytes`, `chunks` or `write_lines`: `IO.File.open_text(path) |> lines()` without `use`. The function never disposes what it borrows. The compiler doesn't warn about a reader that arrives as a parameter, or is held in a local.
 
-`use-escapes` reports a lazy sequence that reads a value `use` holds, where the sequence leaves the block that disposes the value: a `return` operand, an expression body, or a `yield`. The sequence is a pipe, a bare `T{}` or the `T[]` that `list()` gives. Its root is a `use E`, or a local declared with `let use`, reached through the `Ghul.Pipes` stages built on it. Read the sequence where it is made, into a collection with a constructor such as `LIST()` or `ARRAY()`, or move the `use` to the caller. `list()` does not read the sequence there: its `T[]` is filled as it is read. The warning does not follow a sequence stored in a field or captured by a function literal.
+`use-escapes` reports a lazy sequence that reads a value `use` holds, if the sequence leaves the block that disposes the value: a `return` operand, an expression body, or a `yield`. The sequence is a pipe, a bare `T{}` or the `T[]` that `list()` gives. Its root is a `use E`, or a local declared with `let use`, reached through the `Ghul.Pipes` stages built on it. Read the sequence where it is made, into a collection with a constructor such as `LIST()` or `ARRAY()`, or move the `use` to the caller. `list()` does not read the sequence there: its `T[]` is filled as it is read. The warning does not follow a sequence stored in a field or captured by a function literal.
 
 ## displaying values
 
-A type chooses how it is displayed by implementing `Ghul.Displayable`. Its one method writes the value through a `Ghul.DISPLAY_STATE`. Write a child value with `state.render(child)`, not with `$(child)`. The state holds the element limit and the values already being written, and a new call to `$` starts without them. `state.mode` says whether the text is for `$` (`DisplayMode.CLEAN`) or for `inspect` (`DisplayMode.DETAILED`):
+A type chooses how it is displayed by implementing `Ghul.Displayable`. Its one method writes the value through a `Ghul.DISPLAY_STATE`. Write a child value with `state.render(child)`, not with `$(child)`. The state holds the element limit and the values already being written, and a new call to `$` starts without them. `state.mode` is `DisplayMode.CLEAN` if the text is for `$`, or `DisplayMode.DETAILED` if it is for `inspect`:
 
 ```ghul
 use Ghul
@@ -541,6 +541,6 @@ $(SCORE(3))                       // [3]
 inspect(SCORE(3))                 // [3 points]
 ```
 
-Code can also construct a `DISPLAY_STATE` directly, with a mode and a different element limit, and write into it. `DISPLAY_STATE(DisplayMode.CLEAN, 3)` writes `[1, 2, 3, 4, 5]` as `[1, 2, 3, ...]`. Read the text with `to_string()`.
+You can also construct a `DISPLAY_STATE` directly, with a mode and a different element limit, and write into it. `DISPLAY_STATE(DisplayMode.CLEAN, 3)` writes `[1, 2, 3, 4, 5]` as `[1, 2, 3, ...]`. Read the text with `to_string()`.
 
-`Displayable` changes the text that `$` and `inspect` produce for a value. `Ghul.Renderable` offers the same value in other media, such as an image, which a host such as a notebook can show instead of the text. Its `representations()` gives each representation as a MIME type and its content, best first. The host chooses which MIME types it shows, and the text that `$` writes is the fallback. A host that shows output in a web page does not insert `text/html` or `image/svg+xml` from a value into its own document.
+`Displayable` changes the text that `$` and `inspect` produce for a value. `Ghul.Renderable` provides the same value in other media, such as an image, which a host such as a notebook can show instead of the text. Its `representations()` gives each representation as a MIME type and its content, best first. The host chooses which MIME types it shows, and the text that `$` writes is the fallback. A host that shows output in a web page does not insert `text/html` or `image/svg+xml` from a value into its own document.
