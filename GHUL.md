@@ -492,6 +492,7 @@ A **two-dimensional array** of `E` is written `E[,]`, and a three-dimensional on
 - `lengths` is the extents as a tuple, `(rows, columns)` or `(planes, rows, columns)`.
 - `elements` is every element, row by row.
 - On an `E[,]`, `columns` is the list of its columns, and `transpose` is the `E[,]` with rows and columns swapped, so `m.transpose[j, i]` is `m[i, j]`. Both are read-only views, not copies, so they show later changes to a `MATRIX`; `ARRAY_2(m.transpose)` makes a copy.
+- On an `E[,]`, `m.minor(i, j)` is the `E[,]` without row `i` and column `j`, also a read-only view.
 - `=~` compares element by element, and is true only for equal extents.
 
 A **matrix literal** writes an `E[,]` directly: inside one pair of brackets, `;` ends a row, so `[1, 2; 3, 4]` is a 2 by 2 `int[,]` without any annotation around it. The compiler joins its element type from its elements, as it does for a list literal, or takes it from an `E[,]` expected of it. You can also name the element type with `[...]: E`. The rows must all have the same length, and an empty row is an error. A `;` can end the last row, and a literal written over several lines usually puts one row on each:
@@ -520,19 +521,20 @@ m.columns[2]     // [3, 6]
 m.transpose      // [[1, 4], [2, 5], [3, 6]]
 ```
 
-`MATRIX(...)` builds a mutable two- or three-dimensional array, which `m[i, j] = v` assigns to. It takes the rows or planes to copy, or a source and the extents to fill row by row from it, reading only as many elements as it needs: `MATRIX([[1, 2], [3, 4]])`, `MATRIX([[[1, 2]], [[3, 4]]])`, `repeat('.') |> MATRIX(5, 4)` and `from(1) |> MATRIX(2, 3, 4)`. `MATRIX` throws if the rows of a rows or planes argument aren't all one length, or if a source has too few elements. The read-only `Collections.ARRAY_2` and `Collections.ARRAY_3` that literals build take the same arguments: `ARRAY_2(rows)`, `ARRAY_2(source, r, c)`, `ARRAY_3(planes)` and `ARRAY_3(source, p, r, c)`, with the pipe form `repeat(0) |> ARRAY_2(3, 3)`. A .NET multidimensional array is a different type, and you can't use it from ghūl (see [.NET interop](#net-interop)).
+`MATRIX(...)` builds a mutable two- or three-dimensional array, which `m[i, j] = v` assigns to. It takes the rows or planes to copy, or a source and the extents to fill row by row from it, reading only as many elements as it needs: `MATRIX([[1, 2], [3, 4]])`, `MATRIX([[[1, 2]], [[3, 4]]])`, `repeat('.') |> MATRIX(5, 4)` and `from(1) |> MATRIX(2, 3, 4)`. `MATRIX` throws if the rows of a rows or planes argument aren't all one length, or if a source has too few elements. The read-only `Collections.ARRAY_2` and `Collections.ARRAY_3` that literals build take the same arguments: `ARRAY_2(rows)`, `ARRAY_2(source, r, c)`, `ARRAY_3(planes)` and `ARRAY_3(source, p, r, c)`, with the pipe form `repeat(0) |> ARRAY_2(3, 3)`. Each also takes a function of the row and column in place of a source: `((r, c) => r * c) |> ARRAY_2(9, 9)`. On a two-dimensional `MATRIX`, `m[i] = row` replaces row `i`, which must have one element for each column, and `m.swap_rows(i, j)` exchanges two rows. A .NET multidimensional array is a different type, and you can't use it from ghūl (see [.NET interop](#net-interop)).
 
 `VECTOR(...)` builds a `Collections.VECTOR[E]`, a mutable list of fixed length that `v[i] = x` assigns to. It takes a sequence to copy, or a source and a length to read that many elements from: `VECTOR([1, 2, 3])` and `repeat(false) |> VECTOR(100)`. `VECTOR` throws if the length is negative or the source has too few elements. It is an `E[]`, so it reads, counts and iterates like any list, and `Ghul.LinearAlgebra` takes it as a vector. Use it only if you assign to a fixed-length table by index, and use a `LIST` otherwise.
 
 **Linear algebra** is in `Ghul.LinearAlgebra`, which `use default` doesn't import. With `use Ghul.LinearAlgebra`, an `E[]` is a vector and an `E[,]` a matrix, for any numeric `E`. The operators are:
 
-- `+`, `-` and `⊙` (the element-wise product) between two vectors or two matrices of the same shape, and unary `-`.
+- `+`, `-`, `⊙` (the element-wise product) and `/` (element by element) between two vectors or two matrices of the same shape, and unary `-`.
+- `+` and `-` between a matrix and a scalar of the element type, with the scalar on either side, apply to each element.
 - `*` and `/` by a scalar of the element type, with the scalar on either side of `*`; `/` divides as the element type does, so an integer matrix's elements are truncated.
 - `*` between two matrices is the matrix product, and between a matrix and a vector treats the vector as a column (`m * v`) or a row (`v * m`).
 - `⋅` is the dot product of two vectors. `⊗` is the outer product of two vectors, and the Kronecker product of two matrices.
 - `×` is the cross product of two vectors of three elements.
 - Each product also has a name, for code typed without the symbols and for pipes: `dot(a, b)`, `cross(a, b)`, `outer(a, b)`, `kronecker(m, n)` and `hadamard(a, b)` (vectors or matrices), so `u |> dot(v)` is `u ⋅ v`. Each compiles to the same code as its symbol.
-- `m ** n` raises a square matrix to an `int` power, and `m ** 0` is the identity.
+- `m ** n` raises a square matrix to an `int` power, and `m ** 0` is the identity. `hadamard_power(a, n)` raises each element of a vector or matrix to a non-negative `int` power instead.
 
 `identity[E](n)` is the `n` by `n` identity, and takes its element type from the context if there is one: `let i: double[,] = identity(3)`. `norm(v)` is the length of a `double` or `single` vector. `trace(m)` and `determinant(m)` work for any numeric element type; `determinant` is exact for the integer types. `inverse(m)`, `solve(m, v)` and `solve(m, b)` (with a right-hand side to each column of `b`) work over `double` and `single`, and on .NET over `decimal` and `complex` too. Each result is a new array or two-dimensional array. These functions throw `ArgumentException` with both shapes in the message if the operands' shapes don't fit, if a matrix isn't square where a square one is needed, or if a matrix is singular. The order in which a dot product or a matrix product sums its terms isn't specified, so a floating-point result can differ in its last places between targets.
 
