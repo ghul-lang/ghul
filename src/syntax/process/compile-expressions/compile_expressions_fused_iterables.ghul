@@ -148,14 +148,26 @@ namespace Syntax.Process is
         _lower_chain_roots(roots: CHAIN_ROOT[]) is
             // Outermost first: a root in a stage of another is compiled
             // again when that stage is inlined, so it is lowered after, in
-            // the stage's new home. A root is recorded when its call has
+            // the stage's new home, before the outer generator's parameters
+            // are fixed (_lower_chain_roots_inlined_into). A root is recorded when its call has
             // compiled, which is after any root inside it, so the outermost
             // are last. Lowering compiles what it inlines again, which must
             // not record roots of its own.
             _lowering_chain_roots = true
 
+            let pending = Collections.LIST[CHAIN_ROOT]()
+            let outer_pending = _pending_chain_roots
+
             for index in 0..roots.count do
-                let root = roots[roots.count - 1 - index]
+                pending.add(roots[roots.count - 1 - index])
+            od
+
+            _pending_chain_roots = pending
+
+            while pending.count > 0 do
+                let root = pending[0]
+
+                pending.remove_at(0)
 
                 _logger.speculate()
                 _symbol_use_locations.speculate()
@@ -168,10 +180,58 @@ namespace Syntax.Process is
                 yrt
             od
 
+            _pending_chain_roots = outer_pending
             _lowering_chain_roots = false
         si
 
         _lowering_chain_roots: bool
+
+        // The roots _lower_chain_roots has still to lower, outermost first.
+        _pending_chain_roots: Collections.LIST[CHAIN_ROOT]?
+
+        // Lower now each pending root written inside a stage that has just
+        // been inlined into `generator`. Each one's call is in the
+        // generator's body, so what its own generator is passed is read
+        // through `generator`, which has to know every such value before
+        // its own parameters are fixed.
+        _lower_chain_roots_inlined_into(generator: Semantic.Symbols.FUSED_ITERABLE_GENERATOR) is
+            let pending = _pending_chain_roots
+
+            if !pending? then
+                return
+            fi
+
+            let index mut = 0
+
+            while index < pending.count do
+                let root = pending[index]
+
+                if _is_emitted_into(root.function, generator) then
+                    pending.remove_at(index)
+
+                    _lower_chain_root(root.call, root.function, root.context, root.scope)
+                else
+                    index = index + 1
+                fi
+            od
+        si
+
+        // Whether `function` is a literal whose body is emitted into
+        // `target`: inlined into it, directly or through further inlined
+        // literals.
+        _is_emitted_into(function: Semantic.Symbols.Function?, target: Semantic.Symbols.Function) -> bool is
+            let current mut = function
+
+            while let closure: Semantic.Symbols.Closure = current /\ closure.is_inlined do
+                current = closure.inlined_into!.method
+
+                if current == target then
+                    return true
+                fi
+            od
+
+            return false
+        si
 
         _lower_chain_root(
             call: Trees.Expressions.CALL,
@@ -270,6 +330,8 @@ namespace Syntax.Process is
 
                 return
             fi
+
+            _lower_chain_roots_inlined_into(generator)
 
             // What the call passes: the source, then each value the stages
             // read from outside, loaded where the chain is written - a boxed
