@@ -2175,6 +2175,33 @@ await client.send_line("hello")!
 write_line("{await client.receive_line()!}")   // hello
 ```
 
+### signals and processor time
+
+`Process.next_signal(signal)` waits for a signal sent to the program: `INTERRUPT`, which Ctrl-C sends at a terminal, `TERMINATE` or `HANG_UP`. It gives a `Concurrency.Future` of a `Result`, whose value is the signal. From the first call for a signal, that signal no longer ends the program. If one arrives while no call is waiting, the next call returns it straight away.
+
+```ghul
+use default
+use Process.Signal
+
+tick() -> Concurrency.Future is
+    do
+        write_line("working")
+        await Concurrency.sleep(1000)
+    od
+si
+
+Concurrency.detach(tick())
+
+await Process.next_signal(Signal.INTERRUPT)!
+write_line("stopping")
+```
+
+On the `wasm` target, you need Node 24 or later to handle signals, and a signal arrives only while the program is waiting for something. In a browser, `next_signal` fails with `IO.Error.UNSUPPORTED`. To send a signal to your own program, get its process number from `Process.id()`.
+
+`Process.processor_time()` is the processor time the program has used so far, over all its threads, as a `Time.TimeSpan`. Subtract two readings to time a piece of work without counting the time the program spent waiting.
+
+You need `ghul.runtime` 63.12 or later for `next_signal`, `id` and `processor_time`.
+
 ### generators
 
 A function that returns `T{}` (an `Iterable[T]`) and contains `yield` is a *generator*. Each `yield` gives the next element to the consumer and suspends the function. The function resumes at the same point when the consumer asks for another element. The generator produces its elements lazily, so it can produce an unbounded sequence.
