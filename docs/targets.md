@@ -125,7 +125,7 @@ Only values that the machine lays out in the same way on both sides can cross:
 - On .NET and llvm, a reference, such as `int ref` or `word ref`, crosses as the address of the slot, so a C out-parameter such as `int *` or `sqlite3 **` writes into a local or a field. The address is valid for the call only.
 - On .NET and llvm, an `ARRAY[ubyte]` crosses as the address of its first byte, so the foreign function reads or writes the array's own bytes. The length is a separate argument that the declaration has and the caller passes, as in C. A length greater than the array's count is the caller's bug, and the length isn't checked. The address is valid for the call only, and the callee must not keep it.
 - On .NET and llvm, a reference to a struct marked `@layout("c")`, such as `TM ref`, crosses as the address of the struct, so a C function that takes a `struct tm *` reads and writes its fields. The address is valid for the call only. On .NET, a struct that the platform's marshalling cannot pass in place, such as one with a `bool`, `char` or reference field, fails at the call with .NET's marshalling exception.
-- Pointers cross on .NET only.
+- On .NET and llvm, a pointer type such as `ubyte ptr` crosses as a C pointer, as a parameter or a result.
 - On .NET and llvm, a function type whose parameters and result are numbers or `word`, or whose result is `void`, crosses as a pointer to a C function, so foreign code can call back into the program. A `bool` or `char` in it is an error at the parameter. See the callback rules below.
 
 Any other type, such as a class, a tuple, another kind of array, or another function type, is an error at the parameter. If a foreign function keeps a pointer it was given after it returns, the behaviour is undefined, as with any marshalled call. A function pointer is the exception.
@@ -171,7 +171,7 @@ gmtime(time: long ref, result: TIME_PARTS ref) -> word
 
 On llvm, `Ghul.Interop.read` and `write` read and write a value of any type at an address, and `elements` gives the address of an array's first element. An `ARRAY[T]` of a struct holds its elements in place, one after another, as a C array of the struct does, and an array of references holds one pointer after another.
 
-On llvm, a pointer type such as `int ptr` holds an address at the width of a `word`; on .NET it is an unmanaged pointer. `cast int ptr(address)` makes a pointer from a `word`, and `cast word(p)` gives the address back. `p!` reads the value at the address, and `p! = v` writes it. The compiler reports an `unsafe-pointer` warning at each cast that makes a pointer, and at each read or write through one.
+A pointer type such as `int ptr` is a C pointer on llvm and an unmanaged pointer on .NET. `cast int ptr(address)` makes a pointer from a `word`, and `cast word(p)` gives the address back. `p!` reads the value at the address, and `p! = v` writes it. The compiler reports an `unsafe-pointer` warning at each cast that makes a pointer, and at each read or write through one.
 
 On llvm, the declaration of a function that returns a string must use a named argument to state who owns the text. A string return is an error on .NET. On wasm, a string return doesn't need a named argument. The two values are:
 
