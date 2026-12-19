@@ -454,7 +454,7 @@ namespace IR.LLVMTarget is
                 _optional_type(inner)
             elif let scalar = _scalar(type) then
                 LLVM_TYPES.value_type(scalar)
-            elif _is_string(_specialize(type)) \/ LLVM_TYPES.is_array(_specialize(type)) \/ LLVM_TYPES.is_object_reference(_specialize(type)) then
+            elif _is_string(_specialize(type)) \/ LLVM_TYPES.is_array(_specialize(type)) \/ LLVM_TYPES.is_object_reference(_specialize(type)) \/ LLVM_TYPES.is_pointer(_specialize(type)) then
                 Types.pointer
             else
                 _objects?.held_type(_specialize(type))
@@ -1560,7 +1560,24 @@ namespace IR.LLVMTarget is
                 _store_stored(value, store.type, pointer)
             fi
         si
-        visit(wrapper: Values.TYPE_WRAPPER) is gen(wrapper.value) si
+        // A cast between a pointer and a `word` or `uword` changes how the
+        // address is held; any other wrapper changes only the type.
+        visit(wrapper: Values.TYPE_WRAPPER) is
+            let to_pointer = LLVM_TYPES.is_pointer(_specialize(wrapper.type))
+            let from_pointer = LLVM_TYPES.is_pointer(_specialize(wrapper.value.type))
+
+            if to_pointer == from_pointer then
+                gen(wrapper.value)
+            elif let held = _value_of(wrapper.value) then
+                _push(
+                    if to_pointer then
+                        _current.convert(Conversion.INTEGER_TO_POINTER, held, Types.pointer)
+                    else
+                        _current.convert(Conversion.POINTER_TO_INTEGER, held, Types.i64)
+                    fi
+                )
+            fi
+        si
         visit_address(wrapper: Values.TYPE_WRAPPER) is _push_address_of(wrapper.value) si
         visit(wrapper: Values.WRAPPER) is
             assert wrapper.value? else "generate wrapper without value"
@@ -2031,7 +2048,7 @@ namespace IR.LLVMTarget is
                 _report("the address of a value")
             fi
         si
-        // A reference is a pointer to where its value is held.
+        // A reference or a pointer is the address where its value is held.
         visit(deref: Values.DEREF) is
             if !_stored(deref.type)? then
                 _report("a reference to {deref.type}")
@@ -3557,6 +3574,8 @@ namespace IR.LLVMTarget is
                 _interop_access(call.innate_name =~ "interop.write", call.function.generic_arguments[0], call.arguments)
             elif call.innate_name =~ "interop.elements" then
                 _interop_elements(call.arguments[0])
+            elif call.innate_name =~ "pointer.offset" then
+                _pointer_offset(call.function.generic_arguments[0], call.arguments)
             elif call.innate_name.starts_with("atomic.") then
                 _lower_atomic(call.innate_name, call.function.generic_arguments[0], call.arguments)
             elif call.is_lowered then
@@ -3608,6 +3627,21 @@ namespace IR.LLVMTarget is
             else
                 _push(_widen(_current.load(stored, at, 1), type))
             fi
+        si
+
+        // The address `arguments[1]`, an `int`, elements of `type` past the
+        // pointer in `arguments[0]`, as C adds to a pointer.
+        _pointer_offset(type: Type, arguments: Value[]) is
+            let pointer = _value_of(arguments[0])
+            let count = _value_of(arguments[1])
+            let stored = _stored(type)
+
+            if !pointer? \/ !count? \/ !stored? then
+                _report("pointer arithmetic on {type}")
+                return
+            fi
+
+            _push(_current.element_pointer(stored, pointer, [count], false))
         si
 
         // An atomic operation on the `T` that `arguments[0]`, a `T ref`,
@@ -3693,6 +3727,8 @@ namespace IR.LLVMTarget is
                     _interop_access(operation =~ "interop.write", function.generic_arguments[0], arguments)
                 elif operation =~ "interop.elements" then
                     _interop_elements(arguments[0])
+                elif operation =~ "pointer.offset" then
+                    _pointer_offset(function.generic_arguments[0], arguments)
                 elif operation.starts_with("atomic.") then
                     _lower_atomic(operation, function.generic_arguments[0], arguments)
                 elif operation =~ "build.version" then
@@ -4219,6 +4255,10 @@ namespace IR.LLVMTarget is
                     parameter_types.add(Types.pointer)
                     parameter_attributes.add(null)
                     values.add(_current.select(is_null, LLVM.Values.null_pointer, first))
+                elif LLVM_TYPES.is_pointer(_specialize(formal)) then
+                    parameter_types.add(Types.pointer)
+                    parameter_attributes.add(null)
+                    values.add(value)
                 elif _is_string(_specialize(formal)) then
                     let text = _current.select(_current.compare(IntegerPredicate.EQ, value, LLVM.Values.null_pointer), strings.literal(""), value)
                     let buffer = _c_string(strings, text)
@@ -4235,13 +4275,14 @@ namespace IR.LLVMTarget is
 
             let result_scalar = if LLVM_TYPES.is_void(result) then null else _scalar(result) fi
             let answers_string = !LLVM_TYPES.is_void(result) /\ !result_scalar? /\ _is_string(result)
+            let answers_pointer = !LLVM_TYPES.is_void(result) /\ !result_scalar? /\ LLVM_TYPES.is_pointer(_specialize(result))
 
             let result_type =
                 if LLVM_TYPES.is_void(result) then
                     LLVM.Type.VOID
                 elif let scalar = result_scalar then
                     _c_type(scalar)
-                elif answers_string then
+                elif answers_string \/ answers_pointer then
                     Types.pointer
                 else
                     null
@@ -4313,16 +4354,18 @@ namespace IR.LLVMTarget is
             fi
 
             if let failure = import.failure, e = errno then
-                _push_extern_result(import, failure, answer, e, result_scalar, answers_string)
+                _push_extern_result(import, failure, answer, e, result_scalar, answers_string, answers_pointer)
             else
-                _push_extern_answer(import, answer, result_scalar, answers_string)
+                _push_extern_answer(import, answer, result_scalar, answers_string, answers_pointer)
             fi
         si
 
         // The answer of a foreign function, as the ghūl value it stands for.
-        _push_extern_answer(import: Semantic.EXTERN_IMPORT, answer: LLVM.Value, result_scalar: Scalar?, answers_string: bool) is
+        _push_extern_answer(import: Semantic.EXTERN_IMPORT, answer: LLVM.Value, result_scalar: Scalar?, answers_string: bool, answers_pointer: bool) is
             if let scalar = result_scalar then
                 _push(_from_c(answer, scalar))
+            elif answers_pointer then
+                _push(answer)
             elif answers_string then
                 let release = if import.result == Semantic.ExternResult.TAKE then import.deallocator ?? "free" else null fi
 
@@ -4333,7 +4376,7 @@ namespace IR.LLVMTarget is
         // The Result[T, int] an `errno =` declaration answers: ERROR with the
         // errno where the answer, or for `errno = "set"` the errno, says the
         // call failed, and OK with the answer otherwise.
-        _push_extern_result(import: Semantic.EXTERN_IMPORT, failure: Semantic.EXTERN_FAILURE, answer: LLVM.Value, errno: LLVM.Value, result_scalar: Scalar?, answers_string: bool) is
+        _push_extern_result(import: Semantic.EXTERN_IMPORT, failure: Semantic.EXTERN_FAILURE, answer: LLVM.Value, errno: LLVM.Value, result_scalar: Scalar?, answers_string: bool, answers_pointer: bool) is
             let failed =
                 case failure.kind
                 when Semantic.ExternFailureKind.SET then
@@ -4341,7 +4384,7 @@ namespace IR.LLVMTarget is
                 when Semantic.ExternFailureKind.NEGATIVE then
                     _current.compare(IntegerPredicate.SLT, answer, LLVM.Values.integer(answer.type, 0n))
                 else
-                    if answers_string then
+                    if answers_string \/ answers_pointer then
                         _current.compare(IntegerPredicate.EQ, answer, LLVM.Values.null_pointer)
                     else
                         _current.compare(IntegerPredicate.EQ, answer, LLVM.Values.integer(answer.type, bigint(failure.value)))
@@ -4365,7 +4408,7 @@ namespace IR.LLVMTarget is
             _current.branch(join)
 
             _start(on_success)
-            _push_extern_answer(import, answer, result_scalar, answers_string)
+            _push_extern_answer(import, answer, result_scalar, answers_string, answers_pointer)
 
             if let ok = _construct(import.ok_constructor!, [Values.STACK_TOP(import.answered!)], "Result.OK") then
                 _current.store(ok, slot, 0)
