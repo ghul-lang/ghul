@@ -2016,7 +2016,13 @@ namespace IR.LLVMTarget is
         si
 
         visit(size_of: Values.SIZE_OF) is
-            _push(LLVM.Values.i32(_size_of(size_of.measured)))
+            let held = if let scalar = _scalar_of(_specialize(size_of.type)) then LLVM_TYPES.value_type(scalar) else null fi
+
+            if held == Types.i64 then
+                _push(LLVM.Values.integer(Types.i64, bigint(_size_of(size_of.measured))))
+            else
+                _push(LLVM.Values.i32(_size_of(size_of.measured)))
+            fi
         si
 
         // The bytes a value of `type` takes where it is stored, as an array's
@@ -2588,6 +2594,44 @@ namespace IR.LLVMTarget is
             _push(result)
         si
 
+        // Arithmetic the shared lowering builds for the pointer operators: a
+        // pointer plus or minus a byte count, which is an offset from it, or
+        // one pointer minus another, which is the bytes between them. False
+        // when no operand is a pointer.
+        _pointer_arithmetic(arithmetic: Values.ARITHMETIC) -> bool is
+            if arithmetic.operands.count != 2 \/ !LLVM_TYPES.is_pointer(_specialize(arithmetic.operands[0].type)) then
+                return false
+            fi
+
+            let left = _value_of(arithmetic.operands[0])
+            let right = _value_of(arithmetic.operands[1])
+
+            if !left? \/ !right? then
+                return true
+            fi
+
+            let is_subtract = arithmetic.operation == ArithmeticOperation.SUBTRACT
+
+            if LLVM_TYPES.is_pointer(_specialize(arithmetic.operands[1].type)) /\ is_subtract then
+                _push(
+                    _current.binary(
+                        BinaryOperator.SUB,
+                        IntegerFlags.NONE,
+                        _current.convert(Conversion.POINTER_TO_INTEGER, left, Types.i64),
+                        _current.convert(Conversion.POINTER_TO_INTEGER, right, Types.i64)
+                    )
+                )
+            elif is_subtract \/ arithmetic.operation == ArithmeticOperation.ADD then
+                let offset = if is_subtract then _current.binary(BinaryOperator.SUB, IntegerFlags.NONE, LLVM.Values.integer(Types.i64, 0n), right) else right fi
+
+                _push(_current.element_pointer(Types.i8, left, [offset], false))
+            else
+                _report("arithmetic on {arithmetic.operands[0].type}")
+            fi
+
+            return true
+        si
+
         visit(negation: Values.NOT) is
             if let value = _value_of(negation.value) then
                 _push(_current.binary(BinaryOperator.XOR, IntegerFlags.NONE, value, LLVM.Values.boolean(true)))
@@ -2595,6 +2639,10 @@ namespace IR.LLVMTarget is
         si
 
         visit(arithmetic: Values.ARITHMETIC) is
+            if _pointer_arithmetic(arithmetic) then
+                return
+            fi
+
             let type = _specialize(arithmetic.type)
             let held = if let scalar = _scalar_of(type) then LLVM_TYPES.value_type(scalar) else null fi
 
@@ -3574,8 +3622,6 @@ namespace IR.LLVMTarget is
                 _interop_access(call.innate_name =~ "interop.write", call.function.generic_arguments[0], call.arguments)
             elif call.innate_name =~ "interop.elements" then
                 _interop_elements(call.arguments[0])
-            elif call.innate_name =~ "pointer.offset" then
-                _pointer_offset(call.function.generic_arguments[0], call.arguments)
             elif call.innate_name.starts_with("atomic.") then
                 _lower_atomic(call.innate_name, call.function.generic_arguments[0], call.arguments)
             elif call.is_lowered then
@@ -3627,21 +3673,6 @@ namespace IR.LLVMTarget is
             else
                 _push(_widen(_current.load(stored, at, 1), type))
             fi
-        si
-
-        // The address `arguments[1]`, an `int`, elements of `type` past the
-        // pointer in `arguments[0]`, as C adds to a pointer.
-        _pointer_offset(type: Type, arguments: Value[]) is
-            let pointer = _value_of(arguments[0])
-            let count = _value_of(arguments[1])
-            let stored = _stored(type)
-
-            if !pointer? \/ !count? \/ !stored? then
-                _report("pointer arithmetic on {type}")
-                return
-            fi
-
-            _push(_current.element_pointer(stored, pointer, [count], false))
         si
 
         // An atomic operation on the `T` that `arguments[0]`, a `T ref`,
@@ -3727,8 +3758,6 @@ namespace IR.LLVMTarget is
                     _interop_access(operation =~ "interop.write", function.generic_arguments[0], arguments)
                 elif operation =~ "interop.elements" then
                     _interop_elements(arguments[0])
-                elif operation =~ "pointer.offset" then
-                    _pointer_offset(function.generic_arguments[0], arguments)
                 elif operation.starts_with("atomic.") then
                     _lower_atomic(operation, function.generic_arguments[0], arguments)
                 elif operation =~ "build.version" then
