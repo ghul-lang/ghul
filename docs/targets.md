@@ -171,6 +171,8 @@ gmtime(time: long ref, result: TIME_PARTS ref) -> word
 
 On llvm, `Ghul.Interop.read` and `write` read and write a value of any type at an address, and `elements` gives the address of an array's first element. An `ARRAY[T]` of a struct holds its elements in place, one after another, as a C array of the struct does, and an array of references holds one pointer after another.
 
+On llvm, a pointer type such as `int ptr` holds an address at the width of a `word`; on .NET it is an unmanaged pointer. `cast int ptr(address)` makes a pointer from a `word`, and `cast word(p)` gives the address back, for `Ghul.Interop.read` and `write` or for a foreign function. Each cast that makes a pointer gets an `unsafe-pointer` warning.
+
 On llvm, the declaration of a function that returns a string must use a named argument to state who owns the text. A string return is an error on .NET. On wasm, a string return doesn't need a named argument. The two values are:
 
 - `result = "copy"` copies text that the callee keeps, as `getenv` returns it.
