@@ -180,6 +180,30 @@ namespace IR.Emitter is
             return builder.to_array()
         si
 
+        // A call to native code that follows the C calling convention.
+        unmanaged_call_signature(
+            argument_types: Semantic.Types.Type[],
+            argument_count: int,
+            result_type: Semantic.Types.Type
+        ) -> ARRAY[ubyte] is
+            let builder = BlobBuilder(16)
+
+            let return_encoder: ReturnTypeEncoder mut
+            let parameters: ParametersEncoder mut
+
+            BlobEncoder(builder)
+                .method_signature(SignatureCallingConvention.CDECL, 0, false)
+                .parameters(argument_count, return_encoder ref, parameters ref)
+
+            encode_return(return_encoder, result_type)
+
+            for i in 0..argument_count do
+                encode_type(parameters.add_parameter().`type(false), argument_types[i])
+            od
+
+            return builder.to_array()
+        si
+
         // An instance method taking nothing and returning the given
         // reference type, named by handle rather than by symbol: the
         // members that need this satisfy a framework interface no ghūl
@@ -389,7 +413,7 @@ namespace IR.Emitter is
         type_specification_signature(type: Semantic.Types.Type) -> ARRAY[ubyte] is
             let builder = BlobBuilder(16)
 
-            encode_type(BlobEncoder(builder).type_specification_signature(), type)
+            encode_held_type(BlobEncoder(builder).type_specification_signature(), type)
 
             return builder.to_array()
         si
@@ -460,15 +484,24 @@ namespace IR.Emitter is
                     is_emitted_as_instance(function))
                 .parameters(arguments.count + (if receiver? then 1 else 0 fi), return_type ref, parameters ref)
 
-            encode_return(
-                return_type,
-                if prefer_open then function.unspecialized_return_type ?? function.return_type else function.return_type fi)
+            let returned = if prefer_open then function.unspecialized_return_type ?? function.return_type else function.return_type fi
+
+            if (returned?.is_pointer ?? false) /\ _overrides_type_variable(function, -1) then
+                return_type.`type(false).int_ptr()
+            else
+                encode_return(return_type, returned)
+            fi
 
             if let r = receiver then
                 encode_type(parameters.add_parameter().`type(false), r)
             fi
 
-            for argument in arguments do
+            for (i, argument) in arguments |> Ghul.Pipes.index() do
+                if argument.is_pointer /\ _overrides_type_variable(function, i) then
+                    parameters.add_parameter().`type(false).int_ptr()
+                    continue
+                fi
+
                 // a function type crosses to foreign code as the delegate
                 // type made for it
                 if function.is_extern /\ argument.is_function then
@@ -484,6 +517,37 @@ namespace IR.Emitter is
             od
 
             return builder.to_array()
+        si
+
+        // Whether a member `function` overrides declares the parameter at
+        // `index`, or its result for -1, as a type variable. A pointer there
+        // is the type argument the variable stands for, so the override has
+        // to take it as `encode_held_type` writes one.
+        _overrides_type_variable(function: Semantic.Symbols.Function, index: int) -> bool is
+            let overridees = (cast Semantic.Symbols.Function?(function.root_specialized_from) ?? function).overridees
+
+            if !overridees? then
+                return false
+            fi
+
+            for o in overridees do
+                if let overridden: Semantic.Symbols.Function = o then
+                    let declared =
+                        if index < 0 then
+                            overridden.return_type
+                        elif index < overridden.arguments.count then
+                            overridden.arguments[index]
+                        else
+                            null
+                        fi
+
+                    if declared?.is_type_variable ?? false then
+                        return true
+                    fi
+                fi
+            od
+
+            return false
         si
 
         // The signature of the constructor every delegate type has, taking
@@ -613,6 +677,18 @@ namespace IR.Emitter is
             _encode_type(encoder, type, false)
         si
 
+        // Encodes `type` as a type argument, an array's element or the
+        // operand of an instruction. The runtime takes no pointer as a type
+        // argument and boxes none, so one is a native integer there, which
+        // is how the machine holds it either way.
+        encode_held_type(encoder: SignatureTypeEncoder, type: Semantic.Types.Type) is
+            if isa Semantic.Types.POINTER(type) then
+                encoder.int_ptr()
+            else
+                encode_type(encoder, type)
+            fi
+        si
+
         // Encodes `type` naming the class of a union or variant with a face
         // at the top level, and every type argument as a slot holds it.
         encode_class_type(encoder: SignatureTypeEncoder, type: Semantic.Types.Type) is
@@ -630,7 +706,7 @@ namespace IR.Emitter is
             fi
 
             if let array: Semantic.Types.ARRAY = type then
-                encode_type(encoder.szarray(), array.arguments[0])
+                encode_held_type(encoder.szarray(), array.arguments[0])
 
                 return
             fi
@@ -720,7 +796,7 @@ namespace IR.Emitter is
                     encoder.generic_instantiation(handle, arguments.count, classy.is_value_type)
 
                 for argument in arguments do
-                    encode_type(generic_arguments.add_argument(), argument)
+                    encode_held_type(generic_arguments.add_argument(), argument)
                 od
 
                 return

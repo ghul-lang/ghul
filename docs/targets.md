@@ -173,6 +173,10 @@ On llvm, `Ghul.Interop.read` and `write` read and write a value of any type at a
 
 A pointer type such as `int ptr` is a C pointer on llvm and an unmanaged pointer on .NET. `cast int ptr(address)` makes a pointer from a `word`, and `cast word(p)` gives the address back. `p!` reads the value at the address, and `p! = v` writes it. `p + n` and `p - n` move a pointer by a `word` count of its elements, and `p - q` gives the count between two pointers. The compiler reports an `unsafe-pointer` warning at each cast that makes a pointer, and at each read or write through one.
 
+`cast (int) -> int(address)` makes a function value from the address of a C function, or of machine code that follows the C calling convention. Each parameter and the result must be a number, a `word`, a `uword` or a pointer, and the result can also be `void`. A `bool` or `char` is an error at the cast, as it is in a callback. The compiler reports an `unsafe-pointer` warning at the cast.
+
+On .NET, a pointer type that is a type argument, such as the `int ptr` in `LIST[int ptr]` or in `(int ptr) -> int`, is stored as a `System.IntPtr`, because the CLR doesn't allow a pointer there. Another assembly that uses such a declaration gets a `word` in its place.
+
 On llvm, the declaration of a function that returns a string must use a named argument to state who owns the text. A string return is an error on .NET. On wasm, a string return doesn't need a named argument. The two values are:
 
 - `result = "copy"` copies text that the callee keeps, as `getenv` returns it.
@@ -223,6 +227,7 @@ On wasm, the module must be empty, and the name is looked up in `options.externs
 On the `wasm` target, a .NET API exists only if the core library declares it. If a program calls any other .NET API, the compiler reports a name-not-found error, as for any other missing name. A construct that the `wasm` target can never support is reported where it is written:
 
 - a pointer type, as `pointer types not supported on the 'wasm' target`
+- a cast from an address to a function type, as `a cast from an address to a function type not supported on the 'wasm' target`
 - an `IL.` pragma, which states a fact about an assembly, as `pragma 'IL.name' not supported on the 'wasm' target`
 - a mutable local that a closure captures, passed by `ref`, as `on wasm, 'n' cannot be passed by reference because a closure captures it`, and a method that can change a struct, called on a captured struct local, as `on wasm, a method that can change 'c' cannot be called on it because a closure captures it`. Both are reported where the call is written, with a help message that says to use a local of its own or a copy and assign the result back. On `dotnet` and `llvm` the callee's write reaches the closures, with `ghul.runtime` 42 or later
 
