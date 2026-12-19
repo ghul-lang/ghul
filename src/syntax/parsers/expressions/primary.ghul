@@ -176,12 +176,17 @@ namespace Syntax.Parsers.Expressions is
         si
 
         // The rows after the first of a matrix literal, `[1, 2; 3, 4]`: each
-        // `;` at the literal's own depth ends a row. Their elements are added
-        // to `elements` after the first row's, and the number written in
-        // each row is answered. A `;` just before the `]` ends the last row.
-        _parse_matrix_rows(context: CONTEXT, start: LOCATION, elements: Trees.Expressions.LIST) -> Collections.LIST[int] is
+        // `;` at the literal's own depth ends a row, and a run of them ends a
+        // part of higher rank too, `;;` a plane. Their elements are added to
+        // `elements` after the first row's, the number of `;` before each
+        // row is added to `separators`, 0 before the first, and the number
+        // of elements written in each row is answered. One `;` just before
+        // the `]` ends the last row.
+        _parse_matrix_rows(context: CONTEXT, start: LOCATION, elements: Trees.Expressions.LIST, separators: Collections.LIST[int]) -> Collections.LIST[int] is
             let lengths = Collections.LIST[int]([elements.expressions.count])
             let row_start mut = start
+
+            separators.add(0)
 
             while context.current.token == Lexical.TOKEN.SEMICOLON do
                 if !_continues_matrix(context, start) then
@@ -192,18 +197,40 @@ namespace Syntax.Parsers.Expressions is
                     context.error(row_start::context.location, "matrix-literal-empty-row", "empty row in matrix literal")
                 fi
 
-                row_start = context.location
-                context.next_token()
+                let separator_start = context.location
+                let separator_end mut = separator_start
+                let count mut = 0
+
+                do
+                    separator_end = context.location
+                    count = count + 1
+                    context.next_token()
+
+                    if context.current.token != Lexical.TOKEN.SEMICOLON \/ !_continues_matrix(context, start) then
+                        break
+                    fi
+                od
 
                 if context.current.token == Lexical.TOKEN.SQUARE_CLOSE then
+                    if count > 1 then
+                        context.error(separator_start::separator_end, "matrix-literal-empty-row", "a matrix literal can end with one ';', not {count}")
+                    fi
+
                     break
                 fi
 
-                if context.current.token == Lexical.TOKEN.SEMICOLON then
-                    lengths.add(0)
-
-                    continue
+                if count >= Trees.TypeExpressions.ARRAY_.MAX_RANK then
+                    context.error(
+                        separator_start::separator_end,
+                        "unsupported-array-dimensions",
+                        "a run of {count} ';' makes this matrix literal {count + 1}-dimensional, and an array can have at most {Trees.TypeExpressions.ARRAY_.MAX_RANK} dimensions")
                 fi
+
+                if context.current.token == Lexical.TOKEN.SEMICOLON then
+                    break
+                fi
+
+                row_start = separator_end
 
                 let first = _list_parser.parse_element(context)
 
@@ -218,6 +245,7 @@ namespace Syntax.Parsers.Expressions is
                 od
 
                 lengths.add(row.expressions.count)
+                separators.add(count)
             od
 
             return lengths
@@ -555,9 +583,11 @@ namespace Syntax.Parsers.Expressions is
                             Trees.Expressions.LIST(context.location, Collections.LIST[Trees.Expressions.Expression]())
                         fi
 
+                    let row_separators = Collections.LIST[int]()
+
                     let row_lengths =
                         if context.current.token == Lexical.TOKEN.SEMICOLON then
-                            _parse_matrix_rows(context, start, elements)
+                            _parse_matrix_rows(context, start, elements, row_separators)
                         else
                             null
                         fi
@@ -575,7 +605,7 @@ namespace Syntax.Parsers.Expressions is
                         fi
 
                     if let lengths = row_lengths then
-                        return Trees.Expressions.MATRIX(start::end, Trees.Expressions.SEQUENCE(start::end, elements, type_expression), lengths)
+                        return Trees.Expressions.MATRIX(start::end, Trees.Expressions.SEQUENCE(start::end, elements, type_expression), lengths, row_separators)
                     fi
 
                     return Trees.Expressions.SEQUENCE(start::end, elements, type_expression)

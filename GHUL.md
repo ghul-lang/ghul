@@ -496,7 +496,9 @@ A **two-dimensional array** of `E` is written `E[,]`, and a three-dimensional on
 - On an `E[,]`, `m.minor(i, j)` is the `E[,]` without row `i` and column `j`, also a read-only view.
 - `=~` compares element by element, and is true only for equal extents.
 
-A **matrix literal** writes an `E[,]` directly: inside one pair of brackets, `;` ends a row, so `[1, 2; 3, 4]` is a 2 by 2 `int[,]` without any annotation around it. The compiler joins its element type from its elements, as it does for a list literal, or takes it from an `E[,]` expected of it. You can also name the element type with `[...]: E`. The rows must all have the same length, and an empty row is an error. A `;` can end the last row, and a literal written over several lines usually puts one row on each:
+A **matrix literal** writes an `E[,]` directly: inside one pair of brackets, `;` ends a row, so `[1, 2; 3, 4]` is a 2 by 2 `int[,]` without any annotation around it. The compiler joins its element type from its elements, as it does for a list literal, or takes it from an array of the same number of dimensions expected of it. You can also name the element type with `[...]: E`. The rows must all have the same length, and an empty row is an error. A `;` can end the last row, and a literal written over several lines usually puts one row on each.
+
+A run of `;` between rows writes an array of more dimensions: `;;` ends a plane, so `[1, 2; 3, 4;; 5, 6; 7, 8]` is a 2 by 2 by 2 `int[,,]`. `;;;` ends a three-dimensional part, and so on up to seven dimensions; a run of seven `;` is an error. The longest run in the literal sets its number of dimensions, and `; ;` counts the same as `;;`. Every plane, and every part of more dimensions, must have the same shape as the first:
 
 ```ghul
 let a = [1, 2; 3, 4]             // int[,]
@@ -505,9 +507,15 @@ let rotation = [
     0, -1;
     1, 0
 ]
+let cube = [                      // int[,,], 2 by 2 by 2
+    1, 2;
+    3, 4;;
+    5, 6;
+    7, 8
+]
 ```
 
-A `;` inside a paren block, an `if`, or a function literal's `is ... si` body belongs to it, not to the matrix, so `[(let q = 1; q + 1), 2; 3, 4]` is 2 by 2. A function literal written with `=>` ends at the `;`, so `[(x: int) => x + 1; (x: int) => x]` is a column of two functions. A matrix literal doesn't have a three-dimensional form, and it can't be a `when` value.
+A `;` inside a paren block, an `if`, or a function literal's `is ... si` body belongs to it, not to the matrix, so `[(let q = 1; q + 1), 2; 3, 4]` is 2 by 2. A function literal written with `=>` ends at the `;`, so `[(x: int) => x + 1; (x: int) => x]` is a column of two functions. A matrix literal can't be a `when` value.
 
 A nested array literal of rows also builds an `E[,]` where one is expected: from an annotation, a return type or a parameter. A literal of planes builds an `E[,,]` in the same way, and a literal nested deeper builds an array of up to seven dimensions. Rows written as literals must all have the same length, and planes the same shape, and if they don't, the literal is an error. If an `E[,]` isn't expected, a literal is an array of arrays, as before:
 

@@ -115,10 +115,11 @@ namespace Syntax.Process is
             return DUMMY(Semantic.Types.ERROR(), sequence.location)
         si
 
-        // The element type a `T[,]` expected of a matrix literal gives its
-        // elements, or null where `expected` isn't one.
-        matrix_element_of(expected: Type?) -> Type? is
-            if rank_of(expected) != 2 then
+        // The element type a multidimensional array of `rank` expected of a
+        // matrix literal gives its elements, or null where `expected` isn't
+        // one of that rank.
+        matrix_element_of(expected: Type?, rank: int) -> Type? is
+            if rank_of(expected) != rank then
                 return null
             fi
 
@@ -127,19 +128,32 @@ namespace Syntax.Process is
             return unwrapped.arguments[0]
         si
 
-        // The `ARRAY_2` a matrix literal builds, from `cells`, what its
-        // elements compiled to as one array, row by row. Its rows must all
-        // be the same length; the first that isn't is reported.
+        // The `ARRAY_2` to `ARRAY_7` a matrix literal builds, from `cells`,
+        // what its elements compiled to as one array, row by row. Its rows
+        // must all be the same length, and each of its parts of higher rank
+        // must hold as many parts of one rank lower as the first one does;
+        // the first that doesn't is reported.
         build_rows(matrix: Trees.Expressions.MATRIX, cells: Value?) -> Value is
             let literal = cast SEQUENCE?(cells)
             let lengths = matrix.row_lengths
+            let separators = matrix.row_separators
+            let rank = matrix.rank
 
-            if !literal? \/ lengths |> any(length => length == 0) then
+            if !literal? \/ rank > Trees.TypeExpressions.ARRAY_.MAX_RANK \/ lengths |> any(length => length == 0) then
                 return DUMMY(Semantic.Types.ERROR(), matrix.location)
             fi
 
             let columns = lengths[0]
             let elements = matrix.cells.elements.expressions
+
+            // counts[d] is the number of parts of d dimensions in the part of
+            // d + 1 dimensions being read; extents[d] is the number of parts
+            // of d - 1 dimensions in every part of d dimensions, as the
+            // first one sets it, and starts[d] is where the part of d
+            // dimensions being read starts in `elements`.
+            let counts = repeat(0) |> Collections.VECTOR(rank)
+            let extents = repeat(-1) |> Collections.VECTOR(rank)
+            let starts = repeat(0) |> Collections.VECTOR(rank)
             let offset mut = 0
 
             for row in 0..lengths.count do
@@ -154,12 +168,56 @@ namespace Syntax.Process is
                 fi
 
                 offset = offset + length
+
+                let closes = if row + 1 < lengths.count then separators[row + 1] else rank - 1 fi
+
+                counts[1] = counts[1] + 1
+
+                for d in 2..closes + 1 do
+                    let parts = counts[d - 1]
+
+                    if extents[d] < 0 then
+                        extents[d] = parts
+                    elif parts != extents[d] then
+                        let shape = Collections.LIST[int]([parts])
+                        let first = Collections.LIST[int]([extents[d]])
+
+                        for lower in 0..d - 2 do
+                            shape.add(extents[d - 1 - lower])
+                            first.add(extents[d - 1 - lower])
+                        od
+
+                        shape.add(columns)
+                        first.add(columns)
+
+                        _logger.error(
+                            elements[starts[d]].location::elements[offset - 1].location,
+                            "matrix-literal-shape-mismatch", _mismatch(_part_name(d + 1), shape, first, d))
+
+                        return DUMMY(Semantic.Types.ERROR(), matrix.location)
+                    fi
+
+                    counts[d] = counts[d] + 1
+                    counts[d - 1] = 0
+                od
+
+                for d in 1..closes + 1 do
+                    starts[d] = offset
+                od
             od
+
+            let shape = Collections.LIST[int]([counts[rank - 1]])
+
+            for d in 0..rank - 2 do
+                shape.add(extents[rank - 1 - d])
+            od
+
+            shape.add(columns)
 
             let element = literal.element_type
 
             let array_class =
-                if let array_type = _innate_symbol_lookup.find_unspecialized_matrix_array_type(2) then
+                if let array_type = _innate_symbol_lookup.find_unspecialized_matrix_array_type(rank) then
                     cast Semantic.Symbols.Classy?(array_type.symbol?.root_unspecialized_symbol)
                 else
                     null
@@ -168,14 +226,14 @@ namespace Syntax.Process is
             if array_class? then
                 let array_type = Semantic.Types.GENERIC(matrix.location, array_class, Collections.LIST[Type]([element]))
 
-                if let built = _construct_flat(matrix.location, element, array_type, Collections.LIST[Value](literal.values), Collections.LIST[int]([lengths.count, columns])) then
+                if let built = _construct_flat(matrix.location, element, array_type, Collections.LIST[Value](literal.values), shape) then
                     return built
                 fi
             fi
 
             _logger.environment_error(
                 matrix.location,
-                "runtime-library-missing-declaration", "the runtime library does not declare Collections.ARRAY_2 with a constructor taking a sequence and its extents, which builds a matrix literal")
+                "runtime-library-missing-declaration", "the runtime library does not declare Collections.ARRAY_{rank} with a constructor taking a sequence and its extents, which builds a matrix literal")
 
             return DUMMY(Semantic.Types.ERROR(), matrix.location)
         si
