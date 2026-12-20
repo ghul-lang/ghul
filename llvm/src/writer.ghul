@@ -10,6 +10,11 @@ namespace LLVM is
         _module: MODULE?
         _sink: ((string) -> void)?
 
+        // The globals and functions referred to and not yet written, where
+        // only what is reached is written.
+        _reached: LIST[string]?
+        _reached_names: SET[string]?
+
         /// What has been written so far.
         text: string => _out.to_string()
 
@@ -38,6 +43,116 @@ namespace LLVM is
             writer._sink = sink
             writer.write(module)
             writer._flush()
+        si
+
+        /// Writes the part of a module that adds to what is already loaded,
+        /// as LLVM IR text, to `sink`: each definition visible outside the
+        /// module that is not loaded, and everything those refer to. A
+        /// definition that is loaded is written as a declaration where
+        /// something refers to it, and whatever nothing refers to is left
+        /// out. Named types and metadata are written whole.
+        ///
+        /// Returns the names of the weak definitions written, which are the
+        /// ones a module loaded after this one can do without defining.
+        ///
+        /// - module: the module to write
+        /// - is_loaded: whether the weak definition of a name is loaded
+        /// - sink: given each piece of text in order
+        write_additions(module: MODULE, is_loaded: (string) -> bool, sink: (string) -> void) -> LIST[string] static is
+            let writer = WRITER()
+
+            writer._sink = sink
+
+            let result = writer._write_additions(module, is_loaded)
+
+            writer._flush()
+
+            return result
+        si
+
+        _write_additions(module: MODULE, is_loaded: (string) -> bool) -> LIST[string] is
+            let result = LIST[string]()
+            let reached = LIST[string]()
+
+            _module = module
+            _reached = reached
+            _reached_names = SET[string]()
+
+            _header(module)
+            _types(module)
+
+            for global in module.globals do
+                if global.initializer? /\ _is_visible(global.linkage) /\ !(global.linkage == Linkage.WEAK /\ is_loaded(global.name)) then
+                    _reach(global.name)
+                fi
+            od
+
+            for function in module.functions do
+                if !function.is_declaration /\ _is_visible(function.linkage) /\ !(function.linkage == Linkage.WEAK /\ is_loaded(function.name)) then
+                    _reach(function.name)
+                fi
+            od
+
+            _metadata(module)
+
+            let next mut = 0
+
+            while next < reached.count do
+                let name = reached[next]
+
+                next = next + 1
+
+                _start_section()
+
+                if let function = module.function_named(name) then
+                    if function.linkage == Linkage.WEAK /\ is_loaded(name) then
+                        _write(function, true)
+                    else
+                        if function.linkage == Linkage.WEAK /\ !function.is_declaration then
+                            result.add(name)
+                        fi
+
+                        write(function)
+                    fi
+
+                    _end_section()
+                elif let global = module.global_named(name) then
+                    if global.linkage == Linkage.WEAK /\ is_loaded(name) then
+                        _write(global, null, Linkage.EXTERNAL)
+                    else
+                        if global.linkage == Linkage.WEAK then
+                            result.add(name)
+                        fi
+
+                        write(global)
+                    fi
+
+                    _out.append('\n')
+                    _flush()
+                else
+                    throw Ghul.InvalidOperationException("@{name} is referred to and not defined or declared")
+                fi
+            od
+
+            _end_section()
+
+            _module = null
+            _reached = null
+            _reached_names = null
+
+            return result
+        si
+
+        _is_visible(linkage: Linkage) -> bool static => linkage != Linkage.INTERNAL /\ linkage != Linkage.PRIVATE
+
+        // Records that the global or function `name` is referred to, where
+        // only what is reached is written.
+        _reach(name: string) is
+            if let names = _reached_names, reached = _reached then
+                if names.add(name) then
+                    reached.add(name)
+                fi
+            fi
         si
 
         // Hands what has been written to the sink, where there is one, and
@@ -124,44 +239,8 @@ namespace LLVM is
         write(module: MODULE) is
             _module = module
 
-            let sections = LIST[string]()
-
-            let header = Text.StringBuilder()
-
-            if let source_filename = module.source_filename then
-                header.append("source_filename = {Names.quoted(source_filename)}\n")
-            fi
-
-            if let data_layout = module.data_layout then
-                header.append("target datalayout = {Names.quoted(data_layout)}\n")
-            fi
-
-            if let target_triple = module.target_triple then
-                header.append("target triple = {Names.quoted(target_triple)}\n")
-            fi
-
-            _section(header.to_string())
-
-            for definition in module.types do
-                _start_section()
-
-                _out.append(Names.local(definition.name))
-                _out.append(" = type ")
-
-                if let body = definition.body then
-                    if !isa Type.STRUCT(body) then
-                        throw Ghul.InvalidOperationException("named type %{definition.name} must be a struct")
-                    fi
-
-                    write(body)
-                else
-                    _out.append("opaque")
-                fi
-
-                _out.append('\n')
-            od
-
-            _end_section()
+            _header(module)
+            _types(module)
 
             for global in module.globals do
                 _start_section()
@@ -183,6 +262,53 @@ namespace LLVM is
                 _end_section()
             od
 
+            _metadata(module)
+
+            _module = null
+        si
+
+        _header(module: MODULE) is
+            let header = Text.StringBuilder()
+
+            if let source_filename = module.source_filename then
+                header.append("source_filename = {Names.quoted(source_filename)}\n")
+            fi
+
+            if let data_layout = module.data_layout then
+                header.append("target datalayout = {Names.quoted(data_layout)}\n")
+            fi
+
+            if let target_triple = module.target_triple then
+                header.append("target triple = {Names.quoted(target_triple)}\n")
+            fi
+
+            _section(header.to_string())
+        si
+
+        _types(module: MODULE) is
+            for definition in module.types do
+                _start_section()
+
+                _out.append(Names.local(definition.name))
+                _out.append(" = type ")
+
+                if let body = definition.body then
+                    if !isa Type.STRUCT(body) then
+                        throw Ghul.InvalidOperationException("named type %{definition.name} must be a struct")
+                    fi
+
+                    write(body)
+                else
+                    _out.append("opaque")
+                fi
+
+                _out.append('\n')
+            od
+
+            _end_section()
+        si
+
+        _metadata(module: MODULE) is
             for named in module.named_metadata do
                 _start_section()
 
@@ -222,8 +348,6 @@ namespace LLVM is
             od
 
             _end_section()
-
-            _module = null
         si
 
         _pending_blank: bool
@@ -256,14 +380,20 @@ namespace LLVM is
 
         /// Writes a global variable's definition or declaration.
         write(global: GLOBAL_VARIABLE) is
+            _write(global, global.initializer, global.linkage)
+        si
+
+        // Writes `global` as holding `initial` under `linkage`: a declaration
+        // where `initial` is absent.
+        _write(global: GLOBAL_VARIABLE, initial: Value?, linkage: Linkage) is
             _out.append(Names.global(global.name))
             _out.append(" =")
 
-            if let initializer = global.initializer then
-                _linkage(global.linkage)
-            elif global.linkage == Linkage.EXTERNAL then
+            if initial? then
+                _linkage(linkage)
+            elif linkage == Linkage.EXTERNAL then
                 _out.append(" external")
-            elif global.linkage == Linkage.EXTERN_WEAK then
+            elif linkage == Linkage.EXTERN_WEAK then
                 _out.append(" extern_weak")
             else
                 throw Ghul.InvalidOperationException("@{global.name} has no initializer, so it must be external")
@@ -279,9 +409,9 @@ namespace LLVM is
 
             write(global.type)
 
-            if let initializer = global.initializer then
+            if initial? then
                 _out.append(' ')
-                write(initializer)
+                write(initial)
             fi
 
             if global.alignment > 0 then
@@ -292,9 +422,17 @@ namespace LLVM is
         /// Writes a function's declaration, or its definition with its
         /// blocks. Throws if a definition's blocks are not well formed.
         write(function: FUNCTION) is
-            let is_declaration = function.is_declaration
+            _write(function, false)
+        si
 
-            if is_declaration then
+        // Writes `function`, as a declaration where `is_loaded` even though
+        // it has blocks, since the definition used is one already loaded.
+        _write(function: FUNCTION, is_loaded: bool) is
+            let is_declaration = is_loaded \/ function.is_declaration
+
+            if is_loaded then
+                _out.append("declare")
+            elif is_declaration then
                 if function.linkage != Linkage.EXTERNAL /\ function.linkage != Linkage.EXTERN_WEAK then
                     throw Ghul.InvalidOperationException("@{function.name} has no body, so it must be external")
                 fi
@@ -306,7 +444,9 @@ namespace LLVM is
                 _out.append("define")
             fi
 
-            _linkage(function.linkage)
+            if !is_loaded then
+                _linkage(function.linkage)
+            fi
 
             if function.dso_local then
                 _out.append(" dso_local")
@@ -348,9 +488,14 @@ namespace LLVM is
             _unnamed_address(function.unnamed_address)
             _attributes(function.attributes)
 
-            if let personality = function.personality then
+            if let personality = function.personality /\ !is_loaded then
                 _out.append(" personality ")
                 write_operand(personality)
+            fi
+
+            if is_loaded then
+                _out.append('\n')
+                return
             fi
 
             if is_declaration /\ function.attachments.count > 0 then
@@ -491,6 +636,7 @@ namespace LLVM is
             when local: Value.LOCAL then
                 _out.append(Names.local(local.name))
             when global: Value.GLOBAL then
+                _reach(global.name)
                 _out.append(Names.global(global.name))
             when integer: Value.INTEGER then
                 _integer(integer.value, integer.type)
