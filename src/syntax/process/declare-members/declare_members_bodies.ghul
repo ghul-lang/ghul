@@ -468,8 +468,16 @@ namespace Syntax.Process is
                 fi
             fi
 
-            // a lambda expression always sits inside a function
-            let current_function = self.current_function!
+            let current_function = self.current_function
+
+            // A literal sits inside a function, which is absent only where
+            // that function was itself refused (see pre(FUNCTION) above).
+            // The literal is then refused with it, without another error.
+            if !current_function? then
+                associate_and_enter_scope(function, _rejecting_scope())
+
+                return true
+            fi
 
             let closure_symbol: Semantic.Symbols.Symbol mut
 
@@ -538,48 +546,46 @@ namespace Syntax.Process is
         si
 
         visit(function: Expressions.FUNCTION) is
-            let symbol = symbol_for(function)
+            // absent for a literal inside a refused function, whose
+            // parameters are declared as ordinary locals
+            let function_symbol = function_for(function)
 
-            if symbol? /\ isa Semantic.Symbols.Function(symbol) then
-                let function_symbol = symbol
+            let arguments = function.arguments.expressions
 
-                let arguments = function.arguments.expressions
+            // we don't know if identifier expressions in a tuple are actually untyped
+            // anonymous function formal arguments until we know the context, so re-write
+            // them now to be variables:
+            for index in 0..arguments.count do
+                let a mut = arguments[index]
 
-                // we don't know if identifier expressions in a tuple are actually untyped
-                // anonymous function formal arguments until we know the context, so re-write
-                // them now to be variables:
-                for index in 0..arguments.count do
-                    let a mut = arguments[index]
+                if isa Trees.Expressions.IDENTIFIER(a) then
+                    let infer = Trees.TypeExpressions.INFER(a.location)
 
-                    if isa Trees.Expressions.IDENTIFIER(a) then
-                        let infer = Trees.TypeExpressions.INFER(a.location)
+                    a = Trees.Expressions.VARIABLE(a.location, cast Syntax.Trees.Expressions.IDENTIFIER(a).identifier, infer, null)
 
-                        a = Trees.Expressions.VARIABLE(a.location, cast Syntax.Trees.Expressions.IDENTIFIER(a).identifier, infer, null)
+                    arguments[index] = a
+                elif isa Trees.Expressions.DEFAULT(a) /\ a.could_be_formal_argument then
+                    // A bare `_` formal (`_ => ...`) is parsed as a
+                    // default-value expression and re-written here to
+                    // an untyped discard parameter. Multi-arg and
+                    // destructure formals reach this via
+                    // rewrite_as_variables instead.
+                    a = Trees.Expressions.VARIABLE(
+                        a.location,
+                        Trees.Identifiers.Identifier(a.location, "_"),
+                        Trees.TypeExpressions.INFER(a.location),
+                        null
+                    )
 
-                        arguments[index] = a
-                    elif isa Trees.Expressions.DEFAULT(a) /\ a.could_be_formal_argument then
-                        // A bare `_` formal (`_ => ...`) is parsed as a
-                        // default-value expression and re-written here to
-                        // an untyped discard parameter. Multi-arg and
-                        // destructure formals reach this via
-                        // rewrite_as_variables instead.
-                        a = Trees.Expressions.VARIABLE(
-                            a.location,
-                            Trees.Identifiers.Identifier(a.location, "_"),
-                            Trees.TypeExpressions.INFER(a.location),
-                            null
-                        )
+                    arguments[index] = a
+                fi
+            od
 
-                        arguments[index] = a
-                    fi
-                od
+            function_symbol?.start_declaring_arguments()
 
-                function_symbol.start_declaring_arguments()
+            function.arguments.walk(self)
 
-                function.arguments.walk(self)
-
-                function_symbol.end_declaring_arguments()
-            fi
+            function_symbol?.end_declaring_arguments()
 
             function.body.walk(self)
 
@@ -604,7 +610,16 @@ namespace Syntax.Process is
                 return false
             fi
 
-            let generator = self.current_function!.declare_generator_closure(
+            let current_function = self.current_function
+
+            // refused along with the function it is in, as a literal is
+            if !current_function? then
+                associate_and_enter_scope(comprehension, _rejecting_scope())
+
+                return false
+            fi
+
+            let generator = current_function.declare_generator_closure(
                 comprehension.location,
                 next_anon_name(),
                 cast Semantic.Scope?(current_closure_context)!,
