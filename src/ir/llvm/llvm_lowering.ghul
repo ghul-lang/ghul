@@ -6031,13 +6031,22 @@ namespace IR.LLVMTarget is
 
             let result = LIST[(first: int, last: int)]()
 
-            // An array's or a trait's test names classes whose numbers the
-            // cells do not share.
-            if CELL_LINK.is_active /\ (objects.classes.array_of(type)? \/ type.is_trait) then
+            // A trait's test names classes whose numbers the cells do not
+            // share.
+            if CELL_LINK.is_active /\ type.is_trait then
                 return null
             fi
 
             if let array = objects.classes.array_of(type) then
+                // Where cells are loaded into one process, an array of a
+                // subclass that another cell built is found by the record of
+                // its element class, so the test names the array alone.
+                if CELL_LINK.is_active /\ objects.array_element_class(array)? then
+                    result.add(objects.class_range(array))
+
+                    return result
+                fi
+
                 return objects.array_ranges(array)
             elif let target = objects.class_of(type) ?? objects.box_type(type) ?? objects.struct_of(type) then
                 result.add(objects.class_range(target))
@@ -6113,6 +6122,8 @@ namespace IR.LLVMTarget is
 
                 if Program.UNION_VARIANCE.may_widen(target) then
                     fits = _current.binary(BinaryOperator.OR, IntegerFlags.NONE, fits, _fits_by_variance(value, target))
+                elif let element = objects.array_element_class(target) then
+                    fits = _current.binary(BinaryOperator.OR, IntegerFlags.NONE, fits, _fits_by_element(value, target, element))
                 fi
 
                 result = _current.binary(BinaryOperator.OR, IntegerFlags.NONE, result, fits)
@@ -6158,6 +6169,25 @@ namespace IR.LLVMTarget is
             od
 
             return result
+        si
+
+        // Whether `value`, in a build whose cells are loaded into one process,
+        // is an array whose elements are of `element` or a subclass of it,
+        // read from the record of its element class its class keeps among
+        // its traits.
+        _fits_by_element(value: LLVM.Value, array: CLASS_INSTANCE, element: CLASS_INSTANCE) -> LLVM.Value is
+            let objects = _objects!
+            let listed = _current.call(objects.trait_table_function(), [value, LLVM.Values.global(objects.definition_id(array.definition))])!
+            let present = _current.compare(IntegerPredicate.NE, listed, LLVM.Values.null_pointer)
+
+            // Where the value lists no record, an empty one is read instead,
+            // whose element matches nothing.
+            let record = _current.select(present, listed, LLVM.Values.global(objects.empty_argument_record(1)))
+            let record_type = LLVM.Type.ARRAY(1, LLVM_OBJECTS.ARGUMENT_KEY_TYPE)
+            let key = _current.load(Types.pointer, _current.element_pointer(record_type, record, [_i32(0), _i32(0), _i32(1)], true), 8)
+            let descends = _current.call(objects.descends_function(), [key, LLVM.Values.global(objects.descriptor_name(element))])!
+
+            return _current.binary(BinaryOperator.AND, IntegerFlags.NONE, present, descends)
         si
 
         // Whether the class number `id` falls in one of `ranges`, as an `i1`.
