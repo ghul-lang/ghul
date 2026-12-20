@@ -58,6 +58,7 @@ namespace Syntax.Process is
             name =~ "reflected" \/
             name =~ "test" \/
             name =~ "extern" \/
+            name =~ "export" \/
             name =~ "layout"
 
         resolve(pragma: Trees.Pragmas.PRAGMA, target: Semantic.Symbols.Symbol?) =>
@@ -183,6 +184,11 @@ namespace Syntax.Process is
 
             if name =~ "extern" then
                 _resolve_extern(pragma, target)
+                return
+            fi
+
+            if name =~ "export" then
+                _resolve_export(pragma, target)
                 return
             fi
 
@@ -744,6 +750,84 @@ namespace Syntax.Process is
             _pin_extern_to_import(function, module, name)
         si
 
+        // `export(name)` gives a function the name C calls it by, its own name
+        // where the pragma gives none. C can pass and be given what a callback
+        // on llvm can.
+        _resolve_export(pragma: Trees.Pragmas.PRAGMA, target: Semantic.Symbols.Symbol?) is
+            let function = cast Semantic.Symbols.Function?(target)
+
+            if !function? \/ !(isa Semantic.Symbols.GLOBAL_FUNCTION(function) \/ isa Semantic.Symbols.STATIC_METHOD(function)) then
+                _logger.error(pragma.name.location, "pragma-wrong-target", "'export' applies only to a global function or a static method")
+                return
+            fi
+
+            function.export_name = null
+
+            if !IoC.CONTAINER.instance.capability_checker.check(Semantic.Capability.EXPORT, pragma.name.location, "'export'") then
+                return
+            fi
+
+            if function.is_generic \/ (cast Semantic.Symbols.Classy?(function.owner)?.is_generic ?? false) then
+                _logger.error(pragma.name.location, "export-generic-function", "an exported function cannot be generic")
+                return
+            fi
+
+            if function.is_declared_without_body then
+                _logger.error(pragma.name.location, "export-function-without-body", "an exported function needs a body")
+                return
+            fi
+
+            let name = if pragma.arguments.count == 0 then function.name else _string_literal_at(pragma, 0) fi
+
+            if !name? \/ pragma.arguments.count > 1 \/ (pragma.named_arguments?.count ?? 0) > 0 then
+                _logger.error(pragma.name.location, "export-wrong-arguments", "'export' takes at most the name C calls the function by, a string")
+                return
+            fi
+
+            if !_is_c_identifier(name) then
+                _logger.error(pragma.name.location, "export-invalid-name", "'{name}' is not a name C can call a function by")
+                return
+            fi
+
+            let signature = Semantic.PINVOKE_SIGNATURE(_innate_symbol_lookup)
+            let names = function.argument_names
+
+            for i in 0..function.arguments.count do
+                let type = function.arguments[i]
+
+                // a type in error has been reported already
+                if type.is_error then
+                    return
+                fi
+
+                if !signature.crosses_at_address(type) then
+                    _logger.error(
+                        function.find_direct(names[i])?.location ?? pragma.name.location,
+                        "export-unsupported-parameter-type", "'{names[i]}': '{type}' cannot be passed from C: an exported function's parameters must be numbers, 'word' or pointers")
+
+                    return
+                fi
+            od
+
+            let result = function.return_type
+
+            if result? /\ !result.is_error /\ !signature.is_void(result) /\ !signature.crosses_at_address(result) then
+                _logger.error(
+                    function.location,
+                    "export-unsupported-return-type", "'{result}' cannot be returned to C: an exported function must return a number, 'word', a pointer or nothing")
+
+                return
+            fi
+
+            function.export_name = name
+        si
+
+        _is_c_identifier(name: string) -> bool is
+            let is_letter = (c: char) => (c >= 'a' /\ c <= 'z') \/ (c >= 'A' /\ c <= 'Z') \/ c == '_'
+
+            return name.length > 0 /\ is_letter(name[0]) /\ name |> Ghul.Pipes.all(c => is_letter(c) \/ (c >= '0' /\ c <= '9'))
+        si
+
         // What the foreign function itself answers, where its declaration
         // adds the errno: the OK type of Result[T, int]. Reports and answers
         // null where the declared type is anything else.
@@ -823,7 +907,7 @@ namespace Syntax.Process is
             when Semantic.ExternRefusal.ARRAY_OF_NON_BYTE then "cannot be passed to foreign code: only ARRAY[ubyte] crosses as a buffer"
             when Semantic.ExternRefusal.POINTER_ON_WASM then "cannot be passed to foreign code: a pointer crosses only on .NET and llvm"
             when Semantic.ExternRefusal.FUNCTION_ON_WASM then "cannot be passed to foreign code on wasm: the host cannot call back into the program"
-            when Semantic.ExternRefusal.CALLBACK_SIGNATURE then "cannot be passed to foreign code: a callback's parameters and result must be numbers or 'word'"
+            when Semantic.ExternRefusal.CALLBACK_SIGNATURE then "cannot be passed to foreign code: a callback's parameters and result must be numbers, 'word' or, on llvm, pointers"
             else "cannot be passed to foreign code"
             esac
 
