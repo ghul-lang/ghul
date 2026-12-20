@@ -1565,7 +1565,8 @@ namespace IR.LLVMTarget is
         si
         // A cast between a pointer and a `word` or `uword` changes how the
         // address is held; any other wrapper changes only the type. An
-        // assignment to a property wraps a call that returns nothing.
+        // assignment to a property wraps a call that returns nothing, and
+        // an unboxing wraps the object that holds the pointer.
         visit(wrapper: Values.TYPE_WRAPPER) is
             let to_pointer = LLVM_TYPES.is_pointer(_specialize(wrapper.type))
             let from_pointer = LLVM_TYPES.is_pointer(_specialize(wrapper.value.type))
@@ -1574,7 +1575,9 @@ namespace IR.LLVMTarget is
                 gen(wrapper.value)
             elif let held = _value_of(wrapper.value) then
                 _push(
-                    if to_pointer then
+                    if to_pointer /\ isa LLVM.Type.POINTER(held.type) then
+                        held
+                    elif to_pointer then
                         _current.convert(Conversion.INTEGER_TO_POINTER, held, Types.pointer)
                     else
                         _current.convert(Conversion.POINTER_TO_INTEGER, held, Types.i64)
@@ -2153,9 +2156,7 @@ namespace IR.LLVMTarget is
             if _value_optional_inner(value.type)? then
                 _box_optional(value)
             elif LLVM_TYPES.is_pointer(_specialize(value.type)) then
-                // A pointer isn't an object, so its address is boxed as
-                // the number it is.
-                visit(Values.BOX(Values.TYPE_WRAPPER(IoC.CONTAINER.instance.innate_symbol_lookup.get_word_type(), value)))
+                visit(Values.BOX(Values.TYPE_WRAPPER(_boxed_as(_specialize(value.type))!, value)))
             elif let objects = _objects, s = objects.struct_of(_specialize(value.type)) then
                 if let held = _value_of(value) then
                     _push(_box_struct(objects, s, held))
@@ -2187,13 +2188,17 @@ namespace IR.LLVMTarget is
             return object
         si
 
+        // The type whose box holds a value of `type`: a pointer isn't an
+        // object, so its address is boxed as the `word` it is.
+        _boxed_as(type: Type?) -> Type? =>
+            if LLVM_TYPES.is_pointer(type) then IoC.CONTAINER.instance.innate_symbol_lookup.get_word_type() else type fi
+
         // An optional value type boxes as .NET boxes one: an absent value is
         // null, and a present one is a box of the value it holds.
         _box_optional(value: Value) is
             let held_inner = _value_optional_inner(value.type)!
             let is_pointer = LLVM_TYPES.is_pointer(_specialize(held_inner))
-            let inner =
-                if is_pointer then IoC.CONTAINER.instance.innate_symbol_lookup.get_word_type() else held_inner fi
+            let inner = _boxed_as(_specialize(held_inner))
             let objects = _objects
             let box_type = if let o = objects then o.box_type(_specialize(inner)) else null fi
             let struct_type = if let o = objects then o.struct_of(_specialize(inner)) else null fi
@@ -2290,9 +2295,8 @@ namespace IR.LLVMTarget is
         // of the inner type, a scalar or a struct, and null otherwise. The
         // unboxing that follows it turns null into an absent value.
         _cast_to_optional(conversion: Values.CAST, target: Type) is
-            let inner = _value_optional_inner(target)!
+            let inner = _boxed_as(_specialize(_value_optional_inner(target)))!
             let objects = _objects
-
 
             let box_type = if let o = objects then o.box_type(_specialize(inner)) ?? o.struct_of(_specialize(inner)) else null fi
 
@@ -2440,6 +2444,12 @@ namespace IR.LLVMTarget is
         _unbox_value(object: LLVM.Value, unboxed: Type?) -> LLVM.Value? is
             let objects = _objects
             let type = _specialize(unboxed)
+
+            if LLVM_TYPES.is_pointer(type) then
+                let address = _unbox_value(object, _boxed_as(type))
+
+                return if address? then _current.convert(Conversion.INTEGER_TO_POINTER, address, Types.pointer) else null fi
+            fi
 
             // A MAYBE held as its reference boxes as the reference, so the
             // object is the value.
@@ -6250,7 +6260,7 @@ namespace IR.LLVMTarget is
 
             // A boxed value is an instance of the optional of its type as of
             // the type itself, as .NET's isinst reads Nullable<T> as T.
-            let tested = _value_optional_inner(test.isa_type) ?? _specialize(test.isa_type)
+            let tested = _boxed_as(_specialize(_value_optional_inner(test.isa_type) ?? test.isa_type))
             let ranges = _class_ranges(tested)
 
             if !ranges? then
@@ -6311,7 +6321,8 @@ namespace IR.LLVMTarget is
             // keeps the reference, which is unboxed afterwards, and so does a
             // cast to a type parameter, which declines rather than throwing.
             // Any other unchecked one unboxes.
-            let is_box = _objects?.box_type(target)? \/ _objects?.struct_of(target)?
+            let boxed = _boxed_as(target)
+            let is_box = _objects?.box_type(boxed)? \/ _objects?.struct_of(boxed)?
 
             if is_box /\ !conversion.is_checked /\ !conversion.type.is_type_variable then
                 _unbox(conversion.value, target)
@@ -6360,7 +6371,7 @@ namespace IR.LLVMTarget is
             fi
 
             let trait_type = _cell_trait(target)
-            let ranges = if trait_type? then LIST[(first: int, last: int)]() else _class_ranges(target) fi
+            let ranges = if trait_type? then LIST[(first: int, last: int)]() else _class_ranges(boxed) fi
 
             if !ranges? then
                 _report("a cast to {conversion.type}{_in_cells()}")
