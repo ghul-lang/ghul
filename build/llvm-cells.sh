@@ -21,6 +21,10 @@
 # A scenario's types.expected, where it has one, holds a line for each cell: its
 # name, and the type its .cells.json gives for the value it ends on.
 #
+# A scenario's additions.limit, where it has one, holds a line for some of its
+# cells: its name, and the most shared definitions its .symbols may list. A
+# cell that compiles what is loaded already prints the right thing, slowly.
+#
 # With GHUL_CELLS_CAPTURE set, a scenario that runs writes what it printed as
 # its run.expected, to be read before it is committed.
 
@@ -107,6 +111,31 @@ for scenario in "${scenarios[@]}"; do
         if ! diff -u "$dir/types.expected" "$work/types.out" > "$work/types.diff"; then
             echo "FAILED: $scenario: types" >&2
             cat "$work/types.diff" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+    fi
+
+    if [ -f "$dir/additions.limit" ]; then
+        within_limit=true
+
+        while read -r name limit; do
+            if [ ! -f "$work/$name.symbols" ]; then
+                echo "FAILED: $scenario: $name has no .symbols" >&2
+                within_limit=false
+                continue
+            fi
+
+            count="$(wc -l < "$work/$name.symbols")"
+
+            if [ "$count" -gt "$limit" ]; then
+                echo "FAILED: $scenario: $name defines $count shared functions and globals, and should define at most $limit" >&2
+                head -20 "$work/$name.symbols" >&2
+                within_limit=false
+            fi
+        done < "$dir/additions.limit"
+
+        if ! $within_limit; then
             failures=$((failures + 1))
             continue
         fi

@@ -62,6 +62,7 @@ namespace IR.LLVMTarget is
         _global_names: MAP[(CLASS_INSTANCE, string), string]
         _trait_type_objects: MAP[CLASS_INSTANCE, LLVM.Value]
         _pending_type_objects: LIST[(type: CLASS_INSTANCE, descriptor_name: string, name: LLVM.Value)]
+        _added_type_objects: int
         _descriptor_only: LIST[CLASS_INSTANCE]
         _descriptor_only_set: Collections.SET[CLASS_INSTANCE]
         _trait_instances: LIST[CLASS_INSTANCE]
@@ -617,9 +618,13 @@ namespace IR.LLVMTarget is
 
         /// The name of the global holding `type`'s descriptor.
         descriptor_name(type: CLASS_INSTANCE) -> string =>
-            if is_string(type) then
-                LLVM_STRINGS.DESCRIPTOR_NAME
-            elif _is_built then _named(type, "$descriptor") else "$descriptor" fi
+            if _is_built \/ is_string(type) then _descriptor_symbol(type) else "$descriptor" fi
+
+        // The name of `type`'s descriptor in the object file, which names it
+        // even while discovering, when `descriptor_name` gives every class
+        // one name.
+        _descriptor_symbol(type: CLASS_INSTANCE) -> string =>
+            if is_string(type) then LLVM_STRINGS.DESCRIPTOR_NAME else _named(type, "$descriptor") fi
 
         /// The name of the global holding the one instance of the unit variant
         /// `type`.
@@ -818,10 +823,11 @@ namespace IR.LLVMTarget is
             if !_is_built /\ reach? then
                 _note_trait_instances(type.definition, type.type_map)
 
-                // A cell loaded later can call any virtual method of this class,
-                // or of one it inherits from, through a descriptor this cell
-                // defines, so none can be left uncompiled.
-                if CELL_LINK.cell_of(type.definition)? then
+                // The first cell to describe a class compiles all of it. A
+                // later cell can call any virtual method of the class, or of
+                // one it inherits from, through the descriptor this cell
+                // defines, and has no way to fill in one left out.
+                if CELL_LINK.is_active /\ !is_descriptor_loaded(type) then
                     _reach_virtuals(type)
                 fi
 
@@ -945,14 +951,15 @@ namespace IR.LLVMTarget is
             _plan.implementation(selector, _classes.numbering.id(type))
 
         /// Every method a call to `method` through a vtable can run, or null
-        /// where that is not known.
+        /// where that is not known, as in a cell, whose classes a later cell
+        /// can extend.
         slot_targets(method: FUNCTION_INSTANCE) -> Collections.Iterable[FUNCTION_INSTANCE]? =>
-            if let slot = slot_of(method) then _plan.slot_implementations(slot, _is_allocated(*)) else null fi
+            if let slot = slot_of(method) /\ !CELL_LINK.is_active then _plan.slot_implementations(slot, _is_allocated(*)) else null fi
 
         /// Every method a call to `root` through `trait_type`'s table can
-        /// run, or null where that is not known.
+        /// run, or null where that is not known, as in a cell.
         trait_targets(root: Function, trait_type: CLASS_INSTANCE) -> Collections.Iterable[FUNCTION_INSTANCE]? =>
-            if let selector = selector_of(root, trait_type) then _plan.implementations(selector, _can_exist_by_id(*)) else null fi
+            if let selector = selector_of(root, trait_type) /\ !CELL_LINK.is_active then _plan.implementations(selector, _can_exist_by_id(*)) else null fi
 
         /// The one implementation a call through `slot` can run on a value
         /// that can exist, or null where there is more than one.
@@ -981,11 +988,12 @@ namespace IR.LLVMTarget is
         si
 
         // Whether an object of `type` can exist at run time: something
-        // allocates one, it is an array or a unit variant's one instance, or
-        // the runtime makes it itself.
+        // allocates one, it is an array or a unit variant's one instance, the
+        // runtime makes it itself, or an earlier cell describes it, and may
+        // have made one.
         _is_allocated(type: CLASS_INSTANCE) -> bool =>
             _can_exist(type) /\
-            (is_string(type) \/ _classes.is_array(type) \/ _allocated.contains(type) \/ _unit_variants.contains(type) \/ _classes.is_box(type) \/ _is_made_by_runtime(type))
+            (is_string(type) \/ _classes.is_array(type) \/ _allocated.contains(type) \/ _unit_variants.contains(type) \/ _classes.is_box(type) \/ _is_made_by_runtime(type) \/ is_descriptor_loaded(type))
 
         // The runtime makes a type object for each class, and the exception
         // a read through null raises.
@@ -1020,10 +1028,30 @@ namespace IR.LLVMTarget is
         /// module, each function referred to by the LLVM function `callee`
         /// answers for it, null where the program never compiles it.
         finish(strings: LLVM_STRINGS, callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) is
-            for (type, descriptor_name, name) in _pending_type_objects do
+            add_pending_type_objects(callee)
+            add_descriptors(strings, callee)
+            add_globals(callee)
+        si
+
+        /// Whether a body lowered so far asks for a type object that is not
+        /// added yet.
+        has_pending_type_objects: bool => _added_type_objects < _pending_type_objects.count
+
+        /// Adds the type object of each class that bodies lowered so far ask
+        /// for it by name, and that this has not added already.
+        add_pending_type_objects(callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) is
+            while _added_type_objects < _pending_type_objects.count do
+                let (type, descriptor_name, name) = _pending_type_objects[_added_type_objects]
+
+                _added_type_objects = _added_type_objects + 1
+
                 type_object(descriptor_name, name, _describe_value(type, callee))
             od
+        si
 
+        /// Adds every descriptor to the module, or a declaration of each one
+        /// another cell defines.
+        add_descriptors(strings: LLVM_STRINGS, callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) is
             let wanted = _descriptors_wanted()
 
             for type in _classes.numbering.in_order() do
@@ -1033,7 +1061,21 @@ namespace IR.LLVMTarget is
                     _declare_descriptor_weakly(type)
                 fi
             od
+        si
 
+        /// Whether an earlier cell of the session, loaded before this one,
+        /// defines the descriptor of `type`.
+        ///
+        /// - type: the class whose descriptor is asked about
+        is_descriptor_loaded(type: CLASS_INSTANCE) -> bool =>
+            CELL_LINK.is_active /\ (CELL_LINK.is_prebuilt(type.definition) \/ (loaded?.contains(_descriptor_symbol(type)) ?? false))
+
+        /// What the session's earlier cells define, in a build of cells
+        /// loaded into one process.
+        loaded: CELL_SYMBOLS? public
+
+        /// Adds the trait table and the globals to the module.
+        add_globals(callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) is
             if !CELL_LINK.is_active then
                 _add_trait_table(callee)
 
@@ -1689,7 +1731,7 @@ namespace IR.LLVMTarget is
 
             // An earlier cell defines this descriptor: only its type is needed
             // here, which is the number of slots it has.
-            if CELL_LINK.is_active /\ CELL_LINK.is_prebuilt(type.definition) then
+            if is_descriptor_loaded(type) then
                 let slots = if _plan.has_slots(type) then _plan.slot_entries(type).count else 0 fi
                 let declaration_type = descriptor_struct(LLVM.Type.ARRAY(slots, Types.pointer))
                 let declaration = GLOBAL_VARIABLE(descriptor_name(type), declaration_type, null, false)

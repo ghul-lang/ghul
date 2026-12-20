@@ -46,6 +46,9 @@ namespace IR.LLVMTarget is
         // build declares and does not compile.
         _prebuilt: SET[Function]
 
+        // What the session's earlier cells define, in a cell-linked build.
+        _loaded: CELL_SYMBOLS?
+
         // The functions C calls by name.
         _exported: LIST[Function]
 
@@ -193,22 +196,28 @@ namespace IR.LLVMTarget is
             // operation for every function.
             let unflushed mut = 0
 
-            try
-                WRITER.write_module(module, text is
+            let write = (text: string) -> void is
+                for writer in writers do
+                    writer.write(text)
+                od
+
+                unflushed = unflushed + text.length
+
+                if unflushed > 1_000_000 then
                     for writer in writers do
-                        writer.write(text)
+                        writer.flush()
                     od
 
-                    unflushed = unflushed + text.length
+                    unflushed = 0
+                fi
+            si
 
-                    if unflushed > 1_000_000 then
-                        for writer in writers do
-                            writer.flush()
-                        od
-
-                        unflushed = 0
-                    fi
-                si)
+            try
+                if let loaded = _loaded /\ CELL_LINK.is_active then
+                    CELL_SYMBOLS.write(WRITER.write_additions(module, name => loaded.contains(name), write))
+                else
+                    WRITER.write_module(module, write)
+                fi
             finally
                 for writer in writers do
                     writer.dispose()
@@ -396,7 +405,12 @@ namespace IR.LLVMTarget is
             let classes = CLASS_SET(object, LLVM_ARRAYS.holds_element(*), INNATE_CORE_CLASSES())
             let objects = LLVM_OBJECTS(module, names, classes, cast Classy?(container.innate_symbol_lookup.get_string_type().symbol))
 
+            let loaded = CELL_SYMBOLS.read()
+
+            _loaded = loaded
             _objects = objects
+
+            objects.loaded = loaded
 
             objects.collect(container.symbol_table.global_scope)
 
@@ -489,6 +503,18 @@ namespace IR.LLVMTarget is
             let discovery_strings = LLVM_STRINGS(discovery_module)
             let discovery_arrays = LLVM_ARRAYS(discovery_module, discovery_strings, classes, objects)
 
+            if CELL_LINK.is_active then
+                // Any cell can end on a value, and the code that displays one
+                // may be loaded already, where discovery does not look.
+                if let state = IR.Program.CORE_LIBRARY.display_state_class(), state_class = objects.class_of(state, MAP[Semantic.Symbols.Symbol, Semantic.Types.Type]()) then
+                    objects.note_display(state_class)
+                fi
+
+                // Completing a library class can reach a method the target
+                // cannot compile, whose body throws instead.
+                LLVM_LOWERING(discovery_module, FUNCTION("$refusal", LLVM.Type.VOID, []), null, null, declare, discovery_strings, discovery_arrays, objects).lower_refusal("")
+            fi
+
             plan.discover(
                 LLVM_DISCOVERY(
                     objects,
@@ -511,10 +537,20 @@ namespace IR.LLVMTarget is
 
             objects.closures = closures
 
+            let lowering = LIST[FUNCTION_INSTANCE]()
+            let is_lowering = SET[FUNCTION_INSTANCE]()
+            let is_cell = CELL_LINK.is_active
+
             let callee = (instance: FUNCTION_INSTANCE) -> FUNCTION? is
                 let found: FUNCTION? mut
 
                 declared.try_get_value(instance, found ref)
+
+                // A cell compiles what it uses: what discovery reached only
+                // through a function an earlier cell defines is left out.
+                if is_cell /\ found? /\ is_lowering.add(instance) then
+                    lowering.add(instance)
+                fi
 
                 return found
             si
@@ -529,26 +565,78 @@ namespace IR.LLVMTarget is
                 fi
             od
 
+            let add = (instance: FUNCTION_INSTANCE, function: FUNCTION) is
+                function.linkage = _linkage_of(instance)
+
+                _add_inlining(function, instance.definition)
+
+                module.add_function(function)
+
+                // An earlier cell defines it: only declared here.
+                if _is_loaded(instance, function) then
+                    function.linkage = LLVM.Linkage.EXTERNAL
+                elif !_prebuilt.contains(instance.definition) then
+                    _lower(module, strings, arrays, objects, instance, function, callee)
+                fi
+            si
+
+            let next_lowering mut = 0
+
+            let lower_pending = () is
+                while next_lowering < lowering.count do
+                    let instance = lowering[next_lowering]
+
+                    next_lowering = next_lowering + 1
+
+                    add(instance, declared[instance]!)
+                od
+            si
+
             worklist.restart()
 
             while let instance = worklist.next() do
-                if let function = callee(instance) then
-                    function.linkage = _linkage_of(instance)
-
-                    _add_inlining(function, instance.definition)
-
-                    module.add_function(function)
-
-                    // An earlier cell defines it: only declared here.
-                    if !_prebuilt.contains(instance.definition) then
-                        _lower(module, strings, arrays, objects, instance, function, callee)
+                if !is_cell then
+                    if let function = callee(instance) then
+                        add(instance, function)
                     fi
+                elif _linkage_of(instance) != LLVM.Linkage.INTERNAL then
+                    // Another cell may use it, whether or not this one does.
+                    callee(instance)
                 fi
             od
 
+            lower_pending()
+
             LLVM_DISPLAY(module, objects, display, strings, callee).add()
 
-            objects.finish(strings, callee)
+            if is_cell then
+                if is_program then
+                    for root in [_entry_point, IR.Program.CORE_LIBRARY.inspect_function(), LLVM_EXCEPTIONS.message_getter, IR.Program.CORE_LIBRARY.exit_sweep_function(), LLVM_EXCEPTIONS.null_reference_constructor] do
+                        if root? then
+                            callee(FUNCTION_INSTANCE.of(root))
+                        fi
+                    od
+                fi
+
+                // What a descriptor refers to is lowered before the globals
+                // are added, since a body can ask for more of them. The
+                // descriptor function values share refers to the root's
+                // methods.
+                objects.add_descriptors(strings, callee)
+                objects.root_vtable(callee)
+                lower_pending()
+
+                // Describing a type can ask for a function too, whose body
+                // can ask for another type object.
+                while objects.has_pending_type_objects do
+                    objects.add_pending_type_objects(callee)
+                    lower_pending()
+                od
+
+                objects.add_globals(callee)
+            else
+                objects.finish(strings, callee)
+            fi
 
             if !objects.has_string_type then
                 strings.add_placeholder_descriptor()
@@ -592,6 +680,8 @@ namespace IR.LLVMTarget is
             fi
 
             _debug_info?.finish()
+
+            assert next_lowering == lowering.count \/ !is_cell else "a function was first asked for after every body a cell adds was lowered"
 
             return module
         si
@@ -660,6 +750,11 @@ namespace IR.LLVMTarget is
             return if _want_library then LLVM.Linkage.EXTERNAL else LLVM.Linkage.INTERNAL fi
         si
 
+        // Whether an earlier cell of the session defines `function`, which
+        // `instance` is compiled to.
+        _is_loaded(instance: FUNCTION_INSTANCE, function: FUNCTION) -> bool =>
+            CELL_LINK.is_active /\ _linkage_of(instance) == LLVM.Linkage.WEAK /\ (_loaded?.contains(function.name) ?? false)
+
         // Lowers `instance`'s body into a copy of its function in `module`,
         // which is thrown away, so every instance it calls is declared.
         _reach(
@@ -677,6 +772,12 @@ namespace IR.LLVMTarget is
             fi
 
             if let found = declare(instance) then
+                // What an earlier cell defines, that cell compiled with
+                // everything it needs.
+                if _is_loaded(instance, found) then
+                    return
+                fi
+
                 let copy = FUNCTION(found.name, found.result, found.parameters |> ARRAY())
 
                 LLVM_LOWERING(module, copy, instance, instance.specialize(instance.definition.return_type), declare, strings, arrays, objects)
@@ -997,6 +1098,17 @@ namespace IR.LLVMTarget is
 
             lowering.lower(_bodies[definition])
 
+            // A cell compiles library methods that nothing may ever call, so
+            // one the target cannot compile is only an error if it runs.
+            if CELL_LINK.is_active /\ _is_library_function(definition) /\ lowering.unsupported.count > 0 then
+                function.clear_body()
+
+                LLVM_LOWERING(module, function, null, null, callee, strings, arrays, objects)
+                    .lower_refusal("{instance}: {lowering.unsupported |> Ghul.Pipes.join(", ")} is not supported on the llvm target")
+
+                return
+            fi
+
             for construct in lowering.unsupported do
                 _report(definition.location, construct)
             od
@@ -1016,6 +1128,8 @@ namespace IR.LLVMTarget is
         is_instantiated(type: CLASS_INSTANCE) -> bool => _objects.is_instantiated(type)
 
         note_instantiated(type: CLASS_INSTANCE) => _objects.note_instantiated(type)
+
+        is_complete(type: CLASS_INSTANCE) -> bool => _objects.is_descriptor_loaded(type)
 
         report(location: Source.LOCATION, construct: string) => _report(location, construct)
     si
