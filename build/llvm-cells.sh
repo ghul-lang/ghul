@@ -18,6 +18,9 @@
 # runtime sources both, is read from libraries/ghul-runtime, or from
 # GHUL_RUNTIME.
 #
+# A scenario's types.expected, where it has one, holds a line for each cell: its
+# name, and the type its .cells.json gives for the value it ends on.
+#
 # With GHUL_CELLS_CAPTURE set, a scenario that runs writes what it printed as
 # its run.expected, to be read before it is committed.
 
@@ -93,6 +96,20 @@ for scenario in "${scenarios[@]}"; do
     if ! $built; then
         failures=$((failures + 1))
         continue
+    fi
+
+    if [ -f "$dir/types.expected" ]; then
+        for source in "${cells[@]}"; do
+            name="$(basename "$source" .ghul)"
+            echo "$name $(grep -o "{\"cell\":\"$name\"[^}]*}" "$work/$name.cells.json" | sed -nE 's/.*"type":"(([^"\\]|\\.)*)".*/\1/p')" | sed 's/ $//'
+        done > "$work/types.out"
+
+        if ! diff -u "$dir/types.expected" "$work/types.out" > "$work/types.diff"; then
+            echo "FAILED: $scenario: types" >&2
+            cat "$work/types.diff" >&2
+            failures=$((failures + 1))
+            continue
+        fi
     fi
 
     "$host" "${objects[@]}" > "$work/run.out" 2> "$work/run.err"
