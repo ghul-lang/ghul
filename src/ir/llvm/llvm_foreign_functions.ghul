@@ -1,0 +1,146 @@
+namespace IR.LLVMTarget is
+    use Collections.LIST
+
+    use Semantic.Types.Type
+
+    use LLVM.FUNCTION
+    use LLVM.Types
+
+    /// Makes the functions C calls the program through: the one foreign code
+    /// is handed for a callback, and the one an `@export` names.
+    ///
+    /// Each takes and returns what C does, and calls the compiled function
+    /// between `$ghul_foreign_enter`, which has the collector know the thread
+    /// the call came on, and `$ghul_foreign_leave`. An exception cannot unwind
+    /// through C's frames, so one that leaves the function is reported and
+    /// ends the program with status 134.
+    class LLVM_FOREIGN_FUNCTIONS is
+        init() is si
+
+        /// Adds the function to `module`, or returns null where a value of one
+        /// of the types cannot cross.
+        ///
+        /// - module: where the function is added
+        /// - strings: the runtime's operations
+        /// - name: the name of the function to add
+        /// - linkage: how far outside the module it can be seen
+        /// - target: the compiled function it calls
+        /// - parameters: the types of the parameters, in order
+        /// - result: the type of the result, or null for none
+        add(module: LLVM.MODULE, strings: LLVM_STRINGS, name: string, linkage: LLVM.Linkage, target: FUNCTION, parameters: LIST[Type], result: Type?) -> FUNCTION? static is
+            let has_result = result? /\ !LLVM_TYPES.is_void(result)
+            let result_type = if has_result then c_type(result!) else LLVM.Type.VOID fi
+
+            if !result_type? then
+                return null
+            fi
+
+            let declared = LIST[LLVM.PARAMETER]()
+
+            for type in parameters do
+                let parameter_type = c_type(type)
+
+                if !parameter_type? then
+                    return null
+                fi
+
+                let parameter = LLVM.PARAMETER(parameter_type, "a{declared.count}")
+
+                if let scalar = LLVM_TYPES.scalar(type), extension = c_extension(scalar) then
+                    parameter.attributes.add(extension)
+                fi
+
+                declared.add(parameter)
+            od
+
+            let function = FUNCTION(name, result_type, declared.to_array())
+
+            if has_result then
+                if let scalar = LLVM_TYPES.scalar(result), extension = c_extension(scalar) then
+                    function.result_attributes.add(extension)
+                fi
+            fi
+
+            function.linkage = linkage
+            function.personality = strings.runtime("$ghul_personality", Types.i32, []).reference
+
+            let entry = function.add_block("entry")
+            let returned = function.add_block("returned")
+            let thrown = function.add_block("thrown")
+
+            let entered = entry.call(strings.runtime("$ghul_foreign_enter", Types.i32, []), [])!
+            let arguments = LIST[LLVM.Value]()
+
+            for (i, type) in parameters |> Ghul.Pipes.index() do
+                let value = function.parameter(i)
+
+                arguments.add(if let scalar = LLVM_TYPES.scalar(type) /\ scalar != Scalar.BOOL then LLVM_TYPES.widen(entry, value, scalar) else value fi)
+            od
+
+            let answer = entry.invoke(target.type, target.reference, arguments.to_array(), returned, thrown)
+
+            returned.call(strings.runtime("$ghul_foreign_leave", LLVM.Type.VOID, [Types.i32]), [entered])
+
+            if has_result /\ answer? then
+                returned.return_value(if let scalar = LLVM_TYPES.scalar(result) /\ scalar != Scalar.BOOL then LLVM_TYPES.narrow(returned, answer, scalar) else answer fi)
+            else
+                returned.return_void()
+            fi
+
+            let landed = thrown.landing_pad(Types.structure([Types.pointer, Types.i32]), false, [LLVM.Values.null_pointer])
+            let exception = thrown.call(strings.runtime("$ghul_caught", Types.pointer, [Types.pointer]), [thrown.extract_value(Types.pointer, landed, [0])])!
+
+            // defined by the back end once the module is complete, so named
+            // rather than declared here
+            thrown.call(LLVM.Type.FUNCTION(LLVM.Type.VOID, [Types.pointer], false), LLVM.Values.global(LLVM_STRINGS.REPORT_UNHANDLED_NAME), [exception])
+
+            let text = "The exception left a function called from foreign code, which it cannot unwind through.\n"
+            let bytes = LLVM.Values.c_string(text, false)
+            let message = LLVM.GLOBAL_VARIABLE("{name}.$thrown", bytes.type, bytes, true)
+
+            message.linkage = LLVM.Linkage.PRIVATE
+
+            module.add_global(message)
+
+            strings.call_c(
+                thrown,
+                "write",
+                Types.i64,
+                [Types.i32, Types.pointer, Types.i64],
+                [LLVM.Values.i32(2), message.reference, LLVM.Values.integer(Types.i64, bigint(Text.Encoding.utf8.get_byte_count(text)))])
+
+            thrown.call(strings.runtime("$ghul_host_exit", LLVM.Type.VOID, [Types.i32]), [LLVM.Values.i32(134)])
+            thrown.unreachable()
+
+            return module.add_function(function)
+        si
+
+        /// The type a value of `type` has in a C prototype, or null where it
+        /// has none.
+        c_type(type: Type) -> LLVM.Type? static =>
+            if let scalar = LLVM_TYPES.scalar(type) then
+                c_type(scalar)
+            elif LLVM_TYPES.is_pointer(type) then
+                Types.pointer
+            else
+                null
+            fi
+
+        /// The type a value of the kind has in a C prototype: a bool as an
+        /// `i1`, a small integer at its width, anything else as it is held.
+        c_type(scalar: Scalar) -> LLVM.Type static =>
+            if scalar == Scalar.BOOL then Types.i1 else LLVM_TYPES.stored_type(scalar) fi
+
+        /// How C extends a value of the kind to a register: `zeroext` for a
+        /// bool or an unsigned small kind, `signext` for a signed one, and
+        /// null for a kind that fills one.
+        c_extension(scalar: Scalar) -> LLVM.Attribute? static =>
+            if scalar != Scalar.BOOL /\ !LLVM_TYPES.is_narrow(scalar) then
+                null
+            elif LLVM_TYPES.is_unsigned(scalar) then
+                LLVM.Attribute.FLAG("zeroext")
+            else
+                LLVM.Attribute.FLAG("signext")
+            fi
+    si
+si

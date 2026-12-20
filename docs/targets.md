@@ -126,7 +126,7 @@ Only values that the machine lays out in the same way on both sides can cross:
 - On .NET and llvm, an `ARRAY[ubyte]` crosses as the address of its first byte, so the foreign function reads or writes the array's own bytes. The length is a separate argument that the declaration has and the caller passes, as in C. A length greater than the array's count is the caller's bug, and the length isn't checked. The address is valid for the call only, and the callee must not keep it.
 - On .NET and llvm, a reference to a struct marked `@layout("c")`, such as `TM ref`, crosses as the address of the struct, so a C function that takes a `struct tm *` reads and writes its fields. The address is valid for the call only. On .NET, a struct that the platform's marshalling cannot pass in place, such as one with a `bool`, `char` or reference field, fails at the call with .NET's marshalling exception.
 - On .NET and llvm, a pointer type such as `ubyte ptr` crosses as a C pointer, as a parameter or a result.
-- On .NET and llvm, a function type whose parameters and result are numbers or `word`, or whose result is `void`, crosses as a pointer to a C function, so foreign code can call back into the program. A `bool` or `char` in it is an error at the parameter. See the callback rules below.
+- On .NET and llvm, a function type whose parameters and result are numbers or `word`, or whose result is `void`, crosses as a pointer to a C function, so foreign code can call back into the program. On llvm, its parameters and result can also be pointers, such as `ubyte ptr`. A `bool` or `char` in it is an error at the parameter. See the callback rules below.
 
 Any other type, such as a class, a tuple, another kind of array, or another function type, is an error at the parameter. If a foreign function keeps a pointer it was given after it returns, the behaviour is undefined, as with any marshalled call. A function pointer is the exception.
 
@@ -143,7 +143,7 @@ nearest_first(a: word, b: word, target: word) -> int =>
 distance(value: int, target: int) -> int => if value > target then value - target else target - value fi
 ```
 
-An exception that leaves a callback cannot unwind through the foreign code between it and the program, so the program reports the exception and ends with status 134, and no `catch` around the foreign call runs. On llvm, a callback called on a thread the program did not start, such as one the foreign library created, is reported the same way, before it runs: the collector cannot see that thread's stack. On .NET the runtime attaches such a thread and the callback runs. On wasm a function-typed parameter is an error.
+An exception that leaves a callback cannot unwind through the foreign code between it and the program, so the program reports the exception and ends with status 134, and no `catch` around the foreign call runs. Foreign code can call a callback on any thread, including one that the foreign library started. On wasm a function-typed parameter is an error.
 
 `@layout("c")` before a struct promises that its fields are laid out as C lays out a struct with the same fields: in the order they are declared, each aligned to its own size, with the padding that C puts between them. `size_of` gives the struct's C `sizeof`. The promise is about layout only, and the compiler doesn't check the fields: calling foreign code is unsafe, and the declaration has to match what the foreign code expects. A reference, such as a `string` or a class, is laid out as a pointer. A `bool` takes the size the target gives it, which is one byte on llvm, as a C `_Bool` is. A `signed char` is a `byte` and an `unsigned char` is a `ubyte`. A plain C `char` is whichever of those two the platform uses: it is signed on x86-64 and unsigned on 64-bit Arm Linux. A C pointer field that ghūl only holds is a `word`. One that the program reads through is a `T ptr`, which can be compared with `null`. `@layout` on anything but a struct, and a layout other than `"c"`, are errors. Bit-fields and C unions don't have an equivalent, and structs don't cross by value.
 
@@ -223,6 +223,70 @@ open_creating(path: string, flags: int, mode: uint) -> int
 Foreign code allocates with the C library's own `malloc` and `free`. The garbage collector does not see or scan that memory. A ghūl object can hold a pointer into it, and the program that does so must release it. The reverse is not true: memory that a foreign library allocated cannot reliably keep a ghūl object alive. So objects and arrays don't cross, and you can't register anything for the library to call back into.
 
 On wasm, the module must be empty, and the name is looked up in `options.externs`, the object that the loader's `run` takes. Each declared name must be a function in that object. A name declared more than once with different signatures is imported once for each, and the same function is called for all of them. A program that declares a name the caller does not supply fails to start, and the error names the missing function. Numbers cross as JavaScript numbers, except `long`, `ulong`, `word` and `uword`, which cross as BigInts. A string crosses as a string, as a result and as an argument. A reference or an array cannot cross, because the host cannot write through a reference or read a WasmGC array. Every `@extern` function that the program declares is imported, whether or not it is called.
+
+## functions C calls
+
+On llvm, `@export` before a function gives it a name that C can call it by. `--object` builds a program of such functions into one object file, which a C or C++ program links:
+
+```ghul
+use Ghul.Pipes
+
+@export()
+sum_of_squares(count: int) -> int =>
+    1::count |> map(n => n * n) |> sum()
+
+@export("is_prime")
+check(n: long) -> int => if n > 1L /\ 2::int(Ghul.Math.sqrt(double(n))) |> all(d => n % long(d) != 0L) then 1 else 0 fi
+```
+
+```c
+#include <stdio.h>
+#include "numbers.h"
+
+int main(void) {
+    printf("%d %d\n", sum_of_squares(4), is_prime(97));
+}
+```
+
+```sh
+cc main.c numbers.o -lm
+```
+
+`@export()` uses the function's own name, and `@export("name")` gives it another. These rules apply to the function:
+
+- It must be a global function or a static method, with a body, and it can't be generic.
+- Each parameter must be a number, a `word`, a `uword` or a pointer such as `ubyte ptr`. The result can be any of those too, or the function can return nothing. A `bool`, a `char`, a `string` and an object are errors at the parameter.
+- Write the result type out. A function with `@export` and no written result type returns nothing, as with any other pragma.
+- Its name in C must be unique in the program, and can't be a keyword of C or C++.
+
+`@export` is an error on .NET and on wasm, and in a REPL session.
+
+C can call an exported function on any thread, including a thread that C started, and several threads can be in ghūl code at once. An exception can't unwind into C, so an exception that leaves an exported function is reported and ends the program with status 134. Catch it in the function to return an error code instead. If C keeps the only pointer to a ghūl object, the garbage collector can release the object, so keep a reference to it in ghūl code, such as in a map from a number that C holds.
+
+`write_line` has its own buffer, separate from the one `printf` uses, so the two don't appear in the order the program wrote them unless you flush each one.
+
+### objects
+
+`--object` writes the object file that `-o` names, which must have the extension `.o`, and a C header beside it with the extension `.h`. The header declares each exported function, and both C and C++ accept it. It uses the types of `<stdint.h>`: `int` is `int32_t`, `uword` is `uintptr_t`, `ubyte ptr` is `uint8_t *` and `byte ptr` is `char *`. A pointer to a struct is `void *`.
+
+The object holds the whole runtime, including the garbage collector, so a C program needs only the object and these libraries:
+
+- `-lm`, if the program uses mathematical functions
+- each library that `--native-library` names, which the compiler doesn't link into an object. The comment at the top of the header lists them.
+
+An object doesn't have an entry point, so top-level statements, a function named `entry` and `@entry` are errors. These limits apply to linking it:
+
+- The object is for glibc 2.35 or later. It doesn't link with musl.
+- A program can link only one such object. A second one is a link error that names `$ghul_only_one_object_per_program`. Put all the functions C calls in one object instead.
+- The object links into an executable, not into a shared library.
+- With `-static`, pass `-Wl,--eh-frame-hdr` as well. Without it, an exception that ghūl code catches ends the program instead.
+- The runtime handles `SIGSEGV` and other fatal signals, and the garbage collector uses `SIGPWR` and `SIGXCPU`. Don't block those two on the main thread.
+
+`cc` adds the whole object to the program. To leave out the parts of the runtime that the program doesn't use, pass `-Wl,--gc-sections`.
+
+### an executable with `main` in C
+
+Without `--object`, if a program has an `@export` function and doesn't have an entry point, an llvm build links an executable whose `main` is in a C object that `--native-input` names. Such an executable is linked as any other llvm program is: statically against musl, or against glibc with `--llvm-link-mode dynamic`. If the program has an entry point as well, the link fails with `duplicate symbol: main`.
 
 ## what differs on the wasm target
 

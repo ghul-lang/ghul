@@ -1,0 +1,138 @@
+namespace IR.LLVMTarget is
+    use Collections.LIST
+    use Collections.SET
+
+    use Semantic.Symbols.Function
+    use Semantic.Types.Type
+
+    /// The C header written beside an object: a prototype for each function
+    /// `@export` names, that both C and C++ accept.
+    class C_HEADER is
+        // The words of C and C++ that are written like a name.
+        _keywords: SET[string] static
+
+        init() static is
+            _keywords = SET([
+                "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+                "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return",
+                "co_yield", "compl", "concept", "const", "const_cast", "consteval", "constexpr", "constinit",
+                "continue", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+                "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline",
+                "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr",
+                "operator", "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast",
+                "requires", "restrict", "return", "short", "signed", "sizeof", "static", "static_assert",
+                "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try",
+                "typedef", "typeid", "typename", "typeof", "typeof_unqual", "union", "unsigned", "using",
+                "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"
+            ])
+        si
+
+        init() is si
+
+        /// The header's text.
+        ///
+        /// - object_name: the object's file name, for the comment saying what to
+        ///   link
+        /// - functions: the exported functions, declared in source order
+        /// - libraries: the native libraries the program was built to link, by
+        ///   the name `-l` takes
+        text(object_name: string, functions: Collections.Iterable[Function], libraries: Collections.Iterable[string]) -> string static is
+            let result = Text.StringBuilder()
+            let links = libraries |> Ghul.Pipes.map(name => " -l{name}") |> Ghul.Pipes.join("")
+
+            result.append("// The functions {object_name} defines, written by the ghūl compiler.\n")
+            result.append("// Link a program that calls them with {object_name}{links} -lm\n\n")
+            result.append("#pragma once\n\n#include <stdbool.h>\n#include <stdint.h>\n\n")
+            result.append("#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n")
+
+            // Files arrive in no fixed order.
+            let ordered = LIST(functions)
+
+            ordered.sort((a, b) is
+                let by_file = string.compare_ordinal(a.location.file_name, b.location.file_name)
+
+                return if by_file != 0 then by_file else a.location.start_line - b.location.start_line fi
+            si)
+
+            for function in ordered do
+                result.append("{prototype(function)}\n")
+            od
+
+            result.append("\n#ifdef __cplusplus\n}}\n#endif\n")
+
+            return result.to_string()
+        si
+
+        /// The prototype of `function`, whose exported name is set.
+        prototype(function: Function) -> string static is
+            let parameters = LIST[string]()
+
+            for (i, type) in function.arguments |> Ghul.Pipes.index() do
+                let written = function.argument_names[i]
+
+                parameters.add(_declare(type, if is_name(written) then written else "argument_{i + 1}" fi))
+            od
+
+            let result = function.return_type
+
+            return _declare(
+                result,
+                "{function.export_name!}({if parameters.count == 0 then "void" else parameters |> Ghul.Pipes.join(", ") fi});")
+        si
+
+        /// Whether C and C++ both accept `name` as the name of a function or a
+        /// parameter: ASCII letters, digits and underscores, not starting
+        /// with a digit, and not one of either language's keywords.
+        is_name(name: string) -> bool static is
+            let is_letter = (c: char) => (c >= 'a' /\ c <= 'z') \/ (c >= 'A' /\ c <= 'Z') \/ c == '_'
+
+            return
+                name.length > 0 /\
+                is_letter(name[0]) /\
+                name |> Ghul.Pipes.all(c => is_letter(c) \/ (c >= '0' /\ c <= '9')) /\
+                !_keywords.contains(name)
+        si
+
+        _declare(type: Type?, declared: string) -> string static is
+            let written = if type? /\ !LLVM_TYPES.is_void(type) then type_name(type) else "void" fi
+
+            return if written.ends_with("*") then "{written}{declared}" else "{written} {declared}" fi
+        si
+
+        /// How C writes a type that can cross: a number by its width, and a
+        /// pointer by what it points at, or `void *` where that has no name in
+        /// C. A `byte ptr` is `char *`, which is what C's strings are.
+        type_name(type: Type) -> string static is
+            if let scalar = LLVM_TYPES.scalar(type) then
+                return _scalar_name(scalar)
+            fi
+
+            if let element = type.get_element_type() /\ LLVM_TYPES.is_pointer(type) then
+                if LLVM_TYPES.is_pointer(element) then
+                    return "{type_name(element)}*"
+                elif let scalar = LLVM_TYPES.scalar(element) then
+                    return "{if scalar == Scalar.INT8 then "char" else _scalar_name(scalar) fi} *"
+                fi
+            fi
+
+            return "void *"
+        si
+
+        _scalar_name(scalar: Scalar) -> string static =>
+            case scalar
+            when Scalar.BOOL then "bool"
+            when Scalar.CHAR, Scalar.UINT16 then "uint16_t"
+            when Scalar.INT8 then "int8_t"
+            when Scalar.UINT8 then "uint8_t"
+            when Scalar.INT16 then "int16_t"
+            when Scalar.INT32 then "int32_t"
+            when Scalar.UINT32 then "uint32_t"
+            when Scalar.INT64 then "int64_t"
+            when Scalar.UINT64 then "uint64_t"
+            when Scalar.INT_NATIVE then "intptr_t"
+            when Scalar.UINT_NATIVE then "uintptr_t"
+            when Scalar.FLOAT32 then "float"
+            when Scalar.FLOAT64 then "double"
+            esac
+    si
+si

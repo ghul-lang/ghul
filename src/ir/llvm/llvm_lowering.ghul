@@ -4153,8 +4153,8 @@ namespace IR.LLVMTarget is
                 fi
 
                 if let scalar = _scalar(formal) then
-                    parameter_types.add(_c_type(scalar))
-                    parameter_attributes.add(_c_extension(scalar))
+                    parameter_types.add(LLVM_FOREIGN_FUNCTIONS.c_type(scalar))
+                    parameter_attributes.add(LLVM_FOREIGN_FUNCTIONS.c_extension(scalar))
                     values.add(_to_c(value, scalar))
                 elif _is_string(_specialize(formal)) then
                     // A null string reaches the host as the empty string, as
@@ -4198,7 +4198,7 @@ namespace IR.LLVMTarget is
                 if LLVM_TYPES.is_void(result) then
                     LLVM.Type.VOID
                 elif let scalar = result_scalar then
-                    _c_type(scalar)
+                    LLVM_FOREIGN_FUNCTIONS.c_type(scalar)
                 else
                     _held(result)
                 fi
@@ -4214,7 +4214,7 @@ namespace IR.LLVMTarget is
             // extended to a register by the side that passes it, as clang
             // declares one.
             if host.result_attributes.count == 0 then
-                if let scalar = result_scalar, extension = _c_extension(scalar) then
+                if let scalar = result_scalar, extension = LLVM_FOREIGN_FUNCTIONS.c_extension(scalar) then
                     host.result_attributes.add(extension)
                 fi
 
@@ -4293,8 +4293,8 @@ namespace IR.LLVMTarget is
                     parameter_attributes.add(null)
                     values.add(promoted)
                 elif let scalar = _scalar(formal) then
-                    parameter_types.add(_c_type(scalar))
-                    parameter_attributes.add(_c_extension(scalar))
+                    parameter_types.add(LLVM_FOREIGN_FUNCTIONS.c_type(scalar))
+                    parameter_attributes.add(LLVM_FOREIGN_FUNCTIONS.c_extension(scalar))
                     values.add(_to_c(value, scalar))
                 elif _specialize(formal)?.is_ref ?? false then
                     // the slot's address, which the scanned stack keeps live
@@ -4337,7 +4337,7 @@ namespace IR.LLVMTarget is
                 if LLVM_TYPES.is_void(result) then
                     LLVM.Type.VOID
                 elif let scalar = result_scalar then
-                    _c_type(scalar)
+                    LLVM_FOREIGN_FUNCTIONS.c_type(scalar)
                 elif answers_string \/ answers_pointer then
                     Types.pointer
                 else
@@ -4534,11 +4534,7 @@ namespace IR.LLVMTarget is
         // lays them out, and calls the function. One serves every call that
         // passes the same function.
         //
-        // An exception cannot unwind through the foreign frames between the
-        // two, so one that leaves the function is reported and ends the
-        // program. A thread the collector does not know cannot run ghūl
-        // code, so a call from one is reported the same way, without
-        // touching the heap.
+        // `LLVM_FOREIGN_FUNCTIONS` says what the call does besides.
         _callback_thunk(argument: Value, type: Type) -> FUNCTION? is
             let closure = cast Values.MAKE_CLOSURE?(argument)
             let strings = _strings
@@ -4563,134 +4559,43 @@ namespace IR.LLVMTarget is
 
             let types = type.arguments
             let parameter_count = if type.is_action then types.count else types.count - 1 fi
-            let result = if type.is_action then null else _scalar(types[types.count - 1]) fi
 
-            let parameters = LIST[LLVM.PARAMETER]()
-            let scalars = LIST[Scalar]()
+            let thunk =
+                LLVM_FOREIGN_FUNCTIONS.add(
+                    _module,
+                    strings,
+                    name,
+                    LLVM.Linkage.INTERNAL,
+                    target,
+                    types |> Ghul.Pipes.take(parameter_count) |> Collections.LIST(),
+                    if type.is_action then null else types[types.count - 1] fi)
 
-            for i in 0..parameter_count do
-                let scalar = _scalar(types[i])
-
-                if !scalar? then
-                    _report("a function passed to foreign code taking {types[i]}")
-                    return null
-                fi
-
-                let parameter = LLVM.PARAMETER(_c_type(scalar), "a{i}")
-
-                if let extension = _c_extension(scalar) then
-                    parameter.attributes.add(extension)
-                fi
-
-                parameters.add(parameter)
-                scalars.add(scalar)
-            od
-
-            let thunk = FUNCTION(name, if let r = result then _c_type(r) else LLVM.Type.VOID fi, parameters.to_array())
-
-            thunk.linkage = LLVM.Linkage.INTERNAL
-            thunk.personality = strings.runtime("$ghul_personality", Types.i32, []).reference
-
-            let entry = thunk.add_block("entry")
-            let registered = thunk.add_block("registered")
-            let returned = thunk.add_block("returned")
-            let foreign = thunk.add_block("foreign")
-            let thrown = thunk.add_block("thrown")
-
-            let message = (block: LLVM.BLOCK, suffix: string, text: string) is
-                let bytes = LLVM.Values.c_string(text, false)
-                let global = LLVM.GLOBAL_VARIABLE("{name}.{suffix}", bytes.type, bytes, true)
-
-                global.linkage = LLVM.Linkage.PRIVATE
-
-                _module.add_global(global)
-
-                strings.call_c(
-                    block,
-                    "write",
-                    Types.i64,
-                    [Types.i32, Types.pointer, Types.i64],
-                    [LLVM.Values.i32(2), global.reference, LLVM.Values.integer(Types.i64, bigint(Text.Encoding.utf8.get_byte_count(text)))])
-            si
-
-            let known = entry.call(strings.runtime("GC_thread_is_registered", Types.i32, []), [])!
-
-            entry.branch(entry.compare(IntegerPredicate.EQ, known, LLVM.Values.i32(0)), foreign, registered)
-
-            let arguments = LIST[LLVM.Value]()
-
-            for (i, scalar) in scalars |> Ghul.Pipes.index() do
-                arguments.add(LLVM_TYPES.widen(registered, thunk.parameter(i), scalar))
-            od
-
-            let answer = registered.invoke(target.type, target.reference, arguments.to_array(), returned, thrown)
-
-            if let r = result, a = answer then
-                returned.return_value(if r == Scalar.BOOL then a else LLVM_TYPES.narrow(returned, a, r) fi)
-            else
-                returned.return_void()
+            if !thunk? then
+                _report("a function passed to foreign code as {type}")
             fi
 
-            // the runtime's failure path writes the output so far and the
-            // message, and ends the program, with neither touching the heap
-            let refusal = LLVM.Values.c_string("A thread the program did not start called a function of the program from foreign code.\n", true)
-            let refusal_global = LLVM.GLOBAL_VARIABLE("{name}.foreign", refusal.type, refusal, true)
-
-            refusal_global.linkage = LLVM.Linkage.PRIVATE
-
-            _module.add_global(refusal_global)
-
-            foreign.call(strings.runtime("$libghul_fail", LLVM.Type.VOID, [Types.pointer]), [refusal_global.reference])
-            foreign.unreachable()
-
-            let landed = thrown.landing_pad(Types.structure([Types.pointer, Types.i32]), false, [LLVM.Values.null_pointer])
-            let exception = thrown.call(strings.runtime("$ghul_caught", Types.pointer, [Types.pointer]), [thrown.extract_value(Types.pointer, landed, [0])])!
-
-            // defined by the back end once the module is complete, so named
-            // rather than declared here
-            thrown.call(LLVM.Type.FUNCTION(LLVM.Type.VOID, [Types.pointer], false), LLVM.Values.global(LLVM_STRINGS.REPORT_UNHANDLED_NAME), [exception])
-            message(thrown, "thrown", "The exception left a function called from foreign code, which it cannot unwind through.\n")
-            thrown.call(strings.runtime("$ghul_host_exit", LLVM.Type.VOID, [Types.i32]), [LLVM.Values.i32(134)])
-            thrown.unreachable()
-
-            return _module.add_function(thunk)
+            return thunk
         si
-
-        // The type a value of the kind has in a C prototype: a bool as an
-        // `i1`, a small integer at its width, anything else as it is held.
-        _c_type(scalar: Scalar) -> LLVM.Type =>
-            if scalar == Scalar.BOOL then Types.i1 else LLVM_TYPES.stored_type(scalar) fi
 
         // `value`, a C scalar, as C passes it to a variadic function, with the
         // type it is passed as: the default argument promotions turn a float
         // into a double and anything narrower than an int into an int.
         _promoted_for_variadic(value: LLVM.Value, scalar: Scalar) -> (LLVM.Value, LLVM.Type) is
             if scalar == Scalar.FLOAT32 then
-                let double = _c_type(Scalar.FLOAT64)
+                let double = LLVM_FOREIGN_FUNCTIONS.c_type(Scalar.FLOAT64)
 
                 return (_current.convert(Conversion.FLOAT_EXTEND, value, double), double)
             fi
 
             if scalar == Scalar.BOOL \/ LLVM_TYPES.is_narrow(scalar) then
-                let int = _c_type(Scalar.INT32)
+                let int = LLVM_FOREIGN_FUNCTIONS.c_type(Scalar.INT32)
                 let extend = if scalar == Scalar.BOOL \/ LLVM_TYPES.is_unsigned(scalar) then Conversion.ZERO_EXTEND else Conversion.SIGN_EXTEND fi
 
                 return (_current.convert(extend, value, int), int)
             fi
 
-            return (value, _c_type(scalar))
+            return (value, LLVM_FOREIGN_FUNCTIONS.c_type(scalar))
         si
-
-        // How C extends a value of the kind to a register: `zeroext` for a
-        // bool or an unsigned small kind, `signext` for a signed one.
-        _c_extension(scalar: Scalar) -> LLVM.Attribute? =>
-            if scalar != Scalar.BOOL /\ !LLVM_TYPES.is_narrow(scalar) then
-                null
-            elif LLVM_TYPES.is_unsigned(scalar) then
-                LLVM.Attribute.FLAG("zeroext")
-            else
-                LLVM.Attribute.FLAG("signext")
-            fi
 
         // `value`, as the kind is computed with, as C passes it: a bool is
         // the `i1` it already is.
@@ -6707,9 +6612,9 @@ namespace IR.LLVMTarget is
                 fi
 
                 if let scalar = _scalar(call.argument_types[i]) then
-                    let attributes: ARRAY[LLVM.Attribute] = if let extension = _c_extension(scalar) then [extension] else [] fi
+                    let attributes: ARRAY[LLVM.Attribute] = if let extension = LLVM_FOREIGN_FUNCTIONS.c_extension(scalar) then [extension] else [] fi
 
-                    parameter_types.add(_c_type(scalar))
+                    parameter_types.add(LLVM_FOREIGN_FUNCTIONS.c_type(scalar))
                     values.add((value = _to_c(value, scalar), attributes = attributes))
                 else
                     parameter_types.add(Types.pointer)
@@ -6723,7 +6628,7 @@ namespace IR.LLVMTarget is
                 if LLVM_TYPES.is_void(call.type) then
                     LLVM.Type.VOID
                 elif let scalar = result_scalar then
-                    _c_type(scalar)
+                    LLVM_FOREIGN_FUNCTIONS.c_type(scalar)
                 else
                     Types.pointer
                 fi

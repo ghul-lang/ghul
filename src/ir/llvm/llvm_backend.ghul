@@ -46,6 +46,9 @@ namespace IR.LLVMTarget is
         // build declares and does not compile.
         _prebuilt: SET[Function]
 
+        // The functions C calls by name.
+        _exported: LIST[Function]
+
         init() is
             _bodies = MAP[Function, LIST[Value]]()
             _order = LIST[Function]()
@@ -53,6 +56,7 @@ namespace IR.LLVMTarget is
             _enclosing = STACK[LIST[Value]?]()
             _program_functions = SET[FUNCTION]()
             _prebuilt = SET[Function]()
+            _exported = LIST[Function]()
         si
 
         /// Starts a module, discarding anything kept from an earlier one.
@@ -72,6 +76,7 @@ namespace IR.LLVMTarget is
             _module = null
             _program_functions.clear()
             _prebuilt.clear()
+            _exported = LIST[Function]()
         si
 
         begin_assembly() is si
@@ -84,9 +89,10 @@ namespace IR.LLVMTarget is
 
         add_resource(name: string, content: ARRAY[ubyte]) is si
 
-        /// Writes the module's text to `<path>.ll` and, for an executable,
-        /// links it into `path` with `ghul-llvm`. The text is kept where
-        /// `--llvm-output` names a file for it.
+        /// Writes the module's text to `<path>.ll` and, for an executable or
+        /// an object, links it into `path` with `ghul-llvm`. The text is kept
+        /// where `--llvm-output` names a file for it. An object has a C header
+        /// written beside it.
         write(path: string) is
             let module = _module
 
@@ -129,6 +135,12 @@ namespace IR.LLVMTarget is
 
             try
                 LLVM_LINKER.link(ll_path, path, IoC.CONTAINER.instance.build_flags.llvm_optimisation_level)
+
+                if IoC.CONTAINER.instance.build_flags.want_object then
+                    File.write_all_text(
+                        IO.Path.change_extension(path, ".h") ?? "{path}.h",
+                        C_HEADER.text(IO.Path.get_file_name(path) ?? path, _exported, IoC.CONTAINER.instance.build_flags.native_libraries))
+                fi
             finally
                 if !is_kept then
                     File.delete(ll_path)
@@ -332,10 +344,24 @@ namespace IR.LLVMTarget is
             // called from outside. A library's functions are declared once
             // the objects are laid out, below, since their signatures can
             // hold any struct the library declares.
-            let declares_all = !_entry_point? /\ !CELL_LINK.is_active
+            //
+            // What `@export` names is called from outside an executable too.
+            // A cell's host can't be called by C, so a cell exports nothing.
+            let exported = LIST[Function](if CELL_LINK.is_active then [] else _order |> Ghul.Pipes.filter(f => f.export_name?) fi)
 
-            if let entry = _entry_point then
-                declare(FUNCTION_INSTANCE.of(entry))
+            _exported = exported
+
+            let is_program = _entry_point? \/ (exported.count > 0 /\ !_want_library)
+            let declares_all = !is_program /\ !CELL_LINK.is_active
+
+            if is_program then
+                if let entry = _entry_point then
+                    declare(FUNCTION_INSTANCE.of(entry))
+                fi
+
+                for function in exported do
+                    declare(FUNCTION_INSTANCE.of(function))
+                od
 
                 // The description of an exception nothing caught reads its
                 // message.
@@ -497,6 +523,16 @@ namespace IR.LLVMTarget is
                 return found
             si
 
+            // Before the bodies are lowered, so one that calls C by an
+            // exported name finds the program's own definition of it.
+            for function in exported do
+                if let compiled = callee(FUNCTION_INSTANCE.of(function)) then
+                    if !LLVM_FOREIGN_FUNCTIONS.add(module, strings, function.export_name!, LLVM.Linkage.EXTERNAL, compiled, function.arguments |> LIST(), function.return_type)? then
+                        _report(function.location, "an exported function of type {function.type}")
+                    fi
+                fi
+            od
+
             worklist.restart()
 
             while let instance = worklist.next() do
@@ -528,8 +564,10 @@ namespace IR.LLVMTarget is
                 _report(location, construct)
             od
 
-            if let entry = _entry_point then
-                _add_entry(module, strings, arrays, entry, callee(FUNCTION_INSTANCE.of(entry)), if let inspect = IR.Program.CORE_LIBRARY.inspect_function() then callee(FUNCTION_INSTANCE.of(inspect)) else null fi)
+            if is_program then
+                if let entry = _entry_point then
+                    _add_entry(module, strings, arrays, entry, callee(FUNCTION_INSTANCE.of(entry)), if let inspect = IR.Program.CORE_LIBRARY.inspect_function() then callee(FUNCTION_INSTANCE.of(inspect)) else null fi, exported.count > 0)
+                fi
 
                 strings.add_exports()
                 arrays.add_exports()
@@ -545,7 +583,7 @@ namespace IR.LLVMTarget is
 
                 if let sweep = IR.Program.CORE_LIBRARY.exit_sweep_function() /\ _bodies.contains_key(sweep) then
                     if let compiled = callee(FUNCTION_INSTANCE.of(sweep)) then
-                        _add_exit_sweep(module, compiled)
+                        _add_exit_sweep(module, compiled, !_entry_point?)
                     fi
                 fi
 
@@ -652,10 +690,16 @@ namespace IR.LLVMTarget is
 
         // Exports `$ghul_exit_sweep`, which calls the runtime's exit sweep.
         // The native runtime calls it as the program ends: on return from
-        // the entry, on exit, and on an exception nothing caught.
-        _add_exit_sweep(module: MODULE, sweep: FUNCTION) is
+        // the entry, on exit, and on an exception nothing caught. In a
+        // program with no entry point it reads the runtime's ABI marker, as
+        // the entry does in one that has it.
+        _add_exit_sweep(module: MODULE, sweep: FUNCTION, reads_abi_marker: bool) is
             let function = FUNCTION(LLVM_STRINGS.EXIT_SWEEP_NAME, LLVM.Type.VOID, LIST[PARAMETER]().to_array())
             let entry = function.add_block("entry")
+
+            if reads_abi_marker then
+                _read_marker(module, function, entry, ABI_CHECK_NAME, LLVM.Types.i32, 4)
+            fi
 
             entry.call(sweep, LIST[LLVM.Value]().to_array())
             entry.return_void()
@@ -693,14 +737,32 @@ namespace IR.LLVMTarget is
         /// compiled for, which a runtime of any other version lacks.
         ABI_CHECK_NAME: string static => "$ghul_abi_4"
 
+        /// The global defined beside the runtime's own `main`, so a program that
+        /// reads it and is linked with a `main` in C has two.
+        OWN_MAIN_NAME: string static => "$ghul_own_main"
+
+        // Reads `name`, a global the runtime defines, so the program links
+        // only against a runtime that defines it.
+        _read_marker(module: MODULE, function: FUNCTION, block: LLVM.BLOCK, name: string, type: LLVM.Type, alignment: int) is
+            let marker = LLVM.GLOBAL_VARIABLE(name, type, null, true)
+
+            module.add_global(marker)
+
+            let read = function.fresh_name()
+
+            block.append(LLVM.Operation.LOAD(read, type, marker.reference, alignment, true, LLVM.AtomicOrdering.NOT_ATOMIC), LLVM.Values.local(type, read))
+        si
+
         // Exports `$ghul_entry`, which calls the entry point and returns the
         // exit status it answers, or zero for an entry point that answers
         // nothing. An entry point taking a `string[]` is handed the
         // command-line arguments, read through the runtime's host operations.
         // It reads the runtime's ABI marker, so a program linked against a
         // runtime of another ABI version fails to link rather than failing
-        // when it runs.
-        _add_entry(module: MODULE, strings: LLVM_STRINGS, arrays: LLVM_ARRAYS, entry: Function, compiled: FUNCTION?, inspect: FUNCTION?) is
+        // when it runs. One that exports functions reads the marker beside the
+        // runtime's `main` too: C calls it as a program of its own or owns
+        // `main`, and the second would leave this entry point never run.
+        _add_entry(module: MODULE, strings: LLVM_STRINGS, arrays: LLVM_ARRAYS, entry: Function, compiled: FUNCTION?, inspect: FUNCTION?, has_exports: bool) is
             let string_array: CLASS_INSTANCE? mut
 
             if entry.arguments.count == 1 then
@@ -722,13 +784,11 @@ namespace IR.LLVMTarget is
             let wrapper = FUNCTION(ENTRY_NAME, LLVM.Types.i32, [])
             let block mut = wrapper.add_block("entry")
 
-            let marker = LLVM.GLOBAL_VARIABLE(ABI_CHECK_NAME, LLVM.Types.i32, null, true)
+            _read_marker(module, wrapper, block, ABI_CHECK_NAME, LLVM.Types.i32, 4)
 
-            module.add_global(marker)
-
-            let read = wrapper.fresh_name()
-
-            block.append(LLVM.Operation.LOAD(read, LLVM.Types.i32, marker.reference, 4, true, LLVM.AtomicOrdering.NOT_ATOMIC), LLVM.Values.local(LLVM.Types.i32, read))
+            if has_exports then
+                _read_marker(module, wrapper, block, OWN_MAIN_NAME, LLVM.Types.i8, 1)
+            fi
 
             let arguments = LIST[LLVM.Value]()
 
