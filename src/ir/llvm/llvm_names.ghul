@@ -24,10 +24,12 @@ namespace IR.LLVMTarget is
     class LLVM_NAMES is
         _names: MAP[FUNCTION_INSTANCE, string]
         _taken: SET[string]
+        _claimed: MAP[string, LINK_KEY]
 
         init() is
             _names = MAP[FUNCTION_INSTANCE, string]()
             _taken = SET[string]()
+            _claimed = MAP[string, LINK_KEY]()
         si
 
         /// Keeps `name` from being given to anything else, for a name the
@@ -77,11 +79,25 @@ namespace IR.LLVMTarget is
             definition.is_closure \/ isa FRAME(definition.owner)
 
         /// `label` as it stands, kept from being given to anything else, for a
-        /// name that must not depend on the order names were asked for.
+        /// name that must not depend on the order names were asked for. The
+        /// same key can claim a label any number of times; a different key
+        /// asking for a label already given is an internal error, since the
+        /// two would be one thing to every cell that links to the name.
         ///
         /// - label: the name to take
-        claim(label: string) -> string is
-            _taken.add(label)
+        /// - key: what the name stands for
+        claim(label: string, key: LINK_KEY) -> string is
+            let existing: LINK_KEY mut
+
+            if _claimed.try_get_value(label, existing ref) then
+                assert existing =~ key else "two different things are named {label}: {existing} and {key}"
+
+                return label
+            fi
+
+            assert _taken.add(label) else "a name given to one thing is claimed for another: {label}"
+
+            _claimed[label] = key
 
             return label
         si
@@ -172,7 +188,7 @@ namespace IR.LLVMTarget is
         cell_label(instance: FUNCTION_INSTANCE) -> string is
             let definition = instance.definition
             let signature = definition.arguments |> Ghul.Pipes.map(a => structural_label(instance.specialize(a))) |> Ghul.Pipes.join(",")
-            let arguments = instance.type_map.values |> Ghul.Pipes.map(structural_label(*)) |> Ghul.Pipes.join(",")
+            let arguments = declaration_order(instance.type_map) |> Ghul.Pipes.map(structural_label(*)) |> Ghul.Pipes.join(",")
             let owner = function_label(definition)
 
             // A static member and an instance member can share a name and
@@ -180,6 +196,56 @@ namespace IR.LLVMTarget is
             let kind = if definition.is_instance \/ !isa Semantic.Symbols.Classy(definition.owner) then "" else "$static" fi
 
             return if instance.type_map.count == 0 then "{owner}{kind}({signature})" else "{owner}{kind}[{arguments}]({signature})" fi
+        si
+
+        /// The arguments of `type_map` in the order their parameters are
+        /// declared in: an outer declaration's before an inner one's, and each
+        /// declaration's in its own order. Two type maps that bind the same
+        /// parameters to the same types can hold them in different orders.
+        ///
+        /// - type_map: each type parameter to its argument
+        declaration_order(type_map: Collections.Map[Symbol, Semantic.Types.Type]) -> Collections.LIST[Semantic.Types.Type] static is
+            let entries = Collections.LIST[(depth: int, index: int, position: int, argument: Semantic.Types.Type)]()
+
+            for (parameter, argument) in type_map do
+                let (depth, index) = _position(parameter)
+
+                entries.add((depth = depth, index = index, position = entries.count, argument = argument))
+            od
+
+            entries.sort((a, b) =>
+                if a.depth != b.depth then a.depth - b.depth
+                elif a.index != b.index then a.index - b.index
+                else a.position - b.position fi)
+
+            return entries |> Ghul.Pipes.map(e => e.argument) |> Collections.LIST[Semantic.Types.Type]()
+        si
+
+        // How deep the declaration of `parameter` is nested, and its index
+        // among the parameters that declaration takes. A copy made when a
+        // parameter is specialized has the parameter it came from as its
+        // owner, so the chain is followed to the declared parameter.
+        _position(parameter: Symbol) -> (int, int) static is
+            if let argument: Semantic.Symbols.GenericArgument = parameter then
+                let root: Semantic.Symbols.GenericArgument mut = argument
+
+                while let from: Semantic.Symbols.GenericArgument = root.owner /\ from != root do
+                    root = from
+                od
+
+                let depth mut = 0
+                let owner: Symbol? mut = cast Symbol?(root.owner)
+
+                // An outermost scope can be its own owner.
+                while let at = owner /\ cast Symbol?(at.owner) != at /\ depth < 64 do
+                    depth = depth + 1
+                    owner = cast Symbol?(at.owner)
+                od
+
+                return (depth, root.index)
+            fi
+
+            return (int.max_value, 0)
         si
 
         /// A type named by the symbols that make it up and nothing a diagnostic
