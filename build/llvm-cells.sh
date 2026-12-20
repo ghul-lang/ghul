@@ -25,6 +25,11 @@
 # cells: its name, and the most shared definitions its .symbols may list. A
 # cell that compiles what is loaded already prints the right thing, slowly.
 #
+# A native compiler then builds every cell again through one --fork-server for
+# the scenario, which has to write the same module for each, from its snapshot.
+# With no scenarios named, a server is also given a cell that does not compile,
+# and has a library file changed while it runs.
+#
 # With GHUL_CELLS_CAPTURE set, a scenario that runs writes what it printed as
 # its run.expected, to be read before it is committed.
 
@@ -58,13 +63,112 @@ trap 'rm -rf "$scratch"' EXIT
 
 scenarios=("$@")
 
+# Builds a scenario's cells again through a fork server, and compares each
+# module and its .symbols and .cells.json with the ones a separate process
+# wrote. Every cell is built in the directory the first build used, so that the
+# server's builds read the same .symbols; the first build's files are kept aside.
+check_fork_server() {
+    local work="$1" name same=true
+    shift
+
+    mkdir -p "$work/alone"
+
+    for source in "$@"; do
+        name="$(basename "$source" .ghul)"
+        mv "$work/$name.ll" "$work/$name.symbols" "$work/$name.cells.json" "$work/alone/"
+    done
+
+    for source in "$@"; do
+        echo "$work/$(basename "$source" .ghul).rsp"
+    done | "${compiler[@]}" --fork-server --target llvm "${flags[@]}" --cell-link 0 --llvm-no-link \
+        -o "$work/server.out" "@$scratch/libraries.rsp" > "$work/server.log" 2>&1
+
+    for source in "$@"; do
+        name="$(basename "$source" .ghul)"
+
+        for file in "$name.ll" "$name.symbols" "$name.cells.json"; do
+            if ! cmp "$work/alone/$file" "$work/$file" >&2; then
+                same=false
+            fi
+        done
+    done
+
+    if ! grep -q "fork-server served $# cold 0" "$work/server.log"; then
+        same=false
+    fi
+
+    if ! $same; then
+        grep -v "^\*\*\*" "$work/server.log" | tail -20 | sed 's/^/    /' >&2
+    fi
+
+    $same
+}
+
+# Builds cells through one fork server: one that compiles, one that doesn't,
+# the first again after a library file has changed, and again once it is put
+# back. Only the third has to be built without the snapshot.
+check_fork_server_recovers() {
+    local work="$scratch/recovers" source pid statuses="" last
+    mkdir -p "$work/library"
+    cp -r "$runtime/ghul-core" "$runtime/ghul-runtime" "$runtime/VERSION" "$work/library/"
+    sed "s#$runtime#$work/library#g" "$scratch/libraries.rsp" > "$work/libraries.rsp"
+    source="$(sed -n 3p "$work/libraries.rsp")"
+    cp "$source" "$work/unchanged.ghul"
+
+    echo '[1, 2, 3] |> Ghul.Pipes.sum()' > "$work/good.ghul"
+    echo 'not_declared()' > "$work/bad.ghul"
+
+    for name in good bad; do
+        printf '%s\n' --target llvm --cell-link 0 --llvm-output "$work/$name.ll" --llvm-no-link \
+            -o "$work/$name.out" "@$work/libraries.rsp" "$work/$name.ghul" > "$work/$name.rsp"
+    done
+
+    mkfifo "$work/requests" "$work/replies"
+    "${compiler[@]}" --fork-server --target llvm --cell-link 0 --llvm-no-link -o "$work/server.out" \
+        "@$work/libraries.rsp" < "$work/requests" 2> "$work/replies" > /dev/null &
+    pid=$!
+    exec 3> "$work/requests" 4< "$work/replies"
+
+    for step in good bad changed restored; do
+        case "$step" in
+            changed) echo "// changed" >> "$source" ;;
+            restored) cp "$work/unchanged.ghul" "$source" ;;
+        esac
+
+        if [ "$step" = bad ]; then echo "$work/bad.rsp" >&3; else echo "$work/good.rsp" >&3; fi
+
+        while read -r last <&4; do
+            if [[ "$last" == *"build-done "* ]]; then
+                statuses="$statuses ${last##* }"
+                break
+            fi
+        done
+    done
+
+    echo quit >&3
+    last="$(tail -1 <&4)"
+    exec 3>&- 4<&-
+    wait "$pid"
+
+    if [ "$statuses" != " 0 1 0 0" ] || [[ "$last" != *"fork-server served 3 cold 1" ]]; then
+        echo "FAILED: fork server: builds ended$statuses, then ${last:1}" >&2
+        return 1
+    fi
+
+    echo "ok: fork server"
+}
+
+failures=0
+
 if [ ${#scenarios[@]} -eq 0 ]; then
+    if [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server_recovers; then
+        failures=1
+    fi
+
     for dir in "$root"/cell-tests/*/; do
         scenarios+=("$(basename "$dir")")
     done
 fi
-
-failures=0
 
 for scenario in "${scenarios[@]}"; do
     dir="$root/cell-tests/$scenario"
@@ -84,9 +188,11 @@ for scenario in "${scenarios[@]}"; do
         cells+=("$source")
         name="$(basename "$source" .ghul)"
 
-        if ! "${compiler[@]}" --target llvm "${flags[@]}" --cell-link $(( ${#cells[@]} - 1 )) \
-                --llvm-output "$work/$name.ll" --llvm-no-link -o "$work/$name.out" \
-                "${cells[@]}" "@$scratch/libraries.rsp" > "$work/$name.compile" 2>&1 \
+        printf '%s\n' --target llvm "${flags[@]}" --cell-link $(( ${#cells[@]} - 1 )) \
+            --llvm-output "$work/$name.ll" --llvm-no-link -o "$work/$name.out" \
+            "@$scratch/libraries.rsp" "${cells[@]}" > "$work/$name.rsp"
+
+        if ! "${compiler[@]}" "@$work/$name.rsp" > "$work/$name.compile" 2>&1 \
             || ! "$tool" --emit=cell -O0 "$work/$name.ll" -o "$work/$name.so" > "$work/$name.emit" 2>&1; then
             echo "FAILED: $scenario: $name did not build" >&2
             cat "$work/$name.compile" "$work/$name.emit" 2>/dev/null | head -20 | sed 's/^/    /' >&2
@@ -151,6 +257,9 @@ for scenario in "${scenarios[@]}"; do
     if [ "$status" -ne 0 ] || ! diff -u "$dir/run.expected" "$work/run.out" > "$work/run.diff"; then
         echo "FAILED: $scenario: exited $status" >&2
         cat "$work/run.diff" "$work/run.err" 2>/dev/null | head -40 >&2
+        failures=$((failures + 1))
+    elif [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server "$work" "${cells[@]}"; then
+        echo "FAILED: $scenario: a fork server builds the cells differently" >&2
         failures=$((failures + 1))
     else
         echo "ok: $scenario"

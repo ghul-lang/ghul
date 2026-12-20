@@ -22,6 +22,13 @@ namespace Compiler is
 
         _compile_expressions_pass: Pass
         _infer_effects_pass: Pass
+        _verify_compile_state_pass: Pass
+        _select_entry_point_pass: Pass
+        _generate_il_pass: Pass
+
+        // Whether a round of the combined solve re-walked a library file's
+        // bodies since `build_cell` last cleared it.
+        _has_rewalked_library: bool
         _verify_compile_state_had_errors: bool
 
         is_full_compile_needed: bool public
@@ -228,20 +235,22 @@ namespace Compiler is
             // any file is checked: a violation is itself an error, and
             // reading the live count would stop the check at the first
             // file that reports one.
-            add_pass(
+            _verify_compile_state_pass = add_pass(
                 build_passes,
                 "verify-compile-state",
                 () -> void is _verify_compile_state_had_errors = logger.any_errors; container.extern_callbacks.clear() si,
                 (source_file) -> bool => verify_compile_state_pass(source_file),
                 () -> void is si
-            ).advances_milestone = false
+            )
+
+            _verify_compile_state_pass.advances_milestone = false
 
             // Before generate-il, so the choice - and the diagnostics it
             // produces - are made by a pass that also runs in analysis
             // mode, and after compile-expressions, so a candidate's
             // inferred return type is settled when its signature is
             // checked.
-            add_pass(
+            _select_entry_point_pass = add_pass(
                 build_passes,
                 "select-entry-point",
                 () -> void is
@@ -257,9 +266,11 @@ namespace Compiler is
                         container.check_exports.finish()
                     fi
                 si
-            ).advances_milestone = false
+            )
 
-            add_pass(
+            _select_entry_point_pass.advances_milestone = false
+
+            _generate_il_pass = add_pass(
                 build_passes,
                 "generate-il",
                 () -> void is
@@ -668,6 +679,70 @@ namespace Compiler is
             are_tables_current = true
         si
 
+        // After `build_libraries`, does what is left to do for the library
+        // files in a session of cells: solves their effects, checks them and
+        // generates their code. A fork server for a session runs this once,
+        // and then `build_cell` for each cell. Returns false if the libraries
+        // have an error, after which only a whole build is possible.
+        prepare_session() -> bool is
+            let libraries = _files_where(true)
+
+            build([_infer_effects_pass, _verify_compile_state_pass], libraries)
+
+            if logger.any_errors \/ !Syntax.Process.EFFECTS.is_complete then
+                return false
+            fi
+
+            _generate_il_pass.start()
+
+            for file in libraries do
+                _apply_pass(_generate_il_pass, file)
+            od
+
+            return !logger.any_errors
+        si
+
+        // After `prepare_session`, takes the cells queued so far through
+        // every pass, against the library work done already. Returns false if
+        // the cells change what was settled for a library file, whose code is
+        // then out of date, so that only a whole build gives the right
+        // answer.
+        build_cell() -> bool is
+            _move_top_level_entry_file_first()
+
+            let cells = _files_where(false)
+
+            build(_per_file_passes, cells)
+
+            let names = LIST[string]()
+
+            for file in cells do
+                names.add(file.file_name)
+            od
+
+            _has_rewalked_library = false
+
+            if _can_solve_partially(source_files, names) then
+                _run_partial_effects_round(source_files, names)
+                run_combined_solve_rounds(source_files)
+                run_post_effects_purity_checks(cells)
+            else
+                build([_infer_effects_pass], source_files)
+            fi
+
+            if _has_rewalked_library then
+                return false
+            fi
+
+            build([_verify_compile_state_pass], cells)
+            build([_select_entry_point_pass], source_files)
+            build([_generate_il_pass], cells)
+
+            are_tables_current = true
+
+            return true
+        si
+
         // The number of files queued so far.
         source_file_count: int => source_files.count
 
@@ -751,41 +826,8 @@ namespace Compiler is
 
                 pass.start()
 
-                for i in source_files do
-                    let symbol_table = IoC.CONTAINER.instance.symbol_table
-                    let symbol_table_mark = symbol_table.mark_scope_stack()
-                    let diagnostics_mark = logger.mark()
-                    let symbol_uses_mark = container.symbol_use_locations.mark()
-
-                    let did_work mut = false
-
-                    try
-                        did_work = pass.apply(i)
-                    catch e: Exception
-                        logger.exception(diagnostics_mark, i.definition.location, e, "caught exception running pass {pass} on work item {i}")
-                    finally
-                        logger.release(diagnostics_mark)
-                        container.symbol_use_locations.release(symbol_uses_mark)
-                        symbol_table.release_scope_stack(symbol_table_mark)
-                    yrt
-
-                    if did_work then
-                        WORK_COUNTERS.file_pass(container.timers, pass.description)
-
-                        if pass.advances_milestone then
-                            i.compiled_through = pass
-                        fi
-                    fi
-
-                    IoC.CONTAINER.instance.namespaces.pop_all_namespaces()
-
-                    if let progress = on_progress then
-                        progress()
-                    fi
-
-                    if pass == _compile_expressions_pass then
-                        _reached_file_boundary()
-                    fi
+                for file in source_files do
+                    _apply_pass(pass, file)
                 od
 
                 // Every method has now been walked, which is what the
@@ -798,6 +840,44 @@ namespace Compiler is
 
                 pass.finish()
             od
+        si
+
+        // Runs one pass over one file, and puts back the scopes it leaves.
+        _apply_pass(pass: Pass, source_file: SOURCE_FILE) is
+            let symbol_table = IoC.CONTAINER.instance.symbol_table
+            let symbol_table_mark = symbol_table.mark_scope_stack()
+            let diagnostics_mark = logger.mark()
+            let symbol_uses_mark = container.symbol_use_locations.mark()
+
+            let did_work mut = false
+
+            try
+                did_work = pass.apply(source_file)
+            catch e: Exception
+                logger.exception(diagnostics_mark, source_file.definition.location, e, "caught exception running pass {pass} on work item {source_file}")
+            finally
+                logger.release(diagnostics_mark)
+                container.symbol_use_locations.release(symbol_uses_mark)
+                symbol_table.release_scope_stack(symbol_table_mark)
+            yrt
+
+            if did_work then
+                WORK_COUNTERS.file_pass(container.timers, pass.description)
+
+                if pass.advances_milestone then
+                    source_file.compiled_through = pass
+                fi
+            fi
+
+            IoC.CONTAINER.instance.namespaces.pop_all_namespaces()
+
+            if let progress = on_progress then
+                progress()
+            fi
+
+            if pass == _compile_expressions_pass then
+                _reached_file_boundary()
+            fi
         si
 
         // On-demand expression compile for one file against the retained
@@ -1749,6 +1829,10 @@ namespace Compiler is
 
                 for source_file in rewalked do
                     names.add(source_file.file_name)
+
+                    if source_file.library? then
+                        _has_rewalked_library = true
+                    fi
                 od
 
                 _run_partial_effects_round(files, names)
