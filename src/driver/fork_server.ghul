@@ -14,6 +14,11 @@ namespace Driver is
     // forked from that state, so every build starts from the same snapshot
     // and nothing one build does reaches the next.
     //
+    // Where the server's arguments have --cell-link, its builds are the cells
+    // of sessions, which can't change what a library compiles to, and the
+    // libraries are compiled through every pass. Each build gives its own
+    // number of earlier cells.
+    //
     // The protocol is --build-server's. Each line read is the path of a
     // response file holding a build's arguments, optionally followed by a
     // tab and the directory the build runs in, which relative paths in its
@@ -25,8 +30,9 @@ namespace Driver is
     // compiled cold.
     //
     // A build whose arguments differ from the server's other than in its
-    // outputs and its program's source files, or that comes after a library
-    // file has changed on disk, is compiled cold in its child instead.
+    // outputs, its number of earlier cells and its program's source files, or
+    // that comes after a library file has changed on disk, is compiled cold in
+    // its child instead.
     partial MAIN is
         @extern("", "fork")
         _fork() -> int static
@@ -45,6 +51,14 @@ namespace Driver is
         @extern("", "GC_atfork_child")
         _gc_atfork_child() static
 
+        // How much is allocated between collections, as a fraction of the
+        // heap: 1 is the least often.
+        @extern("", "GC_set_free_space_divisor")
+        _gc_set_free_space_divisor(divisor: word) static
+
+        @extern("", "GC_gcollect")
+        _gc_collect() static
+
         @extern("", "strdup")
         _strdup(text: string) -> word static
 
@@ -59,11 +73,11 @@ namespace Driver is
                 throw INPUT_EXCEPTION("--fork-server compiles the libraries only: each build's response file gives its program's source files")
             fi
 
-            let library_texts = LIST[(path: string, text: string)]()
+            let library_files = LIST[(path: string, content: ARRAY[ubyte])]()
 
             for path in ghul_source_files do
                 if SOURCE_FILE_CATEGORIZER.is_ghul(path) then
-                    library_texts.add((path, File.read_all_text(path)))
+                    library_files.add((path, File.read_all_bytes(path)))
                 fi
             od
 
@@ -71,6 +85,17 @@ namespace Driver is
 
             compiler.post_parse()
             compiler.build_libraries()
+
+            let is_session = flags.want_cell_link
+            let is_ready = !is_session \/ compiler.prepare_session()
+
+            if is_session then
+                // A cell allocates much less than the libraries' heap holds,
+                // so a child that starts from a collected heap ends before it
+                // has to collect one of its own.
+                _gc_set_free_space_divisor(1w)
+                _gc_collect()
+            fi
 
             let served mut = 0
             let cold mut = 0
@@ -97,8 +122,9 @@ namespace Driver is
                 let in_directory = (path: string) -> bool => is_library_file(Path.combine(directory, path))
 
                 let from_snapshot =
+                    is_ready /\
                     FORK_ARGUMENTS.can_serve(arguments, request, in_directory) /\
-                    _unchanged(library_texts)
+                    _unchanged(library_files)
 
                 if from_snapshot then
                     served = served + 1
@@ -120,9 +146,9 @@ namespace Driver is
 
                     if from_snapshot then
                         _build_from_snapshot(request, is_library_file)
-                    else
-                        _build_cold(response_file)
                     fi
+
+                    _build_cold(response_file)
                 fi
 
                 _gc_atfork_parent()
@@ -149,9 +175,23 @@ namespace Driver is
 
         // Whether every library file still reads as it did when the
         // snapshot was taken.
-        _unchanged(library_texts: LIST[(path: string, text: string)]) -> bool is
-            for (path, text) in library_texts do
-                if !File.exists(path) \/ !(File.read_all_text(path) =~ text) then
+        _unchanged(library_files: LIST[(path: string, content: ARRAY[ubyte])]) -> bool is
+            for (path, content) in library_files do
+                if !File.exists(path) \/ !_same_bytes(File.read_all_bytes(path), content) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _same_bytes(left: ARRAY[ubyte], right: ARRAY[ubyte]) -> bool static is
+            if left.count != right.count then
+                return false
+            fi
+
+            for i in 0..left.count do
+                if left[i] != right[i] then
                     return false
                 fi
             od
@@ -170,6 +210,7 @@ namespace Driver is
 
         // In the child: the program's files compiled on top of the
         // snapshot, ending as a cold build of the same arguments ends.
+        // Returns only if the build has to be made cold.
         _build_from_snapshot(request: LIST[string], is_library_file: string -> bool) is
             let result mut = 1
 
@@ -184,7 +225,12 @@ namespace Driver is
                 od
 
                 compiler.post_parse_from(first)
-                compiler.build_program()
+
+                if !flags.want_cell_link then
+                    compiler.build_program()
+                elif !compiler.build_cell() then
+                    return
+                fi
 
                 result = finish_build()
             catch e: BUILD_ENDED
@@ -213,7 +259,8 @@ namespace Driver is
 
         // The outputs `request` asks for, set as parsing its arguments
         // would set them: the first source file names the output unless an
-        // -o does, and --llvm-output is the request's or none.
+        // -o does, and --llvm-output is the request's or none. The number of
+        // earlier cells is the request's too.
         _set_outputs(request: LIST[string], is_library_file: string -> bool) is
             let output = OUTPUT_FILE_NAME_GENERATOR()
             let llvm_output: string? mut = null
@@ -227,6 +274,9 @@ namespace Driver is
                     i = i + 1
                 elif argument =~ "--llvm-output" /\ i + 1 < request.count then
                     llvm_output = request[i + 1]
+                    i = i + 1
+                elif argument =~ "--cell-link" /\ i + 1 < request.count then
+                    flags.previous_cells = int.parse(request[i + 1])
                     i = i + 1
                 elif SOURCE_FILE_CATEGORIZER.is_ghul(argument) then
                     output.seen_file(argument)
