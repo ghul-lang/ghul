@@ -731,47 +731,6 @@ namespace Syntax.Process is
             fi
         si
 
-        // Find the delegate type's own compiler-synthesized
-        // constructor - `.ctor(object, native int)`, the only one a
-        // real .NET delegate type ever declares.
-        _find_delegate_constructor(type: Semantic.Types.Type) -> Semantic.Symbols.Function? is
-            let named = cast Semantic.Types.NAMED?(type)
-
-            if !named? then
-                return null
-            fi
-
-            let symbol = named.scope.find_direct("init")
-
-            if let group: Semantic.Symbols.FUNCTION_GROUP = symbol then
-                if group.count == 1 then
-                    return group.functions[0]
-                fi
-
-                return null
-            fi
-
-            return cast Semantic.Symbols.Function?(symbol)
-        si
-
-        // Resolve a member that is either a bare Function or a
-        // single-member FUNCTION_GROUP - the shape `find_member`
-        // returns for a non-overloaded method (mirrors
-        // DELEGATE_SHAPE._find_invoke).
-        _find_single_function_member(type: Semantic.Types.Type, name: string) -> Semantic.Symbols.Function? is
-            let symbol = type.find_member(name)
-
-            if let group: Semantic.Symbols.FUNCTION_GROUP = symbol then
-                if group.count == 1 then
-                    return group.functions[0]
-                fi
-
-                return null
-            fi
-
-            return cast Semantic.Symbols.Function?(symbol)
-        si
-
         // A real .NET delegate type's sole constructor is the
         // compiler-synthesized `.ctor(object, native int)`, which no
         // ghūl call site can satisfy (nothing produces a usable
@@ -785,10 +744,8 @@ namespace Syntax.Process is
         // COMPILE_LAMBDAS.visit_function), and constructs the
         // delegate directly via ldftn/newobj. An existing
         // function/delegate-typed value has no compile-time method
-        // token to `ldftn` - its method is only known at runtime, via
-        // its own `Method` property - so it is reconstructed over
-        // (Target, MethodHandle function pointer) via the target
-        // delegate's own constructor instead.
+        // token of its own to `ldftn`, so the new delegate is made
+        // over the value's `Invoke`, with the value as its receiver.
         _resolve_delegate_value_construction(
             location: LOCATION,
             type: Semantic.Types.Type,
@@ -826,10 +783,8 @@ namespace Syntax.Process is
             fi
 
             // Compile-time shape check: the two call shapes must
-            // actually agree. `Delegate.CreateDelegate` would have
-            // caught a mismatch for us at construction time, but
-            // going straight to a raw function pointer below bypasses
-            // that check entirely, so it has to happen here instead.
+            // actually agree. Nothing checks a function pointer against
+            // the delegate made over it, so it has to happen here.
             let source_shape =
                 if source_type.is_function then
                     source_type
@@ -845,55 +800,14 @@ namespace Syntax.Process is
                 return (cast Value(DUMMY(type, location)), cast Value(DUMMY(type, location)))
             fi
 
-            // `Target`/`Method` report only the last entry of a
-            // combined (multicast) delegate's invocation list, so a
-            // source built via `Delegate.Combine` would silently lose
-            // every earlier target. Not guarded against: ghūl has no
-            // syntax to combine delegates, so no ghūl-produced value
-            // reaching here is ever multicast.
-            let target_property = cast Semantic.Symbols.Property?(source_type.find_member("target"))
-            let method_property = cast Semantic.Symbols.Property?(source_type.find_member("method"))
+            let invoke = _delegate_shape.find_invoke(source_type)
 
-            if !target_property? \/ !method_property? then
+            if !invoke? then
                 _logger.error(argument_expression.location, "cannot-convert-type", "cannot convert '{source_type}' to '{type}'")
                 return (cast Value(DUMMY(type, location)), cast Value(DUMMY(type, location)))
             fi
 
-            let target_value = target_property.load(location, value, _symbol_loader)
-            let method_value = method_property.load(location, value, _symbol_loader)
-            let method_type = method_value.type!
-
-            let handle_property = cast Semantic.Symbols.Property?(method_type.find_member("method_handle"))
-
-            if !handle_property? then
-                _logger.error(argument_expression.location, "cannot-convert-type", "cannot convert '{source_type}' to '{type}'")
-                return (cast Value(DUMMY(type, location)), cast Value(DUMMY(type, location)))
-            fi
-
-            let handle_value = handle_property.load(location, method_value, _symbol_loader)
-            let handle_type = handle_value.type!
-
-            let get_function_pointer_function = _find_single_function_member(handle_type, "get_function_pointer")
-
-            if !get_function_pointer_function? then
-                _logger.error(argument_expression.location, "cannot-convert-type", "cannot convert '{source_type}' to '{type}'")
-                return (cast Value(DUMMY(type, location)), cast Value(DUMMY(type, location)))
-            fi
-
-            let pointer_value = get_function_pointer_function.call(location, handle_value, Collections.LIST[Value](), null, _function_caller)
-
-            let ctor = _find_delegate_constructor(type)
-
-            if !ctor? then
-                _logger.error(argument_expression.location, "cannot-convert-type", "cannot convert '{source_type}' to '{type}'")
-                return (cast Value(DUMMY(type, location)), cast Value(DUMMY(type, location)))
-            fi
-
-            let ctor_arguments = Collections.LIST[Value]()
-            ctor_arguments.add(target_value)
-            ctor_arguments.add(pointer_value)
-
-            let constructed = _function_caller.call_constructor(ctor, ctor_arguments, type)
+            let constructed = MAKE_CLOSURE(type, invoke, value)
 
             return (cast Value(DUMMY(type, location)), constructed)
         si
