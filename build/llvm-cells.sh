@@ -104,7 +104,7 @@ for scenario in "${scenarios[@]}"; do
 
     if [ "$status" -ne 0 ] || ! diff -u "$dir/run.expected" "$work/run.out" > "$work/run.diff"; then
         echo "FAILED: $scenario: exited $status" >&2
-        head -20 "$work/run.diff" "$work/run.err" 2>/dev/null >&2
+        cat "$work/run.diff" "$work/run.err" 2>/dev/null | head -40 >&2
         failures=$((failures + 1))
     else
         echo "ok: $scenario"
