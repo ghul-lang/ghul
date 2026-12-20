@@ -1852,8 +1852,12 @@ namespace IR.LLVMTarget is
         // box, of a scalar or a struct, reaches a method of the value it
         // boxes through a thunk that passes the method the value's address
         // rather than the box.
+        //
+        // A function this cell does not compile may be defined by another
+        // that is loaded after it: the entry is then a stub that calls it by
+        // name, which the loader resolves at the first call.
         _reference(instance: FUNCTION_INSTANCE?, callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?, owner: CLASS_INSTANCE?) -> LLVM.Value is
-            if let i = instance, function = callee(i) then
+            if let i = instance, function = callee(i) ?? _lazy_stub(i) then
                 if let o = owner /\ is_box(o) /\ _is_root_hash(i), hash = _box_hash(o) then
                     return hash.reference
                 fi
@@ -1873,13 +1877,6 @@ namespace IR.LLVMTarget is
                 return function.reference
             fi
 
-            // A function this cell does not compile may be defined by another
-            // that is loaded after it: the table points at a stub that calls
-            // it by name, which the loader resolves at the first call.
-            if CELL_LINK.is_active /\ instance? /\ !instance.definition.is_abstract then
-                return _lazy_reference(instance)
-            fi
-
             return Values.null_pointer
         si
 
@@ -1887,18 +1884,24 @@ namespace IR.LLVMTarget is
         /// a declaration another cell may define.
         declare_external: ((FUNCTION_INSTANCE) -> LLVM.FUNCTION?)? public
 
-        _lazy: MAP[FUNCTION_INSTANCE, LLVM.Value]?
+        _lazy: MAP[FUNCTION_INSTANCE, LLVM.FUNCTION]?
 
-        _lazy_reference(instance: FUNCTION_INSTANCE) -> LLVM.Value is
+        // The stub that calls `instance` by name, or null where the build is
+        // not of a cell, or nothing can define the function.
+        _lazy_stub(instance: FUNCTION_INSTANCE) -> LLVM.FUNCTION? is
+            if !CELL_LINK.is_active \/ instance.definition.is_abstract then
+                return null
+            fi
+
             let stubs mut = _lazy
 
             if !stubs? then
-                stubs = MAP[FUNCTION_INSTANCE, LLVM.Value]()
+                stubs = MAP[FUNCTION_INSTANCE, LLVM.FUNCTION]()
 
                 _lazy = stubs
             fi
 
-            let found: LLVM.Value mut
+            let found: LLVM.FUNCTION mut
 
             if stubs.try_get_value(instance, found ref) then
                 return found
@@ -1907,13 +1910,13 @@ namespace IR.LLVMTarget is
             let declare = declare_external
 
             if !declare? then
-                return Values.null_pointer
+                return null
             fi
 
             let target = declare(instance)
 
             if !target? then
-                return Values.null_pointer
+                return null
             fi
 
             let parameters = LIST[LLVM.PARAMETER]()
@@ -1936,9 +1939,9 @@ namespace IR.LLVMTarget is
 
             _module.add_function(stub)
 
-            stubs[instance] = stub.reference
+            stubs[instance] = stub
 
-            return stub.reference
+            return stub
         si
 
         // Whether `instance` is the root's `get_hash_code`, which a box of a
