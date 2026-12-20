@@ -224,6 +224,70 @@ Foreign code allocates with the C library's own `malloc` and `free`. The garbage
 
 On wasm, the module must be empty, and the name is looked up in `options.externs`, the object that the loader's `run` takes. Each declared name must be a function in that object. A name declared more than once with different signatures is imported once for each, and the same function is called for all of them. A program that declares a name the caller does not supply fails to start, and the error names the missing function. Numbers cross as JavaScript numbers, except `long`, `ulong`, `word` and `uword`, which cross as BigInts. A string crosses as a string, as a result and as an argument. A reference or an array cannot cross, because the host cannot write through a reference or read a WasmGC array. Every `@extern` function that the program declares is imported, whether or not it is called.
 
+## functions C calls
+
+On llvm, `@export` before a function gives it a name that C can call it by. `--object` builds a program of such functions into one object file, which a C or C++ program links:
+
+```ghul
+use Ghul.Pipes
+
+@export()
+sum_of_squares(count: int) -> int =>
+    1::count |> map(n => n * n) |> sum()
+
+@export("is_prime")
+check(n: long) -> int => if n > 1L /\ 2::int(Ghul.Math.sqrt(double(n))) |> all(d => n % long(d) != 0L) then 1 else 0 fi
+```
+
+```c
+#include <stdio.h>
+#include "numbers.h"
+
+int main(void) {
+    printf("%d %d\n", sum_of_squares(4), is_prime(97));
+}
+```
+
+```sh
+cc main.c numbers.o -lm
+```
+
+`@export()` uses the function's own name, and `@export("name")` gives it another. These rules apply to the function:
+
+- It must be a global function or a static method, with a body, and it can't be generic.
+- Each parameter must be a number, a `word`, a `uword` or a pointer such as `ubyte ptr`. The result can be any of those too, or the function can return nothing. A `bool`, a `char`, a `string` and an object are errors at the parameter.
+- Write the result type out. A function with `@export` and no written result type returns nothing, as with any other pragma.
+- Its name in C must be unique in the program, and can't be a keyword of C or C++.
+
+`@export` is an error on .NET and on wasm, and in a REPL session.
+
+C can call an exported function on any thread, including a thread that C started, and several threads can be in ghūl code at once. An exception can't unwind into C, so an exception that leaves an exported function is reported and ends the program with status 134. Catch it in the function to return an error code instead. If C keeps the only pointer to a ghūl object, the garbage collector can release the object, so keep a reference to it in ghūl code, such as in a map from a number that C holds.
+
+`write_line` has its own buffer, separate from the one `printf` uses, so the two don't appear in the order the program wrote them unless you flush each one.
+
+### objects
+
+`--object` writes the object file that `-o` names, which must have the extension `.o`, and a C header beside it with the extension `.h`. The header declares each exported function, and both C and C++ accept it. It uses the types of `<stdint.h>`: `int` is `int32_t`, `uword` is `uintptr_t`, `ubyte ptr` is `uint8_t *` and `byte ptr` is `char *`. A pointer to a struct is `void *`.
+
+The object holds the whole runtime, including the garbage collector, so a C program needs only the object and these libraries:
+
+- `-lm`, if the program uses mathematical functions
+- each library that `--native-library` names, which the compiler doesn't link into an object. The comment at the top of the header lists them.
+
+An object doesn't have an entry point, so top-level statements, a function named `entry` and `@entry` are errors. These limits apply to linking it:
+
+- The object is for glibc 2.35 or later. It doesn't link with musl.
+- A program can link only one such object. A second one is a link error that names `$ghul_only_one_object_per_program`. Put all the functions C calls in one object instead.
+- The object links into an executable, not into a shared library.
+- With `-static`, pass `-Wl,--eh-frame-hdr` as well. Without it, an exception that ghūl code catches ends the program instead.
+- The runtime handles `SIGSEGV` and other fatal signals, and the garbage collector uses `SIGPWR` and `SIGXCPU`. Don't block those two on the main thread.
+
+`cc` adds the whole object to the program. To leave out the parts of the runtime that the program doesn't use, pass `-Wl,--gc-sections`.
+
+### an executable with `main` in C
+
+Without `--object`, if a program has an `@export` function and doesn't have an entry point, an llvm build links an executable whose `main` is in a C object that `--native-input` names. Such an executable is linked as any other llvm program is: statically against musl, or against glibc with `--llvm-link-mode dynamic`. If the program has an entry point as well, the link fails with `duplicate symbol: main`.
+
 ## what differs on the wasm target
 
 On the `wasm` target, a .NET API exists only if the core library declares it. If a program calls any other .NET API, the compiler reports a name-not-found error, as for any other missing name. A construct that the `wasm` target can never support is reported where it is written:
