@@ -1,5 +1,6 @@
 namespace Compiler is
     use Collections.LIST
+    use Ghul.Pipes
     use Semantic.Symbols
 
     // The report a --cells or --session build writes beside its output,
@@ -9,9 +10,21 @@ namespace Compiler is
     class CELL_EXPORTS(cells: LIST[CELL_EXPORT] public)
 
     // One cell's exportable names, those of them that name global
-    // functions, and the type of the value its final statement gives, as
-    // hover would show it, or null where it gives none.
-    class CELL_EXPORT(cell: string public, exports: LIST[string] public, functions: LIST[string] public, value_type: string? public)
+    // functions, the type of the value its final statement gives, as
+    // hover would show it, or null where it gives none, and the types it
+    // declares again that earlier cells' exports still use.
+    class CELL_EXPORT(
+        cell: string public,
+        exports: LIST[string] public,
+        functions: LIST[string] public,
+        value_type: string? public,
+        replaced: LIST[CELL_REPLACEMENT] public
+    )
+
+    // A type a cell declares again, by its name, and the names earlier
+    // cells export that still use the type as an earlier cell declared
+    // it: a function taking the earlier type doesn't take the new one.
+    class CELL_REPLACEMENT(name: string public, users: LIST[string] public)
 
     // What a --cells or --session build tells the session host about each
     // cell: the names a later cell can import, and the type of the value
@@ -36,6 +49,7 @@ namespace Compiler is
         ) -> CELL_EXPORTS static is
             let cells = LIST[CELL_EXPORT]()
             let value_types = CELL_VALUE_TYPES.of(source_files)
+            let earlier = LIST[NAMESPACE]()
 
             for name in cell_names do
                 let cell = cast NAMESPACE?(symbol_table.global_scope.find_direct(name))
@@ -64,10 +78,141 @@ namespace Compiler is
                 exports.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
                 functions.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
 
-                cells.add(CELL_EXPORT(name, exports, functions, if value_types.contains_key(name) then value_types[name] else null fi))
+                let replaced = _replacements(cell, earlier)
+
+                cells.add(CELL_EXPORT(name, exports, functions, if value_types.contains_key(name) then value_types[name] else null fi, replaced))
+
+                earlier.add(cell)
             od
 
             return CELL_EXPORTS(cells)
+        si
+
+        // The types `cell` declares whose names an earlier cell declares
+        // too, each with the earlier cells' exports that use the latest
+        // earlier declaration.
+        _replacements(cell: NAMESPACE, earlier: LIST[NAMESPACE]) -> LIST[CELL_REPLACEMENT] static is
+            let result = LIST[CELL_REPLACEMENT]()
+
+            for symbol in cell.symbols do
+                if !isa Classy(symbol) \/ !_is_export(symbol) then
+                    continue
+                fi
+
+                let previous = _previous_declaration(symbol, earlier)
+
+                if !previous? then
+                    continue
+                fi
+
+                let users = LIST[string]()
+
+                for earlier_cell in earlier do
+                    for export in _exported_symbols(earlier_cell) do
+                        if export != previous /\ !(export.name =~ symbol.name) /\ _uses(export, previous, 0) then
+                            _add_once(users, export.name)
+                        fi
+                    od
+                od
+
+                users.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
+
+                result.add(CELL_REPLACEMENT(symbol.name, users))
+            od
+
+            result.sort((a: CELL_REPLACEMENT, b: CELL_REPLACEMENT) -> int => string.compare_ordinal(a.name, b.name))
+
+            return result
+        si
+
+        // The type the latest earlier cell declares under `declared`'s
+        // name, or null where none does.
+        _previous_declaration(declared: Symbol, earlier: LIST[NAMESPACE]) -> Classy? static is
+            let i mut = earlier.count - 1
+
+            while i >= 0 do
+                if let previous: Classy = earlier[i].find_direct(declared.name) then
+                    if previous != declared then
+                        return previous
+                    fi
+                fi
+
+                i = i - 1
+            od
+
+            return null
+        si
+
+        // The symbols a cell exports, its global functions and variables
+        // included.
+        _exported_symbols(cell: NAMESPACE) -> LIST[Symbol] static is
+            let result = LIST[Symbol]()
+
+            for symbol in cell.symbols do
+                if isa Classy(symbol) /\ symbol.name =~ "$globals" then
+                    for member in (cast Classy(symbol)).symbols do
+                        if _is_export(member) then
+                            result.add(member)
+                        fi
+                    od
+                elif _is_export(symbol) then
+                    result.add(symbol)
+                fi
+            od
+
+            return result
+        si
+
+        // Whether `symbol`'s signature, or a member's signature where it
+        // is a type, mentions `type`.
+        _uses(symbol: Symbol, type: Classy, depth: int) -> bool static is
+            if depth > 4 then
+                return false
+            fi
+
+            if let function: Function = symbol then
+                if _mentions(function.return_type, type, 0) then
+                    return true
+                fi
+
+                return function.arguments |> any(a => _mentions(a, type, 0))
+            fi
+
+            if let group: FUNCTION_GROUP = symbol then
+                return group.functions |> any(f => _uses(f, type, depth + 1))
+            fi
+
+            if let group: TYPE_GROUP = symbol then
+                return group.classies |> any(c => _uses(c, type, depth + 1))
+            fi
+
+            if let classy: Classy = symbol then
+                if classy.ancestors |> any(a => _mentions(a, type, 0)) then
+                    return true
+                fi
+
+                return classy.symbols |> any(member => _uses(member, type, depth + 1))
+            fi
+
+            if let typed: Semantic.Types.Typed = symbol then
+                return _mentions(typed.type, type, 0)
+            fi
+
+            return false
+        si
+
+        // Whether `t` is `type`, or names it among its type arguments.
+        // Depth-capped against a malformed recursive shape.
+        _mentions(t: Semantic.Types.Type?, type: Classy, depth: int) -> bool static is
+            if !t? \/ depth > 8 then
+                return false
+            fi
+
+            if t.symbol.root_unspecialized_symbol == type then
+                return true
+            fi
+
+            return t.arguments |> any(a => _mentions(a, type, depth + 1))
         si
 
         _add_export(exports: LIST[string], functions: LIST[string], symbol: Symbol) static is
@@ -170,6 +315,34 @@ namespace Compiler is
                 if let value_type = cell.value_type then
                     text.append(",\"type\":")
                     _append_string(text, value_type)
+                fi
+
+                if cell.replaced.count > 0 then
+                    text.append(",\"replaced\":[")
+
+                    for j in 0..cell.replaced.count do
+                        if j > 0 then
+                            text.append(',')
+                        fi
+
+                        let replacement = cell.replaced[j]
+
+                        text.append("{{\"name\":")
+                        _append_string(text, replacement.name)
+                        text.append(",\"users\":[")
+
+                        for k in 0..replacement.users.count do
+                            if k > 0 then
+                                text.append(',')
+                            fi
+
+                            _append_string(text, replacement.users[k])
+                        od
+
+                        text.append("]}}")
+                    od
+
+                    text.append("]")
                 fi
 
                 text.append("}}")

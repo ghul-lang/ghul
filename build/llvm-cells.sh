@@ -21,6 +21,12 @@
 # A scenario's types.expected, where it has one, holds a line for each cell: its
 # name, and the type its .cells.json gives for the value it ends on.
 #
+# A scenario's diagnostics.expected, where it has one, holds every warning and
+# error its cells' builds report, with the scenario's directory left out of
+# every path. A cell that doesn't compile is then allowed, and is left out of
+# the session as the REPL leaves it out: no later cell is built against it, and
+# it isn't loaded.
+#
 # A scenario's additions.limit, where it has one, holds a line for some of its
 # cells: its name, and the most shared definitions its .symbols may list. A
 # cell that compiles what is loaded already prints the right thing, slowly.
@@ -192,7 +198,15 @@ for scenario in "${scenarios[@]}"; do
             --llvm-output "$work/$name.ll" --llvm-no-link -o "$work/$name.out" \
             "@$scratch/libraries.rsp" "${cells[@]}" > "$work/$name.rsp"
 
-        if ! "${compiler[@]}" "@$work/$name.rsp" > "$work/$name.compile" 2>&1 \
+        compiled=true
+        "${compiler[@]}" "@$work/$name.rsp" > "$work/$name.compile" 2>&1 || compiled=false
+
+        if ! $compiled && [ -f "$dir/diagnostics.expected" ]; then
+            unset 'cells[-1]'
+            continue
+        fi
+
+        if ! $compiled \
             || ! "$tool" --emit=cell -O0 "$work/$name.ll" -o "$work/$name.so" > "$work/$name.emit" 2>&1; then
             echo "FAILED: $scenario: $name did not build" >&2
             cat "$work/$name.compile" "$work/$name.emit" 2>/dev/null | head -20 | sed 's/^/    /' >&2
@@ -206,6 +220,23 @@ for scenario in "${scenarios[@]}"; do
     if ! $built; then
         failures=$((failures + 1))
         continue
+    fi
+
+    if [ -f "$dir/diagnostics.expected" ]; then
+        for source in $(ls "$dir"/*.ghul | sort); do
+            grep -E ': (error|warn): ' "$work/$(basename "$source" .ghul).compile" | grep "^$dir/" | sed "s#$dir/##g"
+        done > "$work/diagnostics.out"
+
+        if [ -n "${GHUL_CELLS_CAPTURE:-}" ]; then
+            cp "$work/diagnostics.out" "$dir/diagnostics.expected"
+        fi
+
+        if ! diff -u "$dir/diagnostics.expected" "$work/diagnostics.out" > "$work/diagnostics.diff"; then
+            echo "FAILED: $scenario: diagnostics" >&2
+            cat "$work/diagnostics.diff" >&2
+            failures=$((failures + 1))
+            continue
+        fi
     fi
 
     if [ -f "$dir/types.expected" ]; then
