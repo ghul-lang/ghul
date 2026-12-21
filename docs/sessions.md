@@ -43,6 +43,8 @@ The cells are compiled against the cells before them only for these closed-hiera
 `--cell-link <n>` builds one cell of a session whose cells are separate objects. Each cell is compiled on its own, and loaded into one running process after the cells before it. This is for the llvm target, with `ghul-llvm --emit=cell` and its cell host.
 
 - The `n` cells named before the last cell are the cells already loaded. The compiler reads their sources to learn what they define, and doesn't emit any of their code. It names their functions, variables, classes and descriptors as externals, which the loader resolves when it loads this cell.
+- A later cell can call a function whose signature an earlier cell inferred. The function keeps the signature that the earlier cell inferred from its own code, and a call in a later cell doesn't change it.
+- The compiler reports warnings only for the last cell, because it reported the earlier cells' warnings when it built each of them. A warning that the compiler reports while it reads a file, such as for a deprecated octal escape, is reported again.
 - The last cell's definitions are exported for later cells. Its entry is the entry that the host runs.
 - A cell that only defines things doesn't have an entry to run, and the compiler doesn't report a missing entry.
 - A cell's final expression is not returned as an exit status. When the final expression has a value, the entry writes the value to standard output as `Ghul.inspect` shows it. The value follows one byte U+0002 at the start of a line, and is followed by a newline. A host or front end finds the value by that mark.
