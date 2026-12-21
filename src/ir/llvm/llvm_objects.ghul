@@ -61,7 +61,7 @@ namespace IR.LLVMTarget is
         _unit_variants: Collections.SET[CLASS_INSTANCE]
         _global_names: MAP[(CLASS_INSTANCE, string), string]
         _trait_type_objects: MAP[CLASS_INSTANCE, LLVM.Value]
-        _pending_type_objects: LIST[(type: CLASS_INSTANCE, descriptor_name: string, name: LLVM.Value)]
+        _pending_type_objects: LIST[(type: CLASS_INSTANCE, name: LLVM.Value)]
         _added_type_objects: int
         _descriptor_only: LIST[CLASS_INSTANCE]
         _descriptor_only_set: Collections.SET[CLASS_INSTANCE]
@@ -162,7 +162,7 @@ namespace IR.LLVMTarget is
             _unit_variants = Collections.SET[CLASS_INSTANCE]()
             _global_names = MAP[(CLASS_INSTANCE, string), string]()
             _trait_type_objects = MAP[CLASS_INSTANCE, LLVM.Value]()
-            _pending_type_objects = LIST[(type: CLASS_INSTANCE, descriptor_name: string, name: LLVM.Value)]()
+            _pending_type_objects = LIST[(type: CLASS_INSTANCE, name: LLVM.Value)]()
             _descriptor_only = LIST[CLASS_INSTANCE]()
             _descriptor_only_set = Collections.SET[CLASS_INSTANCE]()
             _trait_instances = LIST[CLASS_INSTANCE]()
@@ -648,7 +648,7 @@ namespace IR.LLVMTarget is
 
             // Another cell must reach this global by the name it was given
             // here, so the name is the label itself, not the first free one.
-            let name = if CELL_LINK.is_active /\ _class_linkage(type) != Linkage.INTERNAL then names.claim(label) else names.unique(label) fi
+            let name = if CELL_LINK.is_active /\ _class_linkage(type) != Linkage.INTERNAL then names.claim(label, LINK_KEY.of_class(part, type)) else names.unique(label) fi
 
             _global_names[key] = name
 
@@ -759,7 +759,7 @@ namespace IR.LLVMTarget is
         _flag_name(type: CLASS_INSTANCE) -> string is
             let label = "{names.type_label(type)}.$initialised"
 
-            return if CELL_LINK.is_active then names.claim(label) else names.unique(label) fi
+            return if CELL_LINK.is_active then names.claim(label, LINK_KEY.of_class("$initialised", type)) else names.unique(label) fi
         si
 
         /// The static constructor of `type` and the name of the global flag
@@ -1041,11 +1041,11 @@ namespace IR.LLVMTarget is
         /// for it by name, and that this has not added already.
         add_pending_type_objects(callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) is
             while _added_type_objects < _pending_type_objects.count do
-                let (type, descriptor_name, name) = _pending_type_objects[_added_type_objects]
+                let (type, name) = _pending_type_objects[_added_type_objects]
 
                 _added_type_objects = _added_type_objects + 1
 
-                type_object(descriptor_name, name, _describe_value(type, callee))
+                type_object(type, name, _describe_value(type, callee))
             od
         si
 
@@ -1142,25 +1142,130 @@ namespace IR.LLVMTarget is
             od
         si
 
-        /// The type object of the class whose descriptor is `descriptor_name`:
-        /// a constant instance of the core library's `Type`, built here with
-        /// `name` as its full name, so `get_type` is a load of a constant.
-        /// Null where the program holds no `Type`, which is then never asked
-        /// for.
+        /// The type object of the class instance `type`: a constant instance of
+        /// the core library's `Type`, built here with `name` as its full name,
+        /// so `get_type` is a load of a constant. Null where the program holds
+        /// no `Type`, which is then never asked for.
         ///
-        /// - descriptor_name: the name of the descriptor the type object
-        ///   stands beside
+        /// - type: the class instance the type object describes
         /// - name: the type's full name, a string literal
-        type_object(descriptor_name: string, name: LLVM.Value) -> LLVM.Value => type_object(descriptor_name, name, null)
+        /// - describe: a constant function value that describes the type for
+        ///   reflection, or null for none
+        type_object(type: CLASS_INSTANCE, name: LLVM.Value, describe: LLVM.Value?) -> LLVM.Value =>
+            _add_type_object(type_object_name(type), name, describe)
 
-        /// As above, with `describe`, where it is given, as the function
-        /// value that describes the type for reflection.
+        /// The type object every closure's descriptor holds.
         ///
-        /// - descriptor_name: the name of the descriptor the type object
-        ///   stands beside
         /// - name: the type's full name, a string literal
-        /// - describe: a constant function value, or null for none
-        type_object(descriptor_name: string, name: LLVM.Value, describe: LLVM.Value?) -> LLVM.Value is
+        /// - describe: a constant function value that describes closures for
+        ///   reflection, or null for none
+        closure_type_object(name: LLVM.Value, describe: LLVM.Value?) -> LLVM.Value is
+            names.reserve(CLOSURE_TYPE_OBJECT_NAME)
+
+            return _add_type_object(CLOSURE_TYPE_OBJECT_NAME, name, describe)
+        si
+
+        /// The name of the type object every closure's descriptor holds.
+        CLOSURE_TYPE_OBJECT_NAME: string static => "$closure.$type"
+
+        _callback_thunks: MAP[(module: MODULE, target: LLVM.FUNCTION, type: LINK_KEY), LLVM.FUNCTION?]?
+        _callback_counts: MAP[(module: MODULE, target: LLVM.FUNCTION), int]?
+
+        /// The function in `module` that lets foreign code call `target` as a
+        /// callback of the function type `type`, made by `make` from the name
+        /// to give it the first time it is asked for. The first callback type
+        /// a target is passed as gives the name `<target>.$callback`, and each
+        /// later one adds a number.
+        ///
+        /// - module: the module the thunk is in
+        /// - target: the function the thunk calls
+        /// - type: the function type foreign code calls it as
+        /// - make: makes the thunk with the given name, or returns null
+        callback_thunk(module: MODULE, target: LLVM.FUNCTION, type: Type, make: (string) -> LLVM.FUNCTION?) -> LLVM.FUNCTION? is
+            let thunks mut = _callback_thunks
+            let counts mut = _callback_counts
+
+            if !thunks? \/ !counts? then
+                thunks = MAP[(module: MODULE, target: LLVM.FUNCTION, type: LINK_KEY), LLVM.FUNCTION?]()
+                counts = MAP[(module: MODULE, target: LLVM.FUNCTION), int]()
+
+                _callback_thunks = thunks
+                _callback_counts = counts
+            fi
+
+            let key = (module = module, target = target, type = LINK_KEY.of_type("$callback", type))
+            let found: LLVM.FUNCTION? mut
+
+            if thunks.try_get_value(key, found ref) then
+                return found
+            fi
+
+            let count mut = 0
+
+            counts.try_get_value((module = module, target = target), count ref)
+            counts[(module = module, target = target)] = count + 1
+
+            let thunk = make(if count == 0 then "{target.name}.$callback" else "{target.name}.$callback.{count}" fi)
+
+            thunks[key] = thunk
+
+            return thunk
+        si
+
+        _initialisers: MAP[(module: MODULE, callee: LLVM.FUNCTION), LLVM.FUNCTION]?
+
+        /// The function in `module` that runs the static constructor
+        /// `callee`, made by `make` the first time it is asked for.
+        ///
+        /// - module: the module the function is in
+        /// - callee: the static constructor
+        /// - make: makes the function
+        initialiser(module: MODULE, callee: LLVM.FUNCTION, make: () -> LLVM.FUNCTION) -> LLVM.FUNCTION is
+            let made mut = _initialisers
+
+            if !made? then
+                made = MAP[(module: MODULE, callee: LLVM.FUNCTION), LLVM.FUNCTION]()
+
+                _initialisers = made
+            fi
+
+            let key = (module = module, callee = callee)
+            let found: LLVM.FUNCTION mut
+
+            if !made.try_get_value(key, found ref) then
+                found = make()
+                made[key] = found
+            fi
+
+            return found
+        si
+
+        _type_object_names: MAP[CLASS_INSTANCE, string]?
+
+        /// The name of the type object of `type`, given the first time it is
+        /// asked for. A type object is private to its module.
+        ///
+        /// - type: the class instance the type object describes
+        type_object_name(type: CLASS_INSTANCE) -> string is
+            let found_names mut = _type_object_names
+
+            if !found_names? then
+                found_names = MAP[CLASS_INSTANCE, string]()
+
+                _type_object_names = found_names
+            fi
+
+            let name mut = ""
+
+            if !found_names.try_get_value(type, name ref) then
+                name = names.unique("{names.type_label(type)}.$type")
+                found_names[type] = name
+            fi
+
+            return name
+        si
+
+        _add_type_object(global_name: string, name: LLVM.Value, describe: LLVM.Value?) -> LLVM.Value is
             let type_class = _type_class_instance()
 
             if !type_class? then
@@ -1193,15 +1298,6 @@ namespace IR.LLVMTarget is
                     fi
                 fi
             od
-
-            let global_name =
-                if descriptor_name.ends_with(".$descriptor") then
-                    "{descriptor_name.substring(0, descriptor_name.length - ".$descriptor".length)}.$type"
-                else
-                    "{descriptor_name}.$type"
-                fi
-
-            names.reserve(global_name)
 
             let global = GLOBAL_VARIABLE(global_name, layout, LLVM.Value.AGGREGATE(values.to_array(), layout), true)
 
@@ -1264,18 +1360,10 @@ namespace IR.LLVMTarget is
 
             // Named now and made when the module is finished, once the
             // function that describes it, if any, is compiled.
-            let descriptor_name = _named(key, "$descriptor")
             let name = strings.literal(TYPE_NAMES.name_of(key, _classes, _string, LLVM_TYPES.scalar(*), LLVM_TYPES.is_string(*)))
-            let global_name =
-                if descriptor_name.ends_with(".$descriptor") then
-                    "{descriptor_name.substring(0, descriptor_name.length - ".$descriptor".length)}.$type"
-                else
-                    "{descriptor_name}.$type"
-                fi
+            let result = Values.global(type_object_name(key))
 
-            let result = Values.global(global_name)
-
-            _pending_type_objects.add((key, descriptor_name, name))
+            _pending_type_objects.add((key, name))
             _trait_type_objects[key] = result
 
             return result
@@ -1423,34 +1511,17 @@ namespace IR.LLVMTarget is
         // into one process: the label itself where another cell must reach
         // the global by that name, and the first free name for what stays
         // inside one cell.
-        _global_label(type: CLASS_INSTANCE, label: string) -> string =>
-            if _class_linkage(type) != Linkage.INTERNAL then names.claim(label) else names.unique(label) fi
+        _global_label(type: CLASS_INSTANCE, label: string, key: LINK_KEY) -> string =>
+            if _class_linkage(type) != Linkage.INTERNAL then names.claim(label, key) else names.unique(label) fi
 
-        _trait_ids: Collections.SET[string]?
+        _identities: Collections.MAP[LINK_KEY, string]?
+        _empty_records: Collections.MAP[int, string]?
 
         // The name of the global whose address stands for the trait instance
         // `trait_type` wherever it is tested for or called through, defined
         // once however many cells use it.
-        _trait_id_name(trait_type: CLASS_INSTANCE) -> string is
-            let name = "{names.type_label(trait_type)}.$trait"
-            let ids mut = _trait_ids
-
-            if !ids? then
-                ids = Collections.SET[string]()
-
-                _trait_ids = ids
-            fi
-
-            if ids.add(name) then
-                let identity = GLOBAL_VARIABLE(name, Types.i8, LLVM_TYPES.zero(Types.i8), true)
-
-                identity.linkage = Linkage.WEAK
-
-                _module.add_global(identity)
-            fi
-
-            return name
-        si
+        _trait_id_name(trait_type: CLASS_INSTANCE) -> string =>
+            _identity("{names.type_label(trait_type)}.$trait", LINK_KEY.of_class("$trait", trait_type))
 
         /// The trait instance whose table a call to `method` on an instance of
         /// `trait_type` reads, with the method's place in the table, or null.
@@ -1487,7 +1558,7 @@ namespace IR.LLVMTarget is
                 od
 
                 let table_type = LLVM.Type.ARRAY(methods.count, Types.pointer)
-                let table_name = _global_label(type, "{names.type_label(type)}.{names.type_label(trait_type)}.$methods")
+                let table_name = _global_label(type, "{names.type_label(type)}.{names.type_label(trait_type)}.$methods", LINK_KEY.of_classes("$methods", type, trait_type))
                 let table = GLOBAL_VARIABLE(table_name, table_type, LLVM.Value.AGGREGATE(slots.to_array(), table_type), true)
 
                 table.linkage = _class_linkage(type)
@@ -1499,7 +1570,7 @@ namespace IR.LLVMTarget is
             pairs.add(LLVM.Value.AGGREGATE([Values.null_pointer, Values.null_pointer], pair_type))
 
             let list_type = LLVM.Type.ARRAY(pairs.count, pair_type)
-            let list_name = _global_label(type, "{names.type_label(type)}.$traits")
+            let list_name = _global_label(type, "{names.type_label(type)}.$traits", LINK_KEY.of_class("$traits", type))
             let list = GLOBAL_VARIABLE(list_name, list_type, LLVM.Value.AGGREGATE(pairs.to_array(), list_type), true)
 
             list.linkage = _class_linkage(type)
@@ -1524,7 +1595,7 @@ namespace IR.LLVMTarget is
             if let element = array_element_class(type) then
                 let keys = [LLVM.Value.AGGREGATE([Values.i64(1L), Values.global(descriptor_name(element))], ARGUMENT_KEY_TYPE)]
                 let record_type = LLVM.Type.ARRAY(1, ARGUMENT_KEY_TYPE)
-                let record_name = _global_label(type, "{names.type_label(type)}.$arguments")
+                let record_name = _global_label(type, "{names.type_label(type)}.$arguments", LINK_KEY.of_class("$arguments", type))
                 let record = GLOBAL_VARIABLE(record_name, record_type, LLVM.Value.AGGREGATE(keys, record_type), true)
 
                 record.linkage = _class_linkage(type)
@@ -1551,7 +1622,7 @@ namespace IR.LLVMTarget is
                 od
 
                 let record_type = LLVM.Type.ARRAY(keys.count, ARGUMENT_KEY_TYPE)
-                let record_name = _global_label(type, "{names.type_label(type)}.{names.type_label(at)}.$arguments")
+                let record_name = _global_label(type, "{names.type_label(type)}.{names.type_label(at)}.$arguments", LINK_KEY.of_classes("$arguments", type, at))
                 let record = GLOBAL_VARIABLE(record_name, record_type, LLVM.Value.AGGREGATE(keys.to_array(), record_type), true)
 
                 record.linkage = _class_linkage(type)
@@ -1612,22 +1683,26 @@ namespace IR.LLVMTarget is
                 return (true, Values.global(descriptor_name(class_type)))
             fi
 
-            return (false, Values.global(_identity("{LLVM_NAMES.structural_label(type)}.$identity")))
+            return (false, Values.global(_identity("{LLVM_NAMES.structural_label(type)}.$identity", LINK_KEY.of_type("$identity", type))))
         si
 
         /// A record of `count` type arguments none of which matches anything,
         /// read by a test where a value keeps no record.
         empty_argument_record(count: int) -> string is
-            let name = "$no_arguments.{count}"
-            let ids mut = _trait_ids
+            let records mut = _empty_records
 
-            if !ids? then
-                ids = Collections.SET[string]()
+            if !records? then
+                records = Collections.MAP[int, string]()
 
-                _trait_ids = ids
+                _empty_records = records
             fi
 
-            if ids.add(name) then
+            let name mut = ""
+
+            if !records.try_get_value(count, name ref) then
+                name = names.claim("$no_arguments.{count}", LINK_KEY("$no_arguments", null, null, null, null, count))
+                records[count] = name
+
                 let record_type = LLVM.Type.ARRAY(count, ARGUMENT_KEY_TYPE)
                 let none = LLVM.Value.AGGREGATE([Values.i64(0L), Values.null_pointer], ARGUMENT_KEY_TYPE)
                 let record = GLOBAL_VARIABLE(name, record_type, LLVM.Value.AGGREGATE(Ghul.Pipes.repeat(none, count) |> ARRAY(), record_type), true)
@@ -1643,7 +1718,7 @@ namespace IR.LLVMTarget is
         /// The global standing for the union or variant `definition` in
         /// every cell.
         definition_id(definition: Semantic.Symbols.Classy) -> string =>
-            if _is_built then _identity("{LLVM_NAMES.declared_name(definition)}.$definition") else "$definition" fi
+            if _is_built then _identity("{LLVM_NAMES.declared_name(definition)}.$definition", LINK_KEY.of_symbol("$definition", definition.root_unspecialized_symbol)) else "$definition" fi
 
         _descends: LLVM.FUNCTION?
 
@@ -1694,18 +1769,23 @@ namespace IR.LLVMTarget is
             return function
         si
 
-        // A weak byte global named `name`, defined once however many cells
-        // use it, whose address stands for whatever the name names.
-        _identity(name: string) -> string is
-            let ids mut = _trait_ids
+        // A weak byte global named `label`, defined once however many cells
+        // use it, whose address stands for what `key` describes.
+        _identity(label: string, key: LINK_KEY) -> string is
+            let ids mut = _identities
 
             if !ids? then
-                ids = Collections.SET[string]()
+                ids = Collections.MAP[LINK_KEY, string]()
 
-                _trait_ids = ids
+                _identities = ids
             fi
 
-            if ids.add(name) then
+            let name mut = ""
+
+            if !ids.try_get_value(key, name ref) then
+                name = names.claim(label, key)
+                ids[key] = name
+
                 let identity = GLOBAL_VARIABLE(name, Types.i8, LLVM_TYPES.zero(Types.i8), true)
 
                 identity.linkage = Linkage.WEAK
@@ -1832,7 +1912,7 @@ namespace IR.LLVMTarget is
                     superclass,
                     name,
                     _displayer_reference(type),
-                    type_object(descriptor_name(type), name, _describe_value(type, callee)),
+                    type_object(type, name, _describe_value(type, callee)),
                     Values.i64(cast long(size_of(type)))
                 ]
             )
