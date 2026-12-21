@@ -1,0 +1,83 @@
+namespace Analysis.Tests is
+    use Analysis.Protocol.ANALYSER_PROCESS
+    use Analysis.Protocol.EDIT_FILE
+    use Analysis.Protocol.Response
+    use Collections.LIST
+
+    use Assertions
+
+    // A session's cells analysed with `--cells`, as a REPL asks about the
+    // text being typed: each edit gives every cell accepted so far, earliest
+    // first, then the text. A function whose signature an earlier cell
+    // inferred can be used by a later cell and by the text.
+    class CELL_SESSION_QUERY_TESTS is
+        init() is si
+
+        FIB: string static => "fib(n) => if n < 2 then n else fib(n - 1) + fib(n - 2) fi\n"
+
+        errors_after_edit(analyser: ANALYSER_PROCESS, files: LIST[EDIT_FILE]) -> LIST[string] is
+            analyser.send_edit_files(files)
+
+            let result = LIST[string]()
+
+            if let diagnostics: Response.DIAGNOSTICS = analyser.read_response() then
+                for d in diagnostics.diagnostics do
+                    if d.severity == 1 then
+                        result.add("{d.path}: {d.message}")
+                    fi
+                od
+            else
+                fail("expected a diagnostics response")
+            fi
+
+            return result
+        si
+
+        hover_signature(analyser: ANALYSER_PROCESS, path: string, line: int, column: int) -> string? is
+            analyser.send_hover(path, line, column)
+
+            if let hover: Response.HOVER = analyser.read_query_response() then
+                return hover.signature
+            fi
+
+            fail("expected a HOVER response")
+
+            return null
+        si
+
+        @test()
+        text_after_the_cell_that_inferred_a_function__can_call_it() is
+            let use analyser = ANALYSER_PROCESS(["--cells"])
+
+            let errors = errors_after_edit(analyser, LIST[EDIT_FILE]([EDIT_FILE("cell-1.ghul", FIB), EDIT_FILE("input.ghul", "use cell_1.fib\nfib(3)\n")]))
+
+            are_equal(0, errors.count, "errors: {errors |> Ghul.Pipes.join("; ")}")
+
+            let signature = hover_signature(analyser, "input.ghul", 2, 2)
+
+            is_true(signature? /\ signature.contains("fib(n: int) -> int"), "hover on fib should show its inferred signature, got: {signature}")
+        si
+
+        @test()
+        cell_accepted_after_the_first_query__keeps_its_place_before_the_text() is
+            let use analyser = ANALYSER_PROCESS(["--cells"])
+
+            let _ = errors_after_edit(analyser, LIST[EDIT_FILE]([EDIT_FILE("cell-1.ghul", FIB), EDIT_FILE("input.ghul", "1\n")]))
+
+            let errors =
+                errors_after_edit(
+                    analyser,
+                    LIST[EDIT_FILE]([
+                        EDIT_FILE("cell-1.ghul", FIB),
+                        EDIT_FILE("cell-2.ghul", "use cell_1.fib\nlet eight = fib(6)\n"),
+                        EDIT_FILE("input.ghul", "use cell_1.fib\nfib\n")
+                    ]))
+
+            are_equal(0, errors.count, "errors: {errors |> Ghul.Pipes.join("; ")}")
+
+            let signature = hover_signature(analyser, "input.ghul", 2, 2)
+
+            is_true(signature? /\ signature.contains("fib(n: int) -> int"), "hover on fib should show its inferred signature, got: {signature}")
+        si
+    si
+si
