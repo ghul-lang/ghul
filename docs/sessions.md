@@ -36,6 +36,8 @@ You name the cells on the command line in that same order, and that order is eac
 
 A build with `--cells` or `--session` also writes each cell's importable names next to the output, as `<stem>.cells.json`. The file has one entry for each cell. Each entry holds the cell's namespace name, and the public types, global functions and global variables that a later cell can write after `use cellK.`, listed under `exports`. The names of the global functions are also listed under `functions`, because a later cell can import a function from every cell that defines it. Underscore names are included, because a later cell of the same session can use them. A host that cannot read an assembly from the build builds its prelude from this file.
 
+When a cell declares a type again that an earlier cell declared, its entry also lists that type under `replaced`, with the earlier cells' exports that still use the earlier definition under `users`, as in `"replaced":[{"name":"Shape","users":["area","shapes"]}]`. A host uses this to tell you which earlier definitions still work with the old type. The entry doesn't have `replaced` when the cell doesn't declare any earlier type again.
+
 `--session` builds the cells as `--cells` does, and adds what a cell's code needs to stay correct while later cells are added. A session keeps its earlier cells in use while it adds later cells. Each cell was written against the hierarchy that the cells before it declared. So the compiler makes a closed-hierarchy decision in a cell's code over the alternatives that those earlier cells declare. A `case` that covers every alternative that its cell could see is exhaustive. The else edge of an `isa` test narrows to the one alternative left.
 
 An alternative that a later cell declares is checked at run time, exactly as in a submission build:
@@ -46,6 +48,8 @@ An alternative that a later cell declares is checked at run time, exactly as in 
 A plain `--cells` build doesn't add these checks, because it compiles the whole session as one view.
 
 In a session, the compiler also treats classes as open when it reasons about dispatch. The compiler treats a call to a method that isn't overridden as a call to a method that a later cell could override. So a session's classes don't get two things that an ordinary closed class gets: the store-free proofs, and narrowings that last across calls.
+
+Unions and their variants are the exception. A type can't inherit from a union, and a later cell can't add members to an earlier cell's union or variant with `partial`, or implement a trait for one with `impl`: the compiler reports an error where the block is written. So in a session the compiler keeps the store-free proofs and the narrowings that last across calls for a union's methods, as it does in an ordinary build.
 
 The cells are compiled against the cells before them only for these closed-hierarchy decisions. A name that any cell declares is visible to every other cell, as under `--cells`.
 
