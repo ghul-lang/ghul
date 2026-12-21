@@ -556,8 +556,8 @@ You can also construct a `DISPLAY_STATE` directly, with a mode and a different e
 Each object has these fields:
 
 - `path`: the source file, as the compiler was given it.
-- `start_line`, `start_column`: where the diagnostic starts, both counted from 1.
-- `end_line`, `end_column`: where it ends. The end column is one past the last character.
+- `start_line`, `start_column`: the line and column the diagnostic starts at, both counted from 1.
+- `end_line`, `end_column`: the line and column it ends at. The end column is one past the last character.
 - `severity`: `error`, `warning` or `info`.
 - `code`: the diagnostic's slug, such as `redundant-unwrap`, which `--suppress` and `@suppress` take. It is `null` for a diagnostic that doesn't have one.
 - `message`: the text the compiler shows.
