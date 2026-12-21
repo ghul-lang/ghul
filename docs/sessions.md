@@ -70,3 +70,23 @@ These are not supported across cells, and each is reported where it is written:
 - a trait instance that only a later cell widens to by variance
 
 `--cell-link 0` compiles the first cell.
+
+## keeping each cell's value
+
+`--cell-value <name>` works with `--submission`, `--cells` and `--cell-link`. With it, a cell whose final statement gives a value also declares a top-level variable called `<name>` in its own namespace. The cell stores the value there, at the value's own type, when its entry runs, so a later cell can read it:
+
+```
+// cell 1
+40 + 2
+
+// cell 2
+use `1 = cell1.kept
+
+`1 * 2
+```
+
+Here the cells are built with `--cell-value kept`, and `` `1 `` in the second cell is the first cell's value, the `int` 42.
+
+- The compiler declares the variable only if the cell's final statement gives a value whose type is known: not a statement such as a `let` or a call that doesn't return a value, and not a bare `null`. A later cell that reads the variable from a cell that didn't declare it gets the error `cell-value-not-kept`.
+- The host chooses the name, so a cell can't declare it for something of its own. If a cell declares a variable, function or type with that name, the compiler reports `cell-value-name-taken` at the declaration.
+- Each cell's value is held for as long as the session runs, the same as the cell's own top-level variables.
