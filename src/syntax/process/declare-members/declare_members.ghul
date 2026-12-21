@@ -17,6 +17,7 @@ namespace Syntax.Process is
     // in place: the target resolves against the block's write site, and the
     // block's members are declared into it through an injection scope.
     class DECLARE_MEMBERS: ScopedVisitor is
+        _cell_value_entry: Definitions.FUNCTION?
         _logger: Logger
         _symbol_definition_listener: Semantic.SymbolDefinitionListener
 
@@ -50,6 +51,19 @@ namespace Syntax.Process is
             _generic_argument_declarer = GENERIC_ARGUMENT_DECLARER(logger, symbol_table, symbol_definition_listener)
 
             _pending_labels = Collections.LIST[Trees.Identifiers.Identifier]()
+        si
+
+        // The root namespace's other declarations are made after the entry,
+        // so its cell value is declared on leaving the namespace, when a
+        // cell's own declaration of the same name can be seen.
+        visit(`namespace: Definitions.NAMESPACE) is
+            if let entry = _cell_value_entry then
+                _cell_value_entry = null
+
+                _declare_cell_value(entry)
+            fi
+
+            super.visit(`namespace)
         si
 
         apply(node: Node) is
@@ -870,7 +884,9 @@ namespace Syntax.Process is
         si
 
         visit(function: Definitions.FUNCTION) is
-            _declare_cell_value(function)
+            if function.is_top_level_entry then
+                _cell_value_entry = function
+            fi
 
             _local_id_generator.leave_function()
 
@@ -902,7 +918,8 @@ namespace Syntax.Process is
         // expression's value in a variable of that name, declared beside
         // the entry's own top-level variables, at the start of the final
         // statement so it is placed in the cell's file without covering
-        // any of it. A cell that declares the name itself keeps its own.
+        // any of it. The host chooses the name, so a cell's own declaration
+        // of it is an error rather than a silent change of meaning.
         _declare_cell_value(function: Definitions.FUNCTION) is
             let flags = IoC.CONTAINER.instance.build_flags
 
@@ -917,9 +934,22 @@ namespace Syntax.Process is
             fi
 
             let `namespace = _symbol_table.current_namespace_symbol
-            let entry = cast Semantic.Symbols.Function?(symbol_for(function))
+            let entry = cast Semantic.Symbols.Function?(function.scope)
 
-            if !`namespace? \/ !entry? \/ `namespace.find_direct(name)? then
+            if !`namespace? \/ !entry? then
+                return
+            fi
+
+            if let existing = `namespace.find_direct(name) then
+                if let cell_value: Semantic.Symbols.CELL_VALUE_VARIABLE = existing then
+                    entry.cell_value = cell_value
+                else
+                    _logger.error(
+                        existing.location,
+                        "cell-value-name-taken",
+                        "'{name}' is the name this session keeps each cell's final value under: give this declaration another name")
+                fi
+
                 return
             fi
 
