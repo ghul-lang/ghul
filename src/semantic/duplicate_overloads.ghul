@@ -1,6 +1,8 @@
 namespace Semantic is
     use Symbols.Function
 
+    use Ghul.Pipes
+
     // Recognises a tie between global functions that are the same
     // signature declared more than once: functions with alike parameters
     // in different namespaces, merged into one group by `use`, or declared
@@ -75,6 +77,91 @@ namespace Semantic is
             return true
         si
 
+        // The one of `tied` that settles a tie in a session, where cells
+        // define any of them: the steps of a session behave as one file,
+        // so a function a cell defines shadows an alike one imported from
+        // elsewhere, as a namespace's own declaration does, and among the
+        // cells the one that came last replaces the rest. Null where no
+        // cell defines any of them, which leaves the call ambiguous, and
+        // where the latest two came at the same step.
+        //
+        // A host that doesn't say where each cell comes imports only the
+        // newest cell's definition of a name, so a tie between such cells
+        // is one the cell wrote itself; it settles in scope order, as it
+        // did before cells recorded their steps, and is reported.
+        latest_in_session(group: Symbols.FUNCTION_GROUP, tied: Function[]) -> SESSION_PICK? static is
+            let cells = Collections.LIST[(function: Function, step: int?)]()
+
+            for f in tied do
+                if let origin = _cell_origin(f) then
+                    cells.add((f, origin.step))
+                fi
+            od
+
+            if cells.count == 0 then
+                return null
+            fi
+
+            if cells.count == 1 then
+                return SESSION_PICK(cells[0].function, false)
+            fi
+
+            if cells |> any(c => !c.step?) then
+                if let kept = first_in_scope_order(group, cells |> map(c => c.function) |> Ghul.Intrinsics.ARRAY()) then
+                    return SESSION_PICK(kept, true)
+                fi
+
+                return null
+            fi
+
+            let latest mut = cells[0]
+            let is_tied mut = false
+
+            for c in cells |> skip(1) do
+                if c.step! > latest.step! then
+                    latest = c
+                    is_tied = false
+                elif c.step! == latest.step! then
+                    is_tied = true
+                fi
+            od
+
+            if is_tied then
+                return null
+            fi
+
+            return SESSION_PICK(latest.function, false)
+        si
+
+        // The cell of the session that defines `f`, with where it comes in
+        // the session where that is known; null where no cell defines it.
+        _cell_origin(f: Function) -> CELL_ORIGIN? static is
+            let declaration = _declaration_of(f)
+
+            if let ns = cast Symbols.NAMESPACE?(declaration.owner) /\ ns.is_session_cell then
+                return CELL_ORIGIN(ns.session_step)
+            fi
+
+            @IF.dotnet()
+            if
+                let global = cast Symbols.GLOBAL_FUNCTION?(declaration),
+                carrier = global.il_carrier /\
+                IoC.CONTAINER.instance.assemblies.is_session_cell_named(carrier.il_assembly_name)
+            then
+                return CELL_ORIGIN(IoC.CONTAINER.instance.assemblies.session_step_named(carrier.il_assembly_name))
+            fi
+
+            return null
+        si
+
         _declaration_of(f: Function) -> Function static => cast Function(f.root_specialized_from)
     si
+
+    // The function that settles a session's tie, and whether the tie was
+    // settled only by scope order, which is reported.
+    class SESSION_PICK(function: Function public, is_by_scope_order: bool public)
+
+    // Where in a session a cell comes, counting from 1; null where the
+    // cell doesn't say.
+    class CELL_ORIGIN(step: int? public)
 si
