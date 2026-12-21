@@ -57,6 +57,7 @@ The cells are compiled against the cells before them only for these closed-hiera
 - The last cell's definitions are exported for later cells. Its entry is the entry that the host runs.
 - A cell that only defines things doesn't have an entry to run, and the compiler doesn't report a missing entry.
 - A cell's final expression is not returned as an exit status. When the final expression has a value, the entry writes the value to standard output as `Ghul.inspect` shows it. The value follows one byte U+0002 at the start of a line, and is followed by a newline. A host or front end finds the value by that mark.
+- If the host asks for the session feature `counted-value`, the entry instead writes these in one write: U+0005, the value's length in UTF-16 code units as ten decimal digits, a colon, the value, and a newline. The host reads exactly that many code units, so the value can span lines, and output from a thread that the cell started can't appear inside it.
 - The cell's entry in `<stem>.cells.json` also has a `type`, which is the type of that value as ghūl source writes it, such as `"type":"int[]"`. The compiler leaves it out if the final expression doesn't have a value, if the value is a function, or if the only type the expression has is `object?`.
 - A source library that the cells share, such as ghul-runtime, is not a cell. A cell includes the parts of the library that it uses and that the cells before it don't define, and uses the earlier cells' copies of the rest. So a library class, and a generic type instantiated with the same type arguments, are one type in every cell.
 - With `--llvm-output`, the compiler writes the names of the shared definitions that a cell includes to `<cell>.symbols`, in the same directory as the cell's output. `<cell>` is the cell's source file name without its extension. When the compiler builds a later cell into that directory, it reads the earlier cells' files to find out what is already loaded. If a file is missing, the compiler includes those definitions again, and the first copy that was loaded is the one used.
@@ -90,3 +91,19 @@ Here the cells are built with `--cell-value kept`, and `` `1 `` in the second ce
 - The compiler declares the variable only if the cell's final statement gives a value whose type is known: not a statement such as a `let` or a call that doesn't return a value, and not a bare `null`. A later cell that reads the variable from a cell that didn't declare it gets the error `cell-value-not-kept`.
 - The host chooses the name, so a cell can't declare it for something of its own. If a cell declares a variable, function or type with that name, the compiler reports `cell-value-name-taken` at the declaration.
 - Each cell's value is held for as long as the session runs, the same as the cell's own top-level variables.
+
+## what a compiler can do for a session
+
+A host that runs cells asks the compiler what it can do, rather than comparing version numbers. `--session-capabilities`, given on its own, prints names on one line, separated by spaces, and exits with status 0. A compiler from before 97.5.0 doesn't know the option: it reports an unknown option and exits with a nonzero status, and the host reads that as a compiler that can't do any of these things.
+
+The host then passes the features that it can read in `--session-features`, as names separated by commas. The compiler ignores a name that it doesn't have, so a host can name features that only a newer compiler has.
+
+A name is never removed or given another meaning. A later compiler only adds names.
+
+| name | meaning |
+|---|---|
+| `json-diagnostics` | the compiler takes `--json-diagnostics`, and writes its diagnostics as JSON records |
+| `cell-value` | the compiler takes `--cell-value <name>` (see 'keeping each cell's value') |
+| `session-step` | the compiler takes `--session-step <n>` with `--submission` |
+| `fork-server` | the compiler takes `--fork-server`, and serves a session's cells from one process; only a compiler built for llvm lists it |
+| `counted-value` | a feature: with `--session-features counted-value`, an llvm cell's entry writes its value with its length, as described under `--cell-link` |
