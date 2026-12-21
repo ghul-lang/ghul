@@ -1,0 +1,244 @@
+use default
+use Ghul.Result
+
+// The definitions the cells after this one run on threads they start:
+// foreign calls, blocking and brief, callbacks into the program, and
+// structures checked against what was written into them.
+
+@extern("libc", "poll", errno = -1)
+poll(fds: word, count: ulong, timeout: int) -> Result[int, int]
+
+@extern("libc", "qsort_r")
+qsort_r(base: ARRAY[ubyte], count: word, size: word, compare: (word, word, word) -> int, context: word)
+
+@extern("libc", "pipe2", errno = -1)
+pipe2(ends: ARRAY[ubyte], flags: int) -> Result[int, int]
+
+@extern("libc", "read", errno = -1)
+read(fd: int, bytes: ARRAY[ubyte], count: word) -> Result[long, int]
+
+@extern("libc", "write", errno = -1)
+write(fd: int, bytes: ARRAY[ubyte], count: word) -> Result[long, int]
+
+@extern("libc", "usleep")
+usleep(microseconds: uint) -> int
+
+@extern("libc", "time")
+time(result: word) -> long
+
+@extern("libc", "memset")
+memset(bytes: ARRAY[ubyte], value: int, count: word) -> word
+
+read_int(address: word) -> int => Ghul.Interop.read[int](address, 0)
+
+get_int(bytes: ARRAY[ubyte], index: int) -> int =>
+    int(bytes[index * 4]) | (int(bytes[index * 4 + 1]) << 8) | (int(bytes[index * 4 + 2]) << 16) | (int(bytes[index * 4 + 3]) << 24)
+
+bytes_of(values: int[]) -> ARRAY[ubyte] =>
+    values |> flat_map(v => [ubyte(v & 255), ubyte((v >> 8) & 255), ubyte((v >> 16) & 255), ubyte((v >> 24) & 255)]) |> ARRAY()
+
+zeroes(count: int) -> ARRAY[ubyte] => repeat(0ub, count) |> ARRAY()
+
+// The comparator allocates, so collections also happen inside callbacks.
+by_value(a: word, b: word, context: word) -> int is
+    let x = read_int(a)
+    let y = read_int(b)
+
+    if (x ^ y) & 63 == 0 /\ "{x}:{y}".length == 0 then
+        return 99
+    fi
+
+    return if x < y then -1 elif x > y then 1 else 0 fi
+si
+
+// A structure whose content says what it should be: checked, it detects a
+// collection that freed part of it while it was still held.
+class Ledger is
+    _items: LIST[ARRAY[int]]
+    _seed: int
+
+    init(seed: int) is
+        _seed = seed
+        _items = LIST[ARRAY[int]]()
+    si
+
+    add(n: int) is
+        let base = (_seed * 31 + n) * 7
+
+        _items.add([base + i for i in 0..16 + n % 48])
+
+        if _items.count > 400 then
+            _items.remove_at(0)
+        fi
+    si
+
+    corrupt() -> int is
+        let bad mut = 0
+
+        for item in _items do
+            let base = item[0]
+
+            for i in 0..item.count do
+                if item[i] != base + i then
+                    bad = bad + 1
+                fi
+            od
+        od
+
+        return bad
+    si
+si
+
+class Counts is
+    calls: int field public
+    failures: int field public
+    corrupt: int field public
+    rounds: int field public
+    init() is si
+si
+
+stop_at(seconds: int) -> long => time(0w) + long(seconds)
+
+running(deadline: long) -> bool => time(0w) < deadline
+
+sorter(seed: int, deadline: long) -> Counts is
+    let counts = Counts()
+    let ledger = Ledger(seed)
+    let random = Ghul.Random(seed)
+
+    while running(deadline) do
+        let count = 64 + random.next(512)
+        let bytes = bytes_of([random.next(1_000_000) for i in 0..count])
+
+        qsort_r(bytes, word(count), 4w, by_value, word(seed))
+        counts.calls = counts.calls + 1
+
+        for i in 1..count do
+            if get_int(bytes, i - 1) > get_int(bytes, i) then
+                counts.failures = counts.failures + 1
+            fi
+        od
+
+        ledger.add(counts.rounds)
+        counts.corrupt = counts.corrupt + ledger.corrupt()
+        counts.rounds = counts.rounds + 1
+    od
+
+    return counts
+si
+
+poller(seed: int, deadline: long) -> Counts is
+    let counts = Counts()
+    let ledger = Ledger(seed)
+
+    while running(deadline) do
+        case poll(0w, 0uL, 1 + counts.rounds % 3)
+        when ok: Result.OK[int, int] then counts.calls = counts.calls + 1
+        when failed: Result.ERROR[int, int] then counts.failures = counts.failures + 1
+        esac
+
+        // brief calls too, with a heap pointer the call is the last use of
+        memset(zeroes(256), seed, 256w)
+
+        ledger.add(counts.rounds)
+
+        if counts.rounds % 16 == 0 then
+            counts.corrupt = counts.corrupt + ledger.corrupt()
+        fi
+
+        counts.rounds = counts.rounds + 1
+    od
+
+    return counts
+si
+
+// Reads from a pipe another thread writes to after a pause, into a buffer
+// only the call holds, then into one it checks.
+piper(seed: int, deadline: long) -> Counts is
+    let counts = Counts()
+    let ledger = Ledger(seed)
+    let ends = zeroes(8)
+
+    pipe2(ends, 0)!
+
+    let reading = get_int(ends, 0)
+    let writing = get_int(ends, 1)
+
+    send() -> int is
+        let message = [ubyte((seed + i) & 255) for i in 0..64]
+        let sent mut = 0
+
+        while running(deadline + 2L) do
+            usleep(1000u)
+            write(writing, message, 64w)!
+            sent = sent + 1
+        od
+
+        sent
+    si
+
+    let writer = Concurrency.start(send)
+
+    while running(deadline) do
+        let first = read(reading, zeroes(64), 64w)
+
+        let checked = zeroes(64)
+        let second = read(reading, checked, 64w)
+
+        if !first? \/ !second? then
+            counts.failures = counts.failures + 1
+        else
+            counts.calls = counts.calls + 2
+
+            if second! == 64L then
+                for i in 0..64 do
+                    if checked[i] != ubyte((seed + i) & 255) then
+                        counts.corrupt = counts.corrupt + 1
+                    fi
+                od
+            fi
+        fi
+
+        ledger.add(counts.rounds)
+        counts.corrupt = counts.corrupt + ledger.corrupt()
+        counts.rounds = counts.rounds + 1
+    od
+
+    // drain until the writer stops
+    let drain = zeroes(4096)
+    let stopped = Concurrency.start(() => writer.join())
+
+    while running(deadline + 2L) do
+        read(reading, drain, 4096w)!
+    od
+
+    stopped.join()
+
+    return counts
+si
+
+allocator(seed: int, deadline: long) -> Counts is
+    let counts = Counts()
+    let ledger = Ledger(seed)
+
+    while running(deadline) do
+        let words = LIST[string]()
+
+        for i in 0..200 do
+            words.add("{seed}-{i}-{counts.rounds}")
+        od
+
+        for i in 0..200 do
+            if words[i] !~ "{seed}-{i}-{counts.rounds}" then
+                counts.corrupt = counts.corrupt + 1
+            fi
+        od
+
+        ledger.add(counts.rounds)
+        counts.corrupt = counts.corrupt + ledger.corrupt()
+        counts.rounds = counts.rounds + 1
+    od
+
+    return counts
+si
+
