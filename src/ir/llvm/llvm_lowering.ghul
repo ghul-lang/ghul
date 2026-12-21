@@ -4417,10 +4417,14 @@ namespace IR.LLVMTarget is
                 _current.store(LLVM.Values.i32(0), location, 4)
             fi
 
+            let entered = _begin_foreign_call(strings, parameter_types, values)
+
             let answer = _current.call(call_type, callee.reference, call_arguments.to_array())
 
             // read before anything else here can call into the C library
             let errno = if let location = errno_location then _current.load(Types.i32, location, 4) else null fi
+
+            _end_foreign_call(strings, entered)
 
             for buffer in buffers do
                 strings.call_c(_current, "free", LLVM.Type.VOID, [Types.pointer], [buffer])
@@ -4435,6 +4439,63 @@ namespace IR.LLVMTarget is
             else
                 _push_extern_answer(import, answer, result_scalar, answers_string, answers_pointer)
             fi
+        si
+
+        // A foreign call is made in the collector's foreign state, so a
+        // collection does not interrupt it with a signal (see libghul's
+        // foreign_call.c). While the thread is in it, the collector scans
+        // the stack only from the frame $ghul_foreign_call_begin records,
+        // so the pointers passed are stored in a slot in this frame, after
+        // the callee-saved registers begin stores there, and stay there for
+        // the call.
+        _begin_foreign_call(strings: LLVM_STRINGS, parameter_types: LIST[LLVM.Type], values: LIST[LLVM.Value]) -> LLVM.Value is
+            let pointers = LIST[LLVM.Value]()
+
+            for (i, value) in values |> Ghul.Pipes.index() do
+                if isa LLVM.Type.POINTER(parameter_types[i]) then
+                    pointers.add(value)
+                fi
+            od
+
+            let saved = _entry.alloca(LLVM.Type.ARRAY(FOREIGN_SAVED_REGISTERS + pointers.count, Types.pointer), 8)
+            let entered = _entry.alloca(Types.i32, 4)
+
+            _current.store(_i32(0), entered, 4)
+
+            // Until a second thread starts, nothing can stop this one with a
+            // signal, and the call is made as it is.
+            let started = _current.atomic_load(Types.i8, strings.threads_started(), 1, LLVM.AtomicOrdering.MONOTONIC)
+            let begin = _new_block()
+            let join = _new_block()
+
+            _current.branch(_current.compare(IntegerPredicate.NE, started, LLVM.Values.zero(Types.i8)), begin, join)
+            _start(begin)
+
+            for (i, pointer) in pointers |> Ghul.Pipes.index() do
+                let slot = _current.element_pointer(Types.pointer, saved, [_i32(FOREIGN_SAVED_REGISTERS + i)], true)
+
+                _current.store(pointer, slot, 8)
+            od
+
+            _current.store(strings.call_c(_current, "$ghul_foreign_call_begin", Types.i32, [Types.pointer], [saved])!, entered, 4)
+            _current.branch(join)
+            _start(join)
+
+            return _current.load(Types.i32, entered, 4)
+        si
+
+        // GHUL_FOREIGN_SAVED_REGISTERS in libghul's ghul.h
+        FOREIGN_SAVED_REGISTERS: int static => 12
+
+        _end_foreign_call(strings: LLVM_STRINGS, entered: LLVM.Value) is
+            let end = _new_block()
+            let join = _new_block()
+
+            _current.branch(_current.compare(IntegerPredicate.NE, entered, _i32(0)), end, join)
+            _start(end)
+            strings.call_c(_current, "$ghul_foreign_call_end", LLVM.Type.VOID, [Types.i32], [entered])
+            _current.branch(join)
+            _start(join)
         si
 
         // The answer of a foreign function, as the ghūl value it stands for.
@@ -6685,7 +6746,10 @@ namespace IR.LLVMTarget is
                 fi
 
             let function = _current.convert(Conversion.INTEGER_TO_POINTER, address, Types.pointer)
+            let entered = _begin_foreign_call(_strings!, parameter_types, values |> Ghul.Pipes.map(v => v.value) |> LIST())
             let answer = _current.call(LLVM.Type.FUNCTION(result_type, parameter_types.to_array(), false), function, values.to_array())
+
+            _end_foreign_call(_strings!, entered)
 
             if !answer? then
                 return
