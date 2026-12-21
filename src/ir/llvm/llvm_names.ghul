@@ -5,7 +5,9 @@ namespace IR.LLVMTarget is
     use Collections.SET
 
     use Semantic.Symbols.Function
+    use Semantic.Symbols.ASYNC_STATE_MACHINE_FRAME
     use Semantic.Symbols.FRAME
+    use Semantic.Symbols.STATE_MACHINE_FRAME_BASE
     use Semantic.Symbols.ScopedWithEnclosingScope
     use Semantic.Symbols.Symbol
 
@@ -72,11 +74,26 @@ namespace IR.LLVMTarget is
 
         /// Whether only the functions compiled with `definition` ever refer to
         /// it, so no other cell needs its name: a function literal, or a
-        /// member of the frame that holds what one captures.
+        /// member of a class only one cell uses (see `is_private_class`).
         ///
         /// - definition: the function to place
         is_private_to_cell(definition: Function) -> bool static =>
-            definition.is_closure \/ isa FRAME(definition.owner)
+            definition.is_closure \/ is_private_class(definition.owner)
+
+        /// Whether only the code compiled with `symbol` ever refers to it, so
+        /// no other cell needs its name: the frame that holds what a function
+        /// literal captures, or the state machine of a generator or
+        /// asynchronous function that is itself private to its cell.
+        ///
+        /// - symbol: the class to place
+        is_private_class(symbol: Semantic.Scope?) -> bool static =>
+            if isa FRAME(symbol) then
+                true
+            elif let state_machine: STATE_MACHINE_FRAME_BASE = symbol then
+                is_private_to_cell(state_machine.owning_function)
+            else
+                false
+            fi
 
         /// `label` as it stands, kept from being given to anything else, for a
         /// name that must not depend on the order names were asked for. The
@@ -159,6 +176,10 @@ namespace IR.LLVMTarget is
                 return symbol.qualified_name
             fi
 
+            if let state_machine: STATE_MACHINE_FRAME_BASE = symbol /\ !is_private_class(state_machine) then
+                return state_machine_name(state_machine)
+            fi
+
             let owner = symbol.owner
 
             if let containing: Semantic.Symbols.NAMESPACE = owner then
@@ -171,6 +192,30 @@ namespace IR.LLVMTarget is
 
             return _part(symbol)
         si
+
+        /// The name of the state machine class of a generator or asynchronous
+        /// function that cells share: the function's name and argument types,
+        /// as `cell_label` gives them, then which kind of state machine it
+        /// is. The class's own name holds a number counting the state
+        /// machines a compilation has made, which would differ between cells
+        /// that compile different declarations.
+        ///
+        /// - state_machine: the state machine class to name
+        state_machine_name(state_machine: STATE_MACHINE_FRAME_BASE) -> string static is
+            let function = state_machine.owning_function
+            let signature = function.arguments |> Ghul.Pipes.map(structural_label(*)) |> Ghul.Pipes.join(",")
+            let kind = if isa ASYNC_STATE_MACHINE_FRAME(state_machine) then "$async" else "$generator" fi
+            let arity = if state_machine.argument_names.count > 0 then "`{state_machine.argument_names.count}" else "" fi
+
+            return "{declared_name(function)}{static_marker(function)}({signature}).{kind}{arity}"
+        si
+
+        /// `$static` for a static member of a class, which can share a name
+        /// and arguments with an instance member, and nothing otherwise.
+        ///
+        /// - function: the function to mark
+        static_marker(function: Function) -> string static =>
+            if function.is_instance \/ !isa Semantic.Symbols.Classy(function.owner) then "" else "$static" fi
 
         // A symbol's name and how many type parameters it takes: a class and a
         // generic class of the same name are two types.
@@ -193,7 +238,7 @@ namespace IR.LLVMTarget is
 
             // A static member and an instance member can share a name and
             // arguments, a static constructor and a constructor do.
-            let kind = if definition.is_instance \/ !isa Semantic.Symbols.Classy(definition.owner) then "" else "$static" fi
+            let kind = static_marker(definition)
 
             return if instance.type_map.count == 0 then "{owner}{kind}({signature})" else "{owner}{kind}[{arguments}]({signature})" fi
         si
