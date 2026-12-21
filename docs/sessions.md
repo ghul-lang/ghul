@@ -107,3 +107,4 @@ A name is never removed or given another meaning. A later compiler only adds nam
 | `session-step` | the compiler takes `--session-step <n>` with `--submission` |
 | `fork-server` | the compiler takes `--fork-server`, and serves a session's cells from one process; only a compiler built for llvm lists it |
 | `counted-value` | a feature: with `--session-features counted-value`, an llvm cell's entry writes its value with its length, as described under `--cell-link` |
+| `check-ending` | the compiler takes `--check-ending <file>`, which prints what `--check-complete` prints, then, after a space, the kind of statement the source ends on: `expression`, `loop`, `let`, `assignment`, `function`, `definition` or `statement`. It prints the kind only when the source is complete and has a statement |
