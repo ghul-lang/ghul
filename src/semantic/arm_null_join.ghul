@@ -20,6 +20,34 @@ namespace Semantic is
         INCOMPATIBLE
     si
 
+    // What one arm contributes to a join, by the type of its value.
+    enum ArmKind is
+        // A type the join takes into its LUB. This includes a local still
+        // being inferred from its own assignments and a rule's result
+        // still waiting on an operand: the join holds them and waits.
+        VALUE,
+        // A written null.
+        GENUINE_NULL,
+        // The arm failed to compile, and its own diagnostic is the report.
+        ERROR,
+        // A parameter whose type the call site supplies, still being
+        // inferred. The join cannot be decided from it, so it waits.
+        WAITING,
+        // Any other placeholder: a recursive call's result, say.
+        UNSETTLED
+    si
+
+    // What a join with no type to show for its arms reports.
+    enum ArmJoinFailure is
+        // Nothing: the arms' own errors are the report, the join waits
+        // for an arm still being inferred, or there were no arms.
+        NONE,
+        // The arms have no type in common, or none could be inferred.
+        NO_COMMON_TYPE,
+        // Every arm is a written null.
+        ALL_NULL
+    si
+
     // Decides how a set of contributing types joins in the presence of
     // null contributors. Shared by the if/case paths in
     // Syntax.Process.COMPILE_CONDITIONALS, which differ only in
@@ -33,6 +61,10 @@ namespace Semantic is
     // not force a premature widen or a hard error, or recursive-lambda
     // inference could not converge across passes. Only a settled null (the
     // NULL literal type) is genuine.
+    //
+    // `classify` and `failure` say what each arm contributes and what a
+    // join that found no type reports, so a placeholder or an error arm is
+    // never reported as a null one.
     class ARM_NULL_JOIN is
         init() is
             super.init()
@@ -42,6 +74,69 @@ namespace Semantic is
         // NULL literal, never an in-progress inferred sentinel or an error.
         is_genuine_null(arm_type: Type) -> bool =>
             arm_type.is_null /\ arm_type.is_settled
+
+        // What an arm of this type contributes to a join. A placeholder
+        // and an error type both answer is_null, so only a settled null
+        // is a null arm.
+        classify(arm_type: Type) -> ArmKind is
+            if !arm_type.is_null \/ AWAITED_LOCAL.is_awaited_local(arm_type) \/ OPERAND_WAIT.is_waiting(arm_type) then
+                return ArmKind.VALUE
+            fi
+
+            if is_genuine_null(arm_type) then
+                return ArmKind.GENUINE_NULL
+            fi
+
+            if arm_type.is_error then
+                return ArmKind.ERROR
+            fi
+
+            if OPERAND_WAIT.is_typed_by_the_call_site(arm_type) then
+                return ArmKind.WAITING
+            fi
+
+            return ArmKind.UNSETTLED
+        si
+
+        // Whether an arm of this type is the one named when a join is
+        // INCOMPATIBLE: a null arm, written or a placeholder that is not
+        // waited for. An error arm has its own report, and a waiting arm
+        // is no misfit yet.
+        is_reported_as_incompatible(arm_type: Type) -> bool =>
+            let kind = classify(arm_type) in
+            kind == ArmKind.GENUINE_NULL \/ kind == ArmKind.UNSETTLED
+
+        // What to report when the arms joined to no type, given which
+        // kinds of arm were seen.
+        failure(
+            seen_value: bool,
+            seen_genuine_null: bool,
+            seen_error: bool,
+            seen_waiting: bool,
+            seen_unsettled: bool
+        ) -> ArmJoinFailure is
+            if seen_waiting then
+                return ArmJoinFailure.NONE
+            fi
+
+            if seen_value then
+                return ArmJoinFailure.NO_COMMON_TYPE
+            fi
+
+            if seen_error then
+                return ArmJoinFailure.NONE
+            fi
+
+            if seen_unsettled then
+                return ArmJoinFailure.NO_COMMON_TYPE
+            fi
+
+            if seen_genuine_null then
+                return ArmJoinFailure.ALL_NULL
+            fi
+
+            return ArmJoinFailure.NONE
+        si
 
         decide(
             lub_type: Type?,
