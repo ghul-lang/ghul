@@ -544,3 +544,23 @@ inspect(SCORE(3))                 // [3 points]
 You can also construct a `DISPLAY_STATE` directly, with a mode and a different element limit, and write into it. `DISPLAY_STATE(DisplayMode.CLEAN, 3)` writes `[1, 2, 3, 4, 5]` as `[1, 2, 3, ...]`. Read the text with `to_string()`.
 
 `Displayable` changes the text that `$` and `inspect` produce for a value. `Ghul.Renderable` provides the same value in other media, such as an image, which a host such as a notebook can show instead of the text. Its `representations()` gives each representation as a MIME type and its content, best first. The host chooses which MIME types it shows, and the text that `$` writes is the fallback. A host that shows output in a web page does not insert `text/html` or `image/svg+xml` from a value into its own document.
+
+## diagnostics as JSON
+
+`--json-diagnostics` makes the compiler write each diagnostic to standard error as one JSON object on a line of its own, for a program that reads diagnostics rather than showing them. A message that spans several lines stays on one line, because JSON escapes the line breaks. The compiler still writes other lines to standard error, such as its own failures, so a reader should skip a line that doesn't start with `{`.
+
+```json
+{"path":"cell-3.ghul","start_line":1,"start_column":8,"end_line":1,"end_column":14,"severity":"error","code":"no-matching-overload","message":"no static overload found for 'square(string)', tried 'square(n: int) -> int'","related":[]}
+```
+
+Each object has these fields:
+
+- `path`: the source file, as the compiler was given it.
+- `start_line`, `start_column`: the line and column the diagnostic starts at, both counted from 1.
+- `end_line`, `end_column`: the line and column it ends at. The end column is one past the last character.
+- `severity`: `error`, `warning` or `info`.
+- `code`: the diagnostic's slug, such as `redundant-unwrap`, which `--suppress` and `@suppress` take. It is `null` for a diagnostic that doesn't have one.
+- `message`: the text the compiler shows.
+- `related`: other places the diagnostic refers to, such as an earlier declaration. Each has a `message` and the same position fields: `path`, `start_line`, `start_column`, `end_line` and `end_column`. The list is empty if there aren't any.
+
+A later compiler can add fields, so a reader should ignore a field it doesn't know.
