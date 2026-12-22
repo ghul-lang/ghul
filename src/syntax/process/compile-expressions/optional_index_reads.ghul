@@ -1,0 +1,123 @@
+namespace Syntax.Process is
+    use Semantic.KNOWN_MEMBERS
+    use Semantic.KNOWN_SIGNATURE
+    use Semantic.Symbols.Function
+    use Semantic.Symbols.FUNCTION_GROUP
+    use Semantic.Symbols.INDEXER_NAMES
+    use Semantic.Types.Type
+
+    // The members `[?` reads a value through: a map's `try_get_value`, or
+    // the count and indexer of anything indexed by int.
+    class OPTIONAL_INDEX_READ is
+        indexer: Function
+        try_get_value: Function?
+        count: Function?
+
+        // What the indexer returns, whose optional the read gives.
+        value_type: Type => indexer.return_type!
+
+        init(indexer: Function, try_get_value: Function?, count: Function?) is
+            self.indexer = indexer
+            self.try_get_value = try_get_value
+            self.count = count
+        si
+
+        // The type of the read. A value that is optional itself is wrapped
+        // again, so that a stored null and a missing key differ.
+        optional_type(lookup: Semantic.Lookups.InnateSymbolLookup) -> Type? =>
+            if Semantic.OPTIONAL_CARRIER.carrier_of(value_type) == Semantic.OptionalCarrier.ALREADY_OPTIONAL then
+                lookup.get_maybe_type(value_type)
+            else
+                Semantic.OPTIONAL_CARRIER.of(value_type, lookup)
+            fi
+    si
+
+    class OPTIONAL_INDEX_READS is
+        _lookup: Semantic.Lookups.InnateSymbolLookup
+
+        // Chooses the overload of an indexer that takes the index written.
+        _resolve: (FUNCTION_GROUP) -> Function?
+
+        // Whether the type searched has an indexer none of whose
+        // overloads takes the index.
+        is_index_refused: bool
+
+        init(lookup: Semantic.Lookups.InnateSymbolLookup, resolve: (FUNCTION_GROUP) -> Function?) is
+            _lookup = lookup
+            _resolve = resolve
+        si
+
+        // How to read `type`, or null where it has no such members. A type
+        // can implement a map trait without declaring its members under
+        // their own names, so the traits it implements are searched too.
+        find(type: Type) -> OPTIONAL_INDEX_READ? is
+            if let read = _map_read(type) then
+                return read
+            fi
+
+            is_index_refused = type.find_member(INDEXER_NAMES.read)? /\ !_indexer(type)?
+
+            for ancestor in type.ancestors do
+                if let read = _map_read(ancestor) then
+                    return read
+                fi
+            od
+
+            return _list_read(type)
+        si
+
+        // `try_get_value` is pinned by the types the indexer takes and
+        // returns, so the two always read the same map.
+        _map_read(type: Type) -> OPTIONAL_INDEX_READ? is
+            let indexer = _indexer(type)
+
+            if !indexer? \/ indexer.arguments.count != 1 \/ !indexer.return_type? then
+                return null
+            fi
+
+            let try_get_value =
+                KNOWN_MEMBERS.find(
+                    type,
+                    "try_get_value",
+                    KNOWN_SIGNATURE([indexer.arguments[0], _lookup.get_reference_type(indexer.return_type)], true))
+
+            if !try_get_value? \/ !_returns(try_get_value, _lookup.get_bool_type()) then
+                return null
+            fi
+
+            return OPTIONAL_INDEX_READ(indexer, try_get_value, null)
+        si
+
+        _list_read(type: Type) -> OPTIONAL_INDEX_READ? is
+            let int_type = _lookup.get_int_type()
+            let indexer = _indexer(type)
+
+            if !indexer? \/ indexer.arguments.count != 1 \/ indexer.arguments[0].compare(int_type) != Semantic.Types.MATCH.SAME then
+                return null
+            fi
+
+            let none = KNOWN_SIGNATURE(Collections.LIST[Type?](), true)
+            let count = KNOWN_MEMBERS.find(type, "$get_count", none) ?? KNOWN_MEMBERS.find(type, "$get_length", none)
+
+            if !count? \/ !_returns(count, int_type) then
+                return null
+            fi
+
+            return OPTIONAL_INDEX_READ(indexer, null, count)
+        si
+
+        _indexer(type: Type) -> Function? =>
+            if let read: FUNCTION_GROUP = type.find_member(INDEXER_NAMES.read) then
+                _resolve(read)
+            else
+                null
+            fi
+
+        _returns(function: Function, type: Type) -> bool =>
+            if let returned = function.return_type then
+                returned.compare(type) == Semantic.Types.MATCH.SAME
+            else
+                false
+            fi
+    si
+si

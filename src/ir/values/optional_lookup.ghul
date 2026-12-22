@@ -1,0 +1,132 @@
+namespace IR.Values is
+    use Ghul.Pipes.any
+
+    use Semantic.Types.Type
+
+    // A read of a value that may be missing, giving it as an optional.
+    class OPTIONAL_LOOKUP: Composite abstract is
+        type: Type
+        is_value_type: bool => type.is_value_type
+        is_lightweight_pure: bool => false
+        is_state_changing_call: bool => calls |> any(call => call.is_state_changing_call)
+
+        // The calls the read makes.
+        calls: Value[]
+
+        init(type: Type, calls: Value[]) is
+            super.init()
+
+            self.type = type
+            self.calls = calls
+        si
+
+        // `value`, present, as the optional `type`. A value of an optional
+        // type is wrapped again rather than being its own optional.
+        _present(value: Value) -> Value =>
+            case Semantic.OPTIONAL_CARRIER.carrier_of(value.type!)
+            when Semantic.OptionalCarrier.REFERENCE then TYPE_WRAPPER(type, value)
+            when Semantic.OptionalCarrier.NULLABLE then WRAP_OPTIONAL(type, value)
+            else CONSTRUCT_MAYBE(type, value)
+            esac
+    si
+
+    // `m[?k]`: `call` is the map's `try_get_value`, which stores the value
+    // in `found` and answers whether it had the key.
+    class MAP_LOOKUP: OPTIONAL_LOOKUP is
+        _found: IR.LOCAL
+        _call: Value
+
+        init(type: Type, found: IR.LOCAL, call: Value) is
+            super.init(type, [call])
+
+            _found = found
+            _call = call
+        si
+
+        expand() -> BLOCK is
+            let expansion = IR.EXPANSION(type)
+
+            expansion.declare(_found)
+            expansion.store(_found, DEFAULT(_found.type))
+
+            let result = expansion.temp("lookup", type)
+
+            let done = expansion.region()
+            let absent = expansion.region()
+
+            expansion.exit_if(absent, IR.BRANCH.Z, _call)
+            expansion.store(result, _present(_found.load()))
+            expansion.exit(done)
+            expansion.close(absent)
+
+            expansion.store(result, DEFAULT(type))
+            expansion.close(done)
+
+            expansion.add(result.load())
+
+            return expansion.result
+        si
+
+        to_string() -> string => "map-lookup:[{type}]({_call})"
+    si
+
+    // `xs[?i]`: `count` and `read` are the calls that read the count of
+    // `receiver` and its element at `position`, made only once both locals
+    // are stored.
+    class LIST_LOOKUP: OPTIONAL_LOOKUP is
+        _receiver: IR.LOCAL
+        _receiver_value: Value
+        _position: IR.LOCAL
+        _position_value: Value
+        _count: Value
+        _read: Value
+
+        init(
+            type: Type,
+            receiver: IR.LOCAL,
+            receiver_value: Value,
+            position: IR.LOCAL,
+            position_value: Value,
+            count: Value,
+            read: Value
+        ) is
+            super.init(type, [count, read])
+
+            _receiver = receiver
+            _receiver_value = receiver_value
+            _position = position
+            _position_value = position_value
+            _count = count
+            _read = read
+        si
+
+        expand() -> BLOCK is
+            let expansion = IR.EXPANSION(type)
+
+            expansion.declare(_receiver)
+            expansion.declare(_position)
+            expansion.store(_receiver, _receiver_value)
+            expansion.store(_position, _position_value)
+
+            let result = expansion.temp("lookup", type)
+
+            let done = expansion.region()
+            let absent = expansion.region()
+
+            expansion.exit_if(absent, IR.BRANCH.LT, _position.load(), Literal.NUMBER(0, _position.type))
+            expansion.exit_if(absent, IR.BRANCH.GE, _position.load(), _count)
+            expansion.store(result, _present(_read))
+            expansion.exit(done)
+            expansion.close(absent)
+
+            expansion.store(result, DEFAULT(type))
+            expansion.close(done)
+
+            expansion.add(result.load())
+
+            return expansion.result
+        si
+
+        to_string() -> string => "list-lookup:[{type}]({_receiver_value}, {_position_value})"
+    si
+si
