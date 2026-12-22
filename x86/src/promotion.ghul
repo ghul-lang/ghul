@@ -1,0 +1,269 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    /// Decides which of a function's allocas can be kept in registers
+    /// instead of the stack frame: those only read and written, whole or a
+    /// field at a time, whose address goes nowhere else. Also counts how
+    /// often each value is used.
+    class PROMOTION is
+        _layout: LAYOUT
+        _uses: MAP[string, int]
+        _allocas: MAP[string, ALLOCA_USE]
+
+        // The alloca each pointer into one points into, and how far in.
+        _pointers: MAP[string, (alloca: ALLOCA_USE, offset: int)]
+
+        init(function: LLVM.FUNCTION, layout: LAYOUT) is
+            _layout = layout
+            _uses = MAP[string, int]()
+            _allocas = MAP[string, ALLOCA_USE]()
+            _pointers = MAP[string, (alloca: ALLOCA_USE, offset: int)]()
+
+            _find_allocas(function)
+
+            for block in function.blocks do
+                for instruction in block.instructions do
+                    _check(instruction.operation)
+                od
+            od
+        si
+
+        /// The number of times the function's instructions name a value.
+        uses_of(name: string) -> int => _uses[?name] ?? 0
+
+        /// The scalars of an alloca to keep in registers, or absent if it
+        /// needs storage.
+        scalars_of(alloca: string) -> Collections.List[(type: LLVM.Type, offset: int)]? =>
+            if let usage = _allocas[?alloca] /\ !usage.needs_storage then usage.scalars else null fi
+
+        /// Where a pointer points into an alloca kept in registers, or
+        /// absent if it doesn't.
+        place_of(pointer: Value) -> (alloca: string, offset: int)? is
+            if let place = _place_of(pointer) /\ !place.alloca.needs_storage then
+                return (place.alloca.name, place.offset)
+            fi
+
+            return null
+        si
+
+        /// The index of the scalar of an alloca at an offset, or -1.
+        index_of(scalars: Collections.List[(type: LLVM.Type, offset: int)], offset: int) -> int static is
+            for i in 0..scalars.count do
+                if scalars[i].offset == offset then
+                    return i
+                fi
+            od
+
+            return -1
+        si
+
+        _find_allocas(function: LLVM.FUNCTION) is
+            for instruction in function.blocks[0].instructions do
+                if let alloca: Operation.ALLOCA = instruction.operation /\ !alloca.count? then
+                    let usage = ALLOCA_USE(alloca.result)
+
+                    _allocas[alloca.result] = usage
+                    _pointers[alloca.result] = (usage, 0)
+
+                    if isa LLVM.Type.ARRAY(_layout.resolve(alloca.type)) then
+                        usage.needs_storage = true
+                    else
+                        usage.scalars = _layout.scalars_of(alloca.type)
+                        usage.needs_storage = usage.scalars.count > MOST_SCALARS
+                    fi
+                fi
+            od
+
+            // A block can use a pointer that a later one in the list makes.
+            let is_changed mut = true
+
+            while is_changed do
+                is_changed = false
+
+                for block in function.blocks do
+                    for instruction in block.instructions do
+                        if
+                            let address: Operation.GET_ELEMENT_POINTER = instruction.operation,
+                                place = _place_of(address.pointer) /\ !_pointers.contains_key(address.result),
+                                distance = _layout.distance_of(address)
+                        then
+                            _pointers[address.result] = (place.alloca, place.offset + distance)
+                            is_changed = true
+                        fi
+                    od
+                od
+            od
+        si
+
+        _place_of(pointer: Value) -> (alloca: ALLOCA_USE, offset: int)? =>
+            if let local: Value.LOCAL = pointer then _pointers[?local.name] else null fi
+
+        _check(operation: Operation) is
+            case operation
+            when load: Operation.LOAD then
+                _count(load.pointer)
+                _access(load.pointer, load.type, load.is_volatile \/ load.ordering != LLVM.AtomicOrdering.NOT_ATOMIC)
+            when store: Operation.STORE then
+                _count(store.pointer)
+                _escape(store.value)
+                _access(store.pointer, store.value.type, store.is_volatile \/ store.ordering != LLVM.AtomicOrdering.NOT_ATOMIC)
+            when address: Operation.GET_ELEMENT_POINTER then
+                if _pointers.contains_key(address.result) then
+                    _count(address.pointer)
+                else
+                    _escape(address.pointer)
+                fi
+
+                for index in address.indices do
+                    _escape(index)
+                od
+            when _: Operation.DEBUG_DECLARE then
+            else
+                for value in OPERATION_VALUES.of(operation) do
+                    _escape(value)
+                od
+            esac
+        si
+
+        // Each scalar read or written must be exactly one of the alloca's.
+        _access(pointer: Value, type: LLVM.Type, is_ordered: bool) is
+            if let place = _place_of(pointer) /\ !place.alloca.needs_storage then
+                let alloca = place.alloca
+
+                if is_ordered then
+                    alloca.needs_storage = true
+                    return
+                fi
+
+                for scalar in _layout.scalars_of(type) do
+                    let index = index_of(alloca.scalars, place.offset + scalar.offset)
+
+                    if index < 0 \/ !(alloca.scalars[index].type =~ scalar.type) then
+                        alloca.needs_storage = true
+                        return
+                    fi
+                od
+            fi
+        si
+
+        _escape(value: Value) is
+            _count(value)
+
+            if let place = _place_of(value) then
+                place.alloca.needs_storage = true
+            fi
+        si
+
+        _count(value: Value) is
+            if let local: Value.LOCAL = value then
+                _uses[local.name] = uses_of(local.name) + 1
+            fi
+        si
+
+        // A larger struct would only be spilled.
+        MOST_SCALARS: int static => 8
+    si
+
+    class ALLOCA_USE is
+        name: string
+        scalars: Collections.List[(type: LLVM.Type, offset: int)] public
+        needs_storage: bool public
+
+        init(name: string) is
+            self.name = name
+            scalars = LIST[(type: LLVM.Type, offset: int)]()
+        si
+    si
+
+    /// The values an operation uses.
+    class OPERATION_VALUES is
+        /// Every value an operation names, those inside a constant struct or
+        /// array included.
+        of(operation: Operation) -> Collections.List[Value] static is
+            let result = LIST[Value]()
+
+            case operation
+            when i: Operation.ALLOCA then
+                if let count = i.count then
+                    _add(result, count)
+                fi
+            when i: Operation.LOAD then _add(result, i.pointer)
+            when i: Operation.STORE then
+                _add(result, i.value)
+                _add(result, i.pointer)
+            when i: Operation.COMPARE_EXCHANGE then
+                _add(result, i.pointer)
+                _add(result, i.expected)
+                _add(result, i.replacement)
+            when i: Operation.READ_MODIFY_WRITE then
+                _add(result, i.pointer)
+                _add(result, i.value)
+            when _: Operation.FENCE then
+            when i: Operation.GET_ELEMENT_POINTER then
+                _add(result, i.pointer)
+
+                for index in i.indices do
+                    _add(result, index)
+                od
+            when i: Operation.BINARY then
+                _add(result, i.left)
+                _add(result, i.right)
+            when i: Operation.NEGATE then _add(result, i.operand)
+            when i: Operation.INTEGER_COMPARE then
+                _add(result, i.left)
+                _add(result, i.right)
+            when i: Operation.FLOAT_COMPARE then
+                _add(result, i.left)
+                _add(result, i.right)
+            when i: Operation.CONVERT then _add(result, i.value)
+            when i: Operation.SELECT then
+                _add(result, i.condition)
+                _add(result, i.if_true)
+                _add(result, i.if_false)
+            when i: Operation.CALL then
+                _add(result, i.callee)
+
+                for argument in i.arguments do
+                    _add(result, argument.value)
+                od
+            when i: Operation.EXTRACT_VALUE then _add(result, i.aggregate)
+            when i: Operation.INSERT_VALUE then
+                _add(result, i.aggregate)
+                _add(result, i.element)
+            when i: Operation.RETURN then
+                if let value = i.value then
+                    _add(result, value)
+                fi
+            when _: Operation.BRANCH then
+            when i: Operation.CONDITIONAL_BRANCH then _add(result, i.condition)
+            when i: Operation.SWITCH then _add(result, i.value)
+            when _: Operation.UNREACHABLE then
+            when i: Operation.INVOKE then
+                _add(result, i.callee)
+
+                for argument in i.arguments do
+                    _add(result, argument.value)
+                od
+            when _: Operation.LANDING_PAD then
+            when i: Operation.RESUME then _add(result, i.value)
+            when i: Operation.DEBUG_DECLARE then _add(result, i.address)
+            esac
+
+            return result
+        si
+
+        _add(result: LIST[Value], value: Value) static is
+            if let aggregate: Value.AGGREGATE = value then
+                for element in aggregate.elements do
+                    _add(result, element)
+                od
+            else
+                result.add(value)
+            fi
+        si
+    si
+si

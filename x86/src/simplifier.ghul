@@ -1,0 +1,1246 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+    use Collections.VECTOR
+
+    use Ghul.Pipes
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    /// Simplifies a function before its code is generated: what is read from
+    /// a local that is only ever given one value becomes that value,
+    /// arithmetic on constants becomes its result, and a branch on a constant
+    /// goes one way.
+    ///
+    /// The first matters most after inlining. A function's parameters are
+    /// each stored in a local, so the address of a struct a method is called
+    /// on would otherwise be a value in memory, and the struct could not be
+    /// kept in registers.
+    class SIMPLIFIER is
+        _function: LLVM.FUNCTION
+        _values: MAP[string, Value]
+
+        // Allocas that nothing reads once what they hold is known.
+        _forwarded: SET[string]
+        _folder: CONSTANT_FOLDER
+
+        init(function: LLVM.FUNCTION) is
+            _function = function
+            _values = MAP[string, Value]()
+            _forwarded = SET[string]()
+            _folder = CONSTANT_FOLDER(function)
+        si
+
+        /// Simplifies the function. One with debug information is left as it
+        /// is.
+        run() is
+            if _function.attachments.count > 0 then
+                return
+            fi
+
+            _simplify()
+
+            // What it copies can be worked out where it was copied to.
+            if BRANCH_DUPLICATOR(_function).run() then
+                _values.clear()
+                _forwarded.clear()
+                _simplify()
+            fi
+
+            VALUE_NUMBERING(_function).run()
+            UNUSED_VALUES(_function).run()
+        si
+
+        _simplify() is
+            _forward()
+            _folder = CONSTANT_FOLDER(_function)
+
+            let renamer = RENAMER("", _values)
+            let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+
+            _fold(renamer)
+
+            for block in _function.blocks do
+                let output = LIST[LLVM.INSTRUCTION]()
+
+                for instruction in block.instructions do
+                    if !_is_forwarded(instruction.operation) /\ !_is_folded(instruction.result) then
+                        let operation = _folder.rewrite(renamer.rename(instruction.operation))
+                        let copy = LLVM.INSTRUCTION(operation, instruction.result)
+
+                        for (kind, node) in instruction.attachments do
+                            copy.attach(kind, node)
+                        od
+
+                        output.add(copy)
+                    fi
+                od
+
+                blocks.add((block.name, output))
+            od
+
+            BLOCK_LIST.replace(_function, blocks)
+        si
+
+        // Finds every result that is constant, or the same as a value there
+        // already is. One can depend on another that
+        // comes later in the list of blocks.
+        _fold(renamer: RENAMER) is
+            let is_changed mut = true
+
+            while is_changed do
+                is_changed = false
+
+                for block in _function.blocks do
+                    for instruction in block.instructions do
+                        if
+                            let local: Value.LOCAL = instruction.result /\
+                                CONSTANT_FOLDER.can_fold(instruction.operation) /\
+                                !_values.contains_key(local.name),
+                                constant = _folder.fold(renamer.rename(instruction.operation))
+                        then
+                            _values[local.name] = constant
+                            is_changed = true
+                        fi
+                    od
+                od
+            od
+        si
+
+        _is_folded(result: Value?) -> bool =>
+            if let local: Value.LOCAL = result then _values.contains_key(local.name) else false fi
+
+        _is_forwarded(operation: Operation) -> bool =>
+            case operation
+            when alloca: Operation.ALLOCA then _forwarded.contains(alloca.result)
+            when load: Operation.LOAD then _is_forwarded(load.pointer)
+            when store: Operation.STORE then _is_forwarded(store.pointer)
+            else false
+            esac
+
+        _is_forwarded(pointer: Value) -> bool =>
+            if let local: Value.LOCAL = pointer then _forwarded.contains(local.name) else false fi
+
+        _forward() is
+            let candidates = MAP[string, SINGLE_STORE]()
+
+            for instruction in _function.blocks[0].instructions do
+                if let alloca: Operation.ALLOCA = instruction.operation /\ !alloca.count? then
+                    candidates[alloca.result] = SINGLE_STORE()
+                fi
+            od
+
+            if candidates.count == 0 then
+                return
+            fi
+
+            for b in 0.._function.blocks.count do
+                let instructions = _function.blocks[b].instructions
+
+                for i in 0..instructions.count do
+                    let operation = instructions[i].operation
+
+                    if let store: Operation.STORE = operation, candidate = _candidate(candidates, store.pointer) then
+                        candidate.add_store(store, b, i)
+
+                        if let escaping = _candidate(candidates, store.value) then
+                            escaping.is_unsuitable = true
+                        fi
+                    elif let load: Operation.LOAD = operation, candidate = _candidate(candidates, load.pointer) then
+                        candidate.loads.add((load, b, i))
+                        candidate.is_unsuitable =
+                            candidate.is_unsuitable \/ load.is_volatile \/ load.ordering != LLVM.AtomicOrdering.NOT_ATOMIC
+                    else
+                        for value in OPERATION_VALUES.of(operation) do
+                            if let candidate = _candidate(candidates, value) then
+                                candidate.is_unsuitable = true
+                            fi
+                        od
+                    fi
+                od
+            od
+
+            let dominators: DOMINATORS? mut = null
+
+            _forward_within_blocks(candidates)
+
+            for name in candidates.keys do
+                let candidate = candidates[name]
+
+                if let store = candidate.store /\ candidate.count == 1 /\ !candidate.is_unsuitable then
+                    let is_known mut = true
+
+                    for (load, block, index) in candidate.loads do
+                        if !(load.type =~ store.value.type) then
+                            is_known = false
+                        elif block == candidate.block then
+                            is_known = is_known /\ index > candidate.index
+                        elif candidate.block != 0 then
+                            let found = dominators ?? DOMINATORS(_function)
+
+                            dominators = found
+                            is_known = is_known /\ found.dominates(candidate.block, block)
+                        fi
+
+                        if !is_known then
+                            break
+                        fi
+                    od
+
+                    if is_known then
+                        for (load, _, _) in candidate.loads do
+                            _values[load.result] = store.value
+                        od
+                    fi
+                fi
+
+                // Nothing is left to read it.
+                if !candidate.is_unsuitable /\ (candidate.loads |> all(l => _values.contains_key(l.load.result))) then
+                    _forwarded.add(name)
+                fi
+            od
+        si
+
+        // A local holds what was last stored in it or read from it, as long
+        // as control stays in one block.
+        _forward_within_blocks(candidates: MAP[string, SINGLE_STORE]) is
+            let known = MAP[string, Value]()
+
+            for block in _function.blocks do
+                known.clear()
+
+                for instruction in block.instructions do
+                    if let store: Operation.STORE = instruction.operation, to: Value.LOCAL = store.pointer then
+                        if let candidate = candidates[?to.name] /\ !candidate.is_unsuitable then
+                            known[to.name] = store.value
+                        fi
+                    elif
+                        let load: Operation.LOAD = instruction.operation,
+                            from: Value.LOCAL = load.pointer,
+                            candidate = candidates[?from.name] /\ !candidate.is_unsuitable
+                    then
+                        if let value = known[?from.name] /\ value.type =~ load.type then
+                            _values[load.result] = value
+                        elif let result = instruction.result then
+                            known[from.name] = result
+                        fi
+                    fi
+                od
+            od
+        si
+
+        _candidate(candidates: MAP[string, SINGLE_STORE], value: Value) -> SINGLE_STORE? =>
+            if let local: Value.LOCAL = value then candidates[?local.name] else null fi
+    si
+
+    /// Ends a block that goes on to a short block that only decides a branch
+    /// with a copy of it instead.
+    ///
+    /// `a \/ b` in a condition is lowered as a local each side stores its
+    /// answer in, and a block after both that tests it. With the test in each,
+    /// what was just stored is known there. A loop's condition is also tested
+    /// at its end, which saves it a jump each time around.
+    class BRANCH_DUPLICATOR is
+        _function: LLVM.FUNCTION
+        _uses: MAP[string, int]
+        _allocas: SET[string]
+        _folder: CONSTANT_FOLDER
+        _copies: int
+
+        init(function: LLVM.FUNCTION) is
+            _function = function
+            _uses = MAP[string, int]()
+            _allocas = SET[string]()
+            _folder = CONSTANT_FOLDER(function)
+        si
+
+        /// Copies what it can, and returns whether there was anything.
+        run() -> bool is
+            let short = MAP[string, LLVM.BLOCK]()
+
+            for block in _function.blocks do
+                for instruction in block.instructions do
+                    if let alloca: Operation.ALLOCA = instruction.operation then
+                        _allocas.add(alloca.result)
+                    fi
+
+                    for value in OPERATION_VALUES.of(instruction.operation) do
+                        if let local: Value.LOCAL = value then
+                            _uses[local.name] = (_uses[?local.name] ?? 0) + 1
+                        fi
+                    od
+                od
+            od
+
+            for block in _function.blocks do
+                if _is_short(block) then
+                    short[block.name] = block
+                fi
+            od
+
+            if short.count == 0 then
+                return false
+            fi
+
+            let is_changed mut = false
+
+            let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+
+            for block in _function.blocks do
+                let output = LIST[LLVM.INSTRUCTION](block.instructions)
+
+                if let branch: Operation.BRANCH = block.last_instruction.operation, target = short[?branch.target] /\ target != block then
+                    output.remove_at(output.count - 1)
+                    _copy(target, output)
+                    is_changed = true
+                elif let branch: Operation.CONDITIONAL_BRANCH = block.last_instruction.operation, condition: Value.LOCAL = branch.condition then
+                    let if_true = _skip(block, condition, true, branch.if_true, short)
+                    let if_false = _skip(block, condition, false, branch.if_false, short)
+
+                    if !(if_true =~ branch.if_true) \/ !(if_false =~ branch.if_false) then
+                        output[output.count - 1] = LLVM.INSTRUCTION(Operation.CONDITIONAL_BRANCH(condition, if_true, if_false), null)
+                        is_changed = true
+                    fi
+                fi
+
+                blocks.add((block.name, output))
+            od
+
+            if is_changed then
+                BLOCK_LIST.replace(_function, blocks)
+            fi
+
+            return is_changed
+        si
+
+        // Where a branch taken because `condition` is `is_true` ends up: if
+        // that decides the short block it goes to as well, the block after.
+        _skip(from: LLVM.BLOCK, condition: Value.LOCAL, is_true: bool, target: string, short: MAP[string, LLVM.BLOCK]) -> string is
+            if let block = short[?target] /\ block != from then
+                let known = MAP[string, Value]()
+                let renamer = RENAMER("", known)
+
+                _learn(known, condition, is_true)
+
+                for instruction in block.instructions do
+                    let value: Value? mut = null
+
+                    case instruction.operation
+                    when load: Operation.LOAD then
+                        if let stored = _last_stored(from, load) then
+                            value = _known_value(stored, known)
+                        fi
+                    when branch: Operation.CONDITIONAL_BRANCH then
+                        if let constant: Value.INTEGER = renamer.rename(branch.condition) then
+                            return if constant.value == bigint.zero then branch.if_false else branch.if_true fi
+                        fi
+                    else
+                        value = _folder.fold(renamer.rename(instruction.operation))
+                    esac
+
+                    if let v = value, result: Value.LOCAL = instruction.result then
+                        known[result.name] = v
+                    fi
+                od
+            fi
+
+            return target
+        si
+
+        // Records the value of a bool, and of the one it negates if it does.
+        _learn(known: MAP[string, Value], condition: Value.LOCAL, is_true: bool) is
+            known[condition.name] = LLVM.Values.boolean(is_true)
+
+            if
+                let negation: Operation.BINARY = _folder.definition_of(condition),
+                    inner: Value.LOCAL = negation.left,
+                    ones: Value.INTEGER = negation.right /\
+                    ones.type =~ LLVM.Types.i1 /\
+                    ones.value != bigint.zero /\
+                    negation.operator == LLVM.BinaryOperator.XOR
+            then
+                _learn(known, inner, !is_true)
+            fi
+        si
+
+        // A value, if what is known makes it constant.
+        _known_value(value: Value, known: MAP[string, Value]) -> Value? is
+            if isa Value.INTEGER(value) then
+                return value
+            elif let local: Value.LOCAL = value then
+                if let constant = known[?local.name] then
+                    return constant
+                elif let widened: Operation.CONVERT = _folder.definition_of(value) then
+                    return _folder.fold(RENAMER("", known).rename(widened))
+                fi
+            fi
+
+            return null
+        si
+
+        // What a block last stored where `load` reads, or absent if it didn't
+        // or something may have changed it since.
+        _last_stored(block: LLVM.BLOCK, load: Operation.LOAD) -> Value? is
+            if let from: Value.LOCAL = load.pointer /\ _allocas.contains(from.name) then
+                for back in 1::block.instructions.count do
+                    case block.instructions[block.instructions.count - back].operation
+                    when store: Operation.STORE then
+                        if let to: Value.LOCAL = store.pointer /\ _allocas.contains(to.name) then
+                            if to.name =~ from.name then
+                                return if store.value.type =~ load.type then store.value else null fi
+                            fi
+                        else
+                            return null
+                        fi
+                    when _: Operation.LOAD then
+                    when _: Operation.BINARY then
+                    when _: Operation.INTEGER_COMPARE then
+                    when _: Operation.FLOAT_COMPARE then
+                    when _: Operation.CONVERT then
+                    when _: Operation.GET_ELEMENT_POINTER then
+                    when _: Operation.CONDITIONAL_BRANCH then
+                    else
+                        return null
+                    esac
+                od
+            fi
+
+            return null
+        si
+
+        // Whether a block only works out a condition, none of it used by any
+        // other block, and branches on it.
+        _is_short(block: LLVM.BLOCK) -> bool is
+            if block.instructions.count > MOST_INSTRUCTIONS \/ !isa Operation.CONDITIONAL_BRANCH(block.last_instruction.operation) then
+                return false
+            fi
+
+            let own = MAP[string, int]()
+
+            for instruction in block.instructions do
+                case instruction.operation
+                when load: Operation.LOAD then
+                    if load.is_volatile \/ load.ordering != LLVM.AtomicOrdering.NOT_ATOMIC then
+                        return false
+                    fi
+                when _: Operation.BINARY then
+                when _: Operation.INTEGER_COMPARE then
+                when _: Operation.FLOAT_COMPARE then
+                when _: Operation.CONVERT then
+                when _: Operation.CONDITIONAL_BRANCH then
+                else
+                    return false
+                esac
+
+                for value in OPERATION_VALUES.of(instruction.operation) do
+                    if let local: Value.LOCAL = value /\ own.contains_key(local.name) then
+                        own[local.name] = own[local.name] + 1
+                    fi
+                od
+
+                if let result: Value.LOCAL = instruction.result then
+                    own[result.name] = 0
+                fi
+            od
+
+            for name in own.keys do
+                if own[name] != (_uses[?name] ?? 0) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _copy(block: LLVM.BLOCK, output: LIST[LLVM.INSTRUCTION]) is
+            let values = MAP[string, Value]()
+            let made = SET[string]()
+            let renamer = RENAMER("d{_copies}.", values)
+
+            _copies = _copies + 1
+
+            for instruction in block.instructions do
+                // What other blocks define keeps its name.
+                for value in OPERATION_VALUES.of(instruction.operation) do
+                    if let local: Value.LOCAL = value /\ !made.contains(local.name) then
+                        values[local.name] = local
+                    fi
+                od
+
+                if let branch: Operation.CONDITIONAL_BRANCH = instruction.operation then
+                    let condition = renamer.rename(branch.condition)
+
+                    output.add(LLVM.INSTRUCTION(Operation.CONDITIONAL_BRANCH(condition, branch.if_true, branch.if_false), null))
+                else
+                    let result = if let r = instruction.result then renamer.rename(r) else null fi
+
+                    if let local: Value.LOCAL = instruction.result then
+                        made.add(local.name)
+                    fi
+
+                    output.add(LLVM.INSTRUCTION(renamer.rename(instruction.operation), result))
+                fi
+            od
+        si
+
+        MOST_INSTRUCTIONS: int static => 6
+    si
+
+    // An alloca whose address goes nowhere, unless it turns out unsuitable.
+    class SINGLE_STORE is
+        store: Operation.STORE? public
+        count: int public
+        block: int public
+        index: int public
+        loads: LIST[(load: Operation.LOAD, block: int, index: int)]
+        is_unsuitable: bool public
+
+        init() is
+            loads = LIST[(load: Operation.LOAD, block: int, index: int)]()
+        si
+
+        add_store(store: Operation.STORE, block: int, index: int) is
+            if store.is_volatile \/ store.ordering != LLVM.AtomicOrdering.NOT_ATOMIC then
+                is_unsuitable = true
+            fi
+
+            count = count + 1
+            self.store = store
+            self.block = block
+            self.index = index
+        si
+    si
+
+    /// Tells which blocks every path to a block goes through, as Cooper,
+    /// Harvey and Kennedy describe in "A Simple, Fast Dominance Algorithm"
+    /// (2001).
+    class DOMINATORS is
+        // Blocks by index in the function, in reverse postorder, and the
+        // place of each in it, or -1 for one that is never reached.
+        _order: LIST[int]
+        _places: VECTOR[int]
+
+        // The place of each block's immediate dominator, by its own place.
+        _parents: VECTOR[int]
+
+        // How many places each dominates, itself included, and a numbering
+        // that gives those the numbers straight after its own.
+        _sizes: VECTOR[int]
+        _numbers: VECTOR[int]
+
+        /// The blocks that can be reached, by index in the function, each
+        /// after every block that dominates it.
+        order: Collections.List[int] => _order
+
+        init(function: LLVM.FUNCTION) is
+            let count = function.blocks.count
+            let indices = MAP[string, int]()
+
+            for b in 0..count do
+                indices[function.blocks[b].name] = b
+            od
+
+            let targets = function.blocks |> map(b => _targets(b, indices)) |> ARRAY()
+
+            _order = LIST[int]()
+            _places = repeat(-1) |> VECTOR(count)
+            _visit(targets)
+            _parents = repeat(-1) |> VECTOR(_order.count)
+
+            let sources = _order |> map((o: int) => LIST[int]()) |> ARRAY()
+
+            for place in 0.._order.count do
+                for target in targets[_order[place]] do
+                    sources[_places[target]].add(place)
+                od
+            od
+
+            _parents[0] = 0
+
+            let is_changed mut = true
+
+            while is_changed do
+                is_changed = false
+
+                for place in 1.._order.count do
+                    let parent mut = -1
+
+                    for source in sources[place] do
+                        if _parents[source] >= 0 then
+                            parent = if parent < 0 then source else _meet(parent, source) fi
+                        fi
+                    od
+
+                    if _parents[place] != parent then
+                        _parents[place] = parent
+                        is_changed = true
+                    fi
+                od
+            od
+
+            _sizes = repeat(1) |> VECTOR(_order.count)
+            _numbers = repeat(0) |> VECTOR(_order.count)
+
+            for back in 1.._order.count do
+                let place = _order.count - back
+
+                _sizes[_parents[place]] = _sizes[_parents[place]] + _sizes[place]
+            od
+
+            let next = repeat(1) |> VECTOR(_order.count)
+
+            for place in 1.._order.count do
+                let parent = _parents[place]
+
+                _numbers[place] = next[parent]
+                next[parent] = next[parent] + _sizes[place]
+                next[place] = _numbers[place] + 1
+            od
+        si
+
+        /// Whether every path to block `b` goes through block `a`, each
+        /// given by its index in the function. No path leads to a block that
+        /// is never reached, so anything dominates one.
+        dominates(a: int, b: int) -> bool is
+            let above = _places[a]
+            let below = _places[b]
+
+            if below < 0 then
+                return true
+            elif above < 0 then
+                return false
+            fi
+
+            return _numbers[below] >= _numbers[above] /\ _numbers[below] < _numbers[above] + _sizes[above]
+        si
+
+        _targets(block: LLVM.BLOCK, indices: MAP[string, int]) -> ARRAY[int] =>
+            block.last_instruction.targets |> map(t => indices[t]) |> ARRAY()
+
+        // A depth-first walk that keeps its own stack, as a function can
+        // have very many blocks.
+        _visit(targets: ARRAY[ARRAY[int]]) is
+            let stack = LIST[(block: int, next: int)]()
+            let seen = SET[int]()
+
+            stack.add((0, 0))
+            seen.add(0)
+
+            while stack.count > 0 do
+                let (block, next) = stack[stack.count - 1]
+
+                stack.remove_at(stack.count - 1)
+
+                if next < targets[block].count then
+                    stack.add((block, next + 1))
+
+                    if seen.add(targets[block][next]) then
+                        stack.add((targets[block][next], 0))
+                    fi
+                else
+                    _order.add(block)
+                fi
+            od
+
+            _order.reverse()
+
+            for place in 0.._order.count do
+                _places[_order[place]] = place
+            od
+        si
+
+        _meet(a: int, b: int) -> int is
+            let first mut = a
+            let second mut = b
+
+            while first != second do
+                if first > second then
+                    first = _parents[first]
+                else
+                    second = _parents[second]
+                fi
+            od
+
+            return first
+        si
+    si
+
+    /// Uses a value again rather than working it out twice, and drops tests
+    /// whose answer an earlier branch gave: after a pointer has been found
+    /// not to be null, later checks of it go away.
+    ///
+    /// Alpern, Wegman and Zadeck describe the idea in "Detecting Equality of
+    /// Variables in Programs" (1988). This looks only at what is worked out
+    /// in blocks that every path to an operation goes through.
+    class VALUE_NUMBERING is
+        _function: LLVM.FUNCTION
+        _values: MAP[string, Value]
+        _known: MAP[EXPRESSION, LIST[(block: int, value: Value)]]
+
+        // The bools a branch settled, and the block they are settled from.
+        _settled: MAP[string, LIST[(block: int, value: Value)]]
+        _dominators: DOMINATORS
+
+        _named: MAP[EXPRESSION, Value]
+
+        // An earlier address that each address is the same as.
+        _addresses: MAP[string, Value]
+
+        init(function: LLVM.FUNCTION) is
+            _function = function
+            _named = MAP[EXPRESSION, Value]()
+            _addresses = MAP[string, Value]()
+            _values = MAP[string, Value]()
+            _known = MAP[EXPRESSION, LIST[(block: int, value: Value)]]()
+            _settled = MAP[string, LIST[(block: int, value: Value)]]()
+            _dominators = DOMINATORS(function)
+        si
+
+        run() is
+            let renamer = RENAMER("", _values)
+            let folder = CONSTANT_FOLDER(_function)
+            let outputs = MAP[int, LIST[LLVM.INSTRUCTION]]()
+            let sources = _single_sources()
+
+            for b in _dominators.order do
+                let output = LIST[LLVM.INSTRUCTION]()
+
+                if let source = sources[?_function.blocks[b].name] then
+                    _settle(source, renamer, folder, b)
+                fi
+
+                for instruction in _function.blocks[b].instructions do
+                    let operation mut = renamer.rename(instruction.operation)
+
+                    _name_address(operation)
+
+                    if let result: Value.LOCAL = instruction.result, expression = _expression_of(operation, instruction) then
+                        let entries = _known[?expression] ?? LIST[(block: int, value: Value)]()
+
+                        if let earlier = _find(entries, b) then
+                            _values[result.name] = earlier
+                            continue
+                        fi
+
+                        entries.add((b, instruction.result!))
+                        _known[expression] = entries
+                    elif
+                        let branch: Operation.CONDITIONAL_BRANCH = operation,
+                            condition: Value.LOCAL = branch.condition,
+                            entries = _settled[?condition.name],
+                            value = _find(entries, b)
+                    then
+                        operation = folder.rewrite(Operation.CONDITIONAL_BRANCH(value, branch.if_true, branch.if_false))
+                    fi
+
+                    let copy = LLVM.INSTRUCTION(operation, instruction.result)
+
+                    for (kind, node) in instruction.attachments do
+                        copy.attach(kind, node)
+                    od
+
+                    output.add(copy)
+                od
+
+                outputs[b] = output
+            od
+
+            let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+
+            for b in 0.._function.blocks.count do
+                if let output = outputs[?b] then
+                    blocks.add((_function.blocks[b].name, output))
+                fi
+            od
+
+            BLOCK_LIST.replace(_function, blocks)
+        si
+
+        _find(entries: LIST[(block: int, value: Value)], block: int) -> Value? is
+            for entry in entries do
+                if _dominators.dominates(entry.block, block) then
+                    return entry.value
+                fi
+            od
+
+            return null
+        si
+
+        // The conditional branch that alone leads to a block, and which way
+        // it was taken, for each block with one.
+        _single_sources() -> MAP[string, (branch: Operation.CONDITIONAL_BRANCH, is_true: bool)] is
+            let counts = MAP[string, int]()
+            let result = MAP[string, (branch: Operation.CONDITIONAL_BRANCH, is_true: bool)]()
+
+            for block in _function.blocks do
+                for target in block.last_instruction.targets do
+                    counts[target] = (counts[?target] ?? 0) + 1
+                od
+            od
+
+            for block in _function.blocks do
+                if let branch: Operation.CONDITIONAL_BRANCH = block.last_instruction.operation then
+                    if counts[branch.if_true] == 1 then
+                        result[branch.if_true] = (branch, true)
+                    fi
+
+                    if counts[branch.if_false] == 1 then
+                        result[branch.if_false] = (branch, false)
+                    fi
+                fi
+            od
+
+            return result
+        si
+
+        _settle(source: (branch: Operation.CONDITIONAL_BRANCH, is_true: bool), renamer: RENAMER, folder: CONSTANT_FOLDER, block: int) is
+            let condition mut = renamer.rename(source.branch.condition)
+            let is_true mut = source.is_true
+
+            while let local: Value.LOCAL = condition do
+                let entries = _settled[?local.name] ?? LIST[(block: int, value: Value)]()
+
+                entries.add((block, LLVM.Values.boolean(is_true)))
+                _settled[local.name] = entries
+
+                if
+                    let negation: Operation.BINARY = folder.definition_of(condition),
+                        ones: Value.INTEGER = negation.right /\
+                        negation.operator == LLVM.BinaryOperator.XOR /\
+                        ones.type =~ LLVM.Types.i1 /\
+                        ones.value != bigint.zero
+                then
+                    condition = renamer.rename(negation.left)
+                    is_true = !is_true
+                else
+                    break
+                fi
+            od
+        si
+
+        // Records which address an operation works out, if it is one a fixed
+        // distance from another. It isn't replaced by the earlier one,
+        // because whatever uses it works it out itself.
+        _name_address(operation: Operation) is
+            if let address: Operation.GET_ELEMENT_POINTER = operation then
+                let last = address.indices[address.indices.count - 1]
+                let from = _address_named(address.pointer)
+
+                if
+                    let _: Value.INTEGER = last /\
+                        (address.indices |> take(address.indices.count - 1) |> all(i => _is_zero(i)))
+                then
+                    // Every index before the last is zero, so how many there
+                    // are is all there is to know about them.
+                    let expression = EXPRESSION(3, address.indices.count, from, last, address.source)
+                    let result = LLVM.Values.local(LLVM.Types.pointer, address.result)
+
+                    if let earlier = _named[?expression] then
+                        _addresses[address.result] = earlier
+                    else
+                        _named[expression] = result
+                    fi
+                fi
+            fi
+        si
+
+        _address_named(pointer: Value) -> Value =>
+            if let local: Value.LOCAL = pointer then _addresses[?local.name] ?? pointer else pointer fi
+
+        _is_zero(value: Value) -> bool =>
+            if let integer: Value.INTEGER = value then integer.value == bigint.zero else false fi
+
+        // What an operation works out, if that depends only on its operands.
+        // A load does if it is marked as always giving the same value.
+        _expression_of(operation: Operation, instruction: LLVM.INSTRUCTION) -> EXPRESSION? =>
+            case operation
+            when load: Operation.LOAD then
+                if
+                    !load.is_volatile /\
+                    load.ordering == LLVM.AtomicOrdering.NOT_ATOMIC /\
+                    (instruction.attachments |> any(a => a.kind =~ "invariant.group"))
+                then
+                    let from = _address_named(load.pointer) in EXPRESSION(4, 0, from, from, load.type)
+                else
+                    null
+                fi
+            when binary: Operation.BINARY then
+                // The flags let LLVM assume things of the result, so they are
+                // part of what is worked out.
+                EXPRESSION(
+                    0,
+                    (cast int(binary.fast_math) * 16 + cast int(binary.flags)) * 64 + cast int(binary.operator),
+                    binary.left, binary.right, binary.left.type)
+            when compare: Operation.INTEGER_COMPARE then
+                EXPRESSION(1, cast int(compare.predicate), compare.left, compare.right, LLVM.Types.i1)
+            when convert: Operation.CONVERT then
+                EXPRESSION(2, cast int(convert.operator), convert.value, convert.value, convert.to)
+            else null
+            esac
+    si
+
+    /// Takes out what is worked out and never used, which would otherwise
+    /// also stand between a comparison and the branch on it.
+    class UNUSED_VALUES is
+        _function: LLVM.FUNCTION
+
+        init(function: LLVM.FUNCTION) is
+            _function = function
+        si
+
+        run() is
+            let uses = MAP[string, int]()
+            let definitions = MAP[string, Operation]()
+            let waiting = LIST[string]()
+            let unused = SET[string]()
+
+            for block in _function.blocks do
+                for instruction in block.instructions do
+                    for value in OPERATION_VALUES.of(instruction.operation) do
+                        if let local: Value.LOCAL = value then
+                            uses[local.name] = (uses[?local.name] ?? 0) + 1
+                        fi
+                    od
+
+                    if let result: Value.LOCAL = instruction.result /\ _is_pure(instruction.operation) then
+                        definitions[result.name] = instruction.operation
+                    fi
+                od
+            od
+
+            for name in definitions.keys do
+                if !uses.contains_key(name) then
+                    waiting.add(name)
+                fi
+            od
+
+            while waiting.count > 0 do
+                let name = waiting[waiting.count - 1]
+
+                waiting.remove_at(waiting.count - 1)
+                unused.add(name)
+
+                for value in OPERATION_VALUES.of(definitions[name]) do
+                    if let local: Value.LOCAL = value then
+                        uses[local.name] = uses[local.name] - 1
+
+                        if uses[local.name] == 0 /\ definitions.contains_key(local.name) then
+                            waiting.add(local.name)
+                        fi
+                    fi
+                od
+            od
+
+            if unused.count == 0 then
+                return
+            fi
+
+            let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+
+            for block in _function.blocks do
+                let output = LIST[LLVM.INSTRUCTION]()
+
+                for instruction in block.instructions do
+                    if let result: Value.LOCAL = instruction.result /\ unused.contains(result.name) then
+                        continue
+                    fi
+
+                    output.add(instruction)
+                od
+
+                blocks.add((block.name, output))
+            od
+
+            BLOCK_LIST.replace(_function, blocks)
+        si
+
+        // Whether an operation only gives its result.
+        _is_pure(operation: Operation) -> bool =>
+            case operation
+            when _: Operation.BINARY then true
+            when _: Operation.INTEGER_COMPARE then true
+            when _: Operation.FLOAT_COMPARE then true
+            when _: Operation.CONVERT then true
+            when _: Operation.GET_ELEMENT_POINTER then true
+            when _: Operation.SELECT then true
+            when _: Operation.EXTRACT_VALUE then true
+            when _: Operation.INSERT_VALUE then true
+            else false
+            esac
+    si
+
+    // An operation without its result. The kind tells apart operators with
+    // the same number.
+    class EXPRESSION(kind: int, operator: int, left: Value, right: Value, type: LLVM.Type): Ghul.Equatable[EXPRESSION] is
+        =~(other: EXPRESSION) -> bool =>
+            kind == other.kind /\
+            operator == other.operator /\
+            left =~ other.left /\
+            right =~ other.right /\
+            type =~ other.type
+
+        get_hash_code() -> int =>
+            ((kind * 31 + operator) * 31 + left.get_hash_code()) * 31 + right.get_hash_code()
+    si
+
+    /// Works out operations on constants, and those that give back a value
+    /// there already is.
+    class CONSTANT_FOLDER is
+        // The operation behind each value.
+        _definitions: MAP[string, Operation]
+
+        init(function: LLVM.FUNCTION) is
+            _definitions = MAP[string, Operation]()
+
+            for block in function.blocks do
+                for instruction in block.instructions do
+                    if let result: Value.LOCAL = instruction.result then
+                        _definitions[result.name] = instruction.operation
+                    fi
+                od
+            od
+        si
+
+        /// The operation whose result a value is, or absent.
+        definition_of(value: Value) -> Operation? =>
+            if let local: Value.LOCAL = value then _definitions[?local.name] else null fi
+
+        /// Whether an operation is one `fold` may know the value of.
+        can_fold(operation: Operation) -> bool static =>
+            case operation
+            when _: Operation.BINARY then true
+            when _: Operation.INTEGER_COMPARE then true
+            when _: Operation.CONVERT then true
+            else false
+            esac
+
+        /// The value an integer operation gives, if it is constant or is one
+        /// of the values it is worked out from. Otherwise absent.
+        fold(operation: Operation) -> Value? =>
+            case operation
+            when binary: Operation.BINARY then _binary(binary)
+            when compare: Operation.INTEGER_COMPARE then _compare(compare)
+            when convert: Operation.CONVERT then _convert(convert)
+            else null
+            esac
+
+        /// A simpler operation with the same effect, or the operation itself.
+        rewrite(operation: Operation) -> Operation is
+            if let branch: Operation.CONDITIONAL_BRANCH = operation, condition: Value.INTEGER = branch.condition then
+                return Operation.BRANCH(if condition.value == bigint.zero then branch.if_false else branch.if_true fi)
+            fi
+
+            // A bool widened and then compared with zero is only negated.
+            if
+                let compare: Operation.INTEGER_COMPARE = operation,
+                    zero = _constant(compare.right) /\ zero == 0L /\ compare.predicate == LLVM.IntegerPredicate.EQ,
+                    narrow = _widened_bool(compare.left)
+            then
+                return Operation.BINARY(
+                    compare.result, LLVM.BinaryOperator.XOR, LLVM.IntegerFlags.NONE, LLVM.FastMath.NONE,
+                    narrow, LLVM.Values.boolean(true))
+            fi
+
+            return operation
+        si
+
+        _binary(binary: Operation.BINARY) -> Value? is
+            if let type: LLVM.Type.INTEGER = binary.left.type, b = _constant(binary.right) then
+                if let a = _constant(binary.left) then
+                    let result: long? =
+                        case binary.operator
+                        when LLVM.BinaryOperator.ADD then a + b
+                        when LLVM.BinaryOperator.SUB then a - b
+                        when LLVM.BinaryOperator.MUL then a * b
+                        when LLVM.BinaryOperator.AND then a & b
+                        when LLVM.BinaryOperator.OR then a | b
+                        when LLVM.BinaryOperator.XOR then a ^ b
+                        else null
+                        esac
+
+                    return if let r = result then _integer(type, r) else null fi
+                fi
+
+                if b == 0L then
+                    return
+                        case binary.operator
+                        when
+                            LLVM.BinaryOperator.ADD, LLVM.BinaryOperator.SUB, LLVM.BinaryOperator.OR,
+                            LLVM.BinaryOperator.XOR, LLVM.BinaryOperator.SHL, LLVM.BinaryOperator.LSHR,
+                            LLVM.BinaryOperator.ASHR
+                        then binary.left
+                        when LLVM.BinaryOperator.AND, LLVM.BinaryOperator.MUL then binary.right
+                        else null
+                        esac
+                fi
+
+                if b == -1L /\ binary.operator == LLVM.BinaryOperator.AND then
+                    return binary.left
+                fi
+
+                // Negating a bool twice.
+                if
+                    let inner: Operation.BINARY = definition_of(binary.left) /\
+                            type.width == 1 /\
+                            binary.operator == LLVM.BinaryOperator.XOR /\
+                            inner.operator == LLVM.BinaryOperator.XOR,
+                        negated = _constant(inner.right) /\ negated != 0L
+                then
+                    return inner.left
+                fi
+            fi
+
+            return null
+        si
+
+        _compare(compare: Operation.INTEGER_COMPARE) -> Value? is
+            if let b = _constant(compare.right) then
+                if let a = _constant(compare.left) then
+                    let result: bool? =
+                        case compare.predicate
+                        when LLVM.IntegerPredicate.EQ then a == b
+                        when LLVM.IntegerPredicate.NE then a != b
+                        when LLVM.IntegerPredicate.SGT then a > b
+                        when LLVM.IntegerPredicate.SGE then a >= b
+                        when LLVM.IntegerPredicate.SLT then a < b
+                        when LLVM.IntegerPredicate.SLE then a <= b
+                        else null
+                        esac
+
+                    return if let r = result then LLVM.Values.boolean(r) else null fi
+                fi
+
+                if b == 0L /\ compare.predicate == LLVM.IntegerPredicate.NE then
+                    return _widened_bool(compare.left)
+                fi
+            fi
+
+            return null
+        si
+
+        _convert(convert: Operation.CONVERT) -> Value? is
+            if let to: LLVM.Type.INTEGER = convert.to then
+                if let from: LLVM.Type.INTEGER = convert.value.type, number = _constant(convert.value) /\ to.width <= 64 then
+                    return
+                        case convert.operator
+                        when LLVM.Conversion.TRUNCATE, LLVM.Conversion.SIGN_EXTEND then _integer(to, number)
+                        when LLVM.Conversion.ZERO_EXTEND then
+                            _integer(to, if from.width == 64 then number else number & ((1L << from.width) - 1L) fi)
+                        else null
+                        esac
+                fi
+
+                if
+                    let widened: Operation.CONVERT = definition_of(convert.value) /\
+                        convert.operator == LLVM.Conversion.TRUNCATE /\
+                        widened.value.type =~ convert.to /\
+                        (widened.operator == LLVM.Conversion.ZERO_EXTEND \/ widened.operator == LLVM.Conversion.SIGN_EXTEND)
+                then
+                    return widened.value
+                fi
+            fi
+
+            return null
+        si
+
+        // The `i1` a value is, or was widened from without its sign, or
+        // absent.
+        _widened_bool(value: Value) -> Value? =>
+            if value.type =~ LLVM.Types.i1 then
+                value
+            elif
+                let widened: Operation.CONVERT = definition_of(value) /\
+                    widened.operator == LLVM.Conversion.ZERO_EXTEND /\
+                    widened.value.type =~ LLVM.Types.i1
+            then
+                widened.value
+            else
+                null
+            fi
+
+        _integer(type: LLVM.Type.INTEGER, number: long) -> Value =>
+            LLVM.Values.integer(type, bigint(_signed(bigint(number), type.width)))
+
+        // An integer constant of up to 64 bits, read as signed, or absent.
+        _constant(value: Value) -> long? =>
+            if let integer: Value.INTEGER = value, type: LLVM.Type.INTEGER = integer.type /\ type.width <= 64 then
+                _signed(integer.value, type.width)
+            else
+                null
+            fi
+
+        // A constant as the signed number of `width` bits with the same
+        // lowest bits.
+        _signed(value: bigint, width: int) -> long is
+            let modulus = bigint.one << width
+            let reduced mut = value % modulus
+
+            if reduced < bigint.zero then
+                reduced = reduced + modulus
+            fi
+
+            return long(if reduced >= modulus >> 1 then reduced - modulus else reduced fi)
+        si
+    si
+
+    /// Gives a function a new body.
+    class BLOCK_LIST is
+        /// Replaces the function's blocks, leaving everything else about it
+        /// as it was. Blocks nothing leads to are left out.
+        replace(function: LLVM.FUNCTION, blocks: LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]) static is
+            let personality = function.personality
+            let attachments = function.attachments |> LIST()
+            let reached = _reached(blocks)
+
+            function.clear_body()
+            function.personality = personality
+
+            for (kind, node) in attachments do
+                function.attach(kind, node)
+            od
+
+            for (name, instructions) in blocks do
+                if reached.contains(name) then
+                    let block = function.add_block(name)
+
+                    for instruction in instructions do
+                        let copy = block.append(instruction.operation, instruction.result)
+
+                        for (kind, node) in instruction.attachments do
+                            copy.attach(kind, node)
+                        od
+                    od
+                fi
+            od
+        si
+
+        _reached(blocks: LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]) -> SET[string] static is
+            let result = SET[string]()
+            let waiting = LIST[int]()
+            let indices = MAP[string, int]()
+
+            for b in 0..blocks.count do
+                indices[blocks[b].name] = b
+            od
+
+            waiting.add(0)
+            result.add(blocks[0].name)
+
+            while waiting.count > 0 do
+                let instructions = blocks[waiting[waiting.count - 1]].instructions
+
+                waiting.remove_at(waiting.count - 1)
+
+                for target in instructions[instructions.count - 1].targets do
+                    if result.add(target) then
+                        waiting.add(indices[target])
+                    fi
+                od
+            od
+
+            return result
+        si
+    si
+si

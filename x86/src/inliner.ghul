@@ -1,0 +1,487 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+
+    use Ghul.Pipes
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    use Argument = (value: Value, attributes: ARRAY[LLVM.Attribute])
+
+    /// Replaces calls to small functions with the functions' own
+    /// instructions, throughout a module.
+    ///
+    /// Each function is finished before any that calls it, so a call can
+    /// bring in what was inlined into its callee. A call back into a function
+    /// that isn't finished, as in a recursive one, is left alone.
+    class INLINER is
+        _module: LLVM.MODULE
+        _states: MAP[string, InlineState]
+
+        // What a call to each finished function would bring in, or -1 where
+        // it can't be inlined.
+        _costs: MAP[string, int]
+
+        init(module: LLVM.MODULE) is
+            _module = module
+            _states = MAP[string, InlineState]()
+            _costs = MAP[string, int]()
+        si
+
+        /// Inlines calls in every function of the module.
+        run() is
+            for function in _module.functions do
+                _finish(function, 0)
+            od
+        si
+
+        _finish(function: LLVM.FUNCTION, depth: int) is
+            if function.is_declaration \/ _states.contains_key(function.name) \/ depth > DEEPEST then
+                return
+            fi
+
+            _states[function.name] = InlineState.STARTED
+
+            let has_calls mut = false
+
+            for block in function.blocks do
+                for instruction in block.instructions do
+                    if let callee = _callee_of(instruction.operation) then
+                        _finish(callee, depth + 1)
+                        has_calls = has_calls \/ _is_worthwhile(callee)
+                    fi
+                od
+            od
+
+            // An inlined instruction would need the place it was called from
+            // in its debug information.
+            if has_calls /\ function.attachments.count == 0 then
+                BODY_INLINER(function, (operation: Operation) -> LLVM.FUNCTION? is
+                    if let callee = _callee_of(operation) /\ _is_worthwhile(callee) then
+                        return callee
+                    fi
+
+                    return null
+                si).run()
+            fi
+
+            SIMPLIFIER(function).run()
+
+            _costs[function.name] = _cost_of(function)
+            _states[function.name] = InlineState.FINISHED
+        si
+
+        // The function a call goes to, if the module defines it.
+        _callee_of(operation: Operation) -> LLVM.FUNCTION? is
+            let callee: Value? mut = null
+            let count mut = 0
+
+            case operation
+            when call: Operation.CALL then
+                callee = call.callee
+                count = call.arguments.count
+            when invoke: Operation.INVOKE then
+                callee = invoke.callee
+                count = invoke.arguments.count
+            else
+                return null
+            esac
+
+            if let global: Value.GLOBAL = callee, function = _module.function_named(global.name) then
+                if !function.is_declaration /\ function.parameters.count == count then
+                    return function
+                fi
+            fi
+
+            return null
+        si
+
+        _is_worthwhile(callee: LLVM.FUNCTION) -> bool is
+            if (_states[?callee.name] ?? InlineState.STARTED) != InlineState.FINISHED then
+                return false
+            fi
+
+            let cost = _costs[callee.name]
+
+            return cost >= 0 /\ cost <= (if _has(callee, "alwaysinline") then MOST_COST_IF_ASKED else MOST_COST fi)
+        si
+
+        _has(function: LLVM.FUNCTION, attribute: string) -> bool =>
+            function.attributes |> any(a => if let flag: LLVM.Attribute.FLAG = a then flag.name =~ attribute else false fi)
+
+        // Roughly how many machine instructions a function is, less what
+        // disappears when it is inlined. Code that ends by throwing counts
+        // for less, since it seldom runs.
+        _cost_of(function: LLVM.FUNCTION) -> int is
+            if
+                function.is_variadic \/
+                function.personality? \/
+                function.attachments.count > 0 \/
+                function.calling_convention != LLVM.CallingConvention.C \/
+                !_is_final(function.linkage) \/
+                _has(function, "noinline") \/
+                function.parameters |> any(p => p.attributes |> any(a => isa LLVM.Attribute.TYPED(a)))
+            then
+                return -1
+            fi
+
+            let result mut = 0
+            let locals = Collections.SET[string]()
+            let seldom = _seldom_run(function)
+
+            for b in 0..function.blocks.count do
+                let instructions = function.blocks[b].instructions
+                let cost mut = 0
+
+                for instruction in instructions do
+                    let own mut = _cost_of(instruction.operation, b == 0)
+
+                    // A local most likely becomes a register.
+                    case instruction.operation
+                    when alloca: Operation.ALLOCA then locals.add(alloca.result)
+                    when load: Operation.LOAD then own = if _is_in(locals, load.pointer) then 0 else 1 fi
+                    when store: Operation.STORE then own = if _is_in(locals, store.pointer) then 0 else 1 fi
+                    else
+                    esac
+
+                    if own < 0 then
+                        return -1
+                    fi
+
+                    cost = cost + own
+                od
+
+                if seldom.contains(function.blocks[b].name) then
+                    cost = cost / 4
+                fi
+
+                result = result + cost
+            od
+
+            return result
+        si
+
+        // The blocks that can only end by throwing.
+        _seldom_run(function: LLVM.FUNCTION) -> Collections.SET[string] is
+            let result = Collections.SET[string]()
+            let is_changed mut = true
+
+            while is_changed do
+                is_changed = false
+
+                for block in function.blocks do
+                    let last = block.last_instruction
+
+                    if
+                        !result.contains(block.name) /\
+                        !isa Operation.RETURN(last.operation) /\
+                        last.targets |> all(t => result.contains(t)) /\
+                        result.add(block.name)
+                    then
+                        is_changed = true
+                    fi
+                od
+            od
+
+            return result
+        si
+
+        _is_in(locals: Collections.SET[string], pointer: Value) -> bool =>
+            if let local: Value.LOCAL = pointer then locals.contains(local.name) else false fi
+
+        _cost_of(operation: Operation, is_entry: bool) -> int =>
+            case operation
+            when alloca: Operation.ALLOCA then if is_entry /\ !alloca.count? then 0 else -1 fi
+            when call: Operation.CALL then if call.tail == LLVM.TailCall.MUST_TAIL then -1 else 3 + call.arguments.count fi
+            when _: Operation.INVOKE then -1
+            when _: Operation.LANDING_PAD then -1
+            when _: Operation.RESUME then -1
+            when _: Operation.DEBUG_DECLARE then -1
+            when switch: Operation.SWITCH then 2 * switch.cases.count
+            when _: Operation.BRANCH then 0
+            when _: Operation.RETURN then 0
+            when _: Operation.UNREACHABLE then 0
+            else 1
+            esac
+
+        // Whether the definition in this module is the one a call reaches.
+        _is_final(linkage: LLVM.Linkage) -> bool =>
+            case linkage
+            when LLVM.Linkage.EXTERNAL, LLVM.Linkage.INTERNAL, LLVM.Linkage.PRIVATE then true
+            else false
+            esac
+
+        MOST_COST: int static => 50
+        MOST_COST_IF_ASKED: int static => 300
+        DEEPEST: int static => 1000
+    si
+
+    enum InlineState is
+        STARTED,
+        FINISHED
+    si
+
+    // Inlines calls in one function.
+    class BODY_INLINER is
+        _function: LLVM.FUNCTION
+        _choose: (Operation) -> LLVM.FUNCTION?
+
+        // The allocas of inlined functions, which go in the entry block: one
+        // made in a loop would take more of the stack each time around.
+        _allocas: LIST[LLVM.INSTRUCTION]
+        _output: LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]
+        _current: LIST[LLVM.INSTRUCTION]
+
+        _inlined: int
+        _size: int
+
+        init(function: LLVM.FUNCTION, choose: (Operation) -> LLVM.FUNCTION?) is
+            _function = function
+            _choose = choose
+            _allocas = LIST[LLVM.INSTRUCTION]()
+            _output = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+            _current = LIST[LLVM.INSTRUCTION]()
+        si
+
+        run() is
+            for block in _function.blocks do
+                _start(block.name)
+
+                for instruction in block.instructions do
+                    if let callee = _choose(instruction.operation) /\ _size < MOST_SIZE then
+                        _inline(instruction.operation, callee)
+                    else
+                        _current.add(instruction)
+                        _size = _size + 1
+                    fi
+                od
+            od
+
+            _output[0].instructions.insert_range(0, _allocas)
+
+            BLOCK_LIST.replace(_function, _output)
+        si
+
+        _start(name: string) is
+            _current = LIST[LLVM.INSTRUCTION]()
+            _output.add((name, _current))
+        si
+
+        _add(operation: Operation, result: Value?) is
+            _current.add(LLVM.INSTRUCTION(operation, result))
+            _size = _size + 1
+        si
+
+        _inline(call: Operation, callee: LLVM.FUNCTION) is
+            let prefix = "i{_inlined}."
+            let values = MAP[string, Value]()
+            let arguments: ARRAY[Argument] mut
+            let result: string? mut
+            let normal: string? mut = null
+            let unwind: string? mut = null
+
+            _inlined = _inlined + 1
+
+            case call
+            when i: Operation.CALL then
+                arguments = i.arguments
+                result = i.result
+            when i: Operation.INVOKE then
+                arguments = i.arguments
+                result = i.result
+                normal = i.normal
+                unwind = i.unwind
+            else
+                return
+            esac
+
+            for i in 0..arguments.count do
+                values[callee.parameters[i].name] = arguments[i].value
+            od
+
+            // Each return leaves its value here.
+            let answer = LLVM.Values.local(LLVM.Types.pointer, "{prefix}answer")
+            let after = "{prefix}after"
+
+            if !(callee.result =~ LLVM.Type.VOID) then
+                _allocas.add(LLVM.INSTRUCTION(Operation.ALLOCA("{prefix}answer", callee.result, null, 0), answer))
+            fi
+
+            let renamer = RENAMER(prefix, values)
+
+            for b in 0..callee.blocks.count do
+                let block = callee.blocks[b]
+
+                if b == 0 then
+                    if callee.blocks.count > 1 then
+                        _add(Operation.BRANCH("{prefix}{block.name}"), null)
+                        _start("{prefix}{block.name}")
+                    fi
+                else
+                    _start("{prefix}{block.name}")
+                fi
+
+                for instruction in block.instructions do
+                    let operation = renamer.rename(instruction.operation)
+                    let made = if let r = instruction.result then renamer.rename(r) else null fi
+
+                    case operation
+                    when alloca: Operation.ALLOCA then _allocas.add(LLVM.INSTRUCTION(alloca, made))
+                    when return_: Operation.RETURN then
+                        if let value = return_.value then
+                            _add(Operation.STORE(value, answer, 0, false, LLVM.AtomicOrdering.NOT_ATOMIC), null)
+                        fi
+
+                        if callee.blocks.count > 1 then
+                            _add(Operation.BRANCH(after), null)
+                        fi
+                    when inner: Operation.CALL then
+                        if let handler = unwind /\ !_is_intrinsic(inner.callee) then
+                            _call_with_handler(inner, made, handler, "{prefix}{_size}.next")
+                        else
+                            _add(operation, made)
+                        fi
+                    else
+                        _add(operation, made)
+                    esac
+                od
+            od
+
+            if callee.blocks.count > 1 then
+                _start(after)
+            fi
+
+            if let name = result then
+                _add(
+                    Operation.LOAD(name, callee.result, answer, 0, false, LLVM.AtomicOrdering.NOT_ATOMIC),
+                    LLVM.Values.local(callee.result, name))
+            fi
+
+            if let next = normal then
+                _add(Operation.BRANCH(next), null)
+            fi
+        si
+
+        // What a function throws goes to the handler of the call it was
+        // inlined for.
+        _call_with_handler(call: Operation.CALL, result: Value?, handler: string, next: string) is
+            _add(
+                Operation.INVOKE(
+                    call.result, call.calling_convention, call.function_type, call.callee, call.arguments,
+                    call.result_attributes, call.attributes, next, handler),
+                result)
+
+            _start(next)
+        si
+
+        _is_intrinsic(callee: Value) -> bool =>
+            if let global: Value.GLOBAL = callee then global.name.starts_with("llvm.") else false fi
+
+        MOST_SIZE: int static => 4000
+    si
+
+    // Copies operations with the names in them changed: each value and block
+    // of a function gets a prefix, and each parameter becomes an argument.
+    // With no prefix the replacements are the function's own values, so they
+    // may be replaced in turn.
+    class RENAMER is
+        _prefix: string
+        _values: MAP[string, Value]
+
+        init(prefix: string, values: MAP[string, Value]) is
+            _prefix = prefix
+            _values = values
+        si
+
+        rename(value: Value) -> Value =>
+            case value
+            when local: Value.LOCAL then
+                if let replacement = _values[?local.name] then
+                    if _prefix =~ "" then rename(replacement) else replacement fi
+                else
+                    LLVM.Values.local(local.type, _name(local.name))
+                fi
+            when aggregate: Value.AGGREGATE then
+                Value.AGGREGATE(aggregate.elements |> map(e => rename(e)) |> ARRAY(), aggregate.type)
+            else value
+            esac
+
+        _name(name: string) -> string => "{_prefix}{name}"
+
+        _optional(name: string?) -> string? => if let n = name then _name(n) else null fi
+
+        _arguments(arguments: ARRAY[Argument]) -> ARRAY[Argument] is
+            let result = LIST[Argument]()
+
+            for (value, attributes) in arguments do
+                result.add((rename(value), attributes))
+            od
+
+            return result.to_array()
+        si
+
+        rename(operation: Operation) -> Operation is
+            case operation
+            when i: Operation.ALLOCA then return Operation.ALLOCA(_name(i.result), i.type, i.count, i.alignment)
+            when i: Operation.LOAD then
+                return Operation.LOAD(_name(i.result), i.type, rename(i.pointer), i.alignment, i.is_volatile, i.ordering)
+            when i: Operation.STORE then
+                return Operation.STORE(rename(i.value), rename(i.pointer), i.alignment, i.is_volatile, i.ordering)
+            when i: Operation.COMPARE_EXCHANGE then
+                return Operation.COMPARE_EXCHANGE(
+                    _name(i.result), rename(i.pointer), rename(i.expected), rename(i.replacement),
+                    i.success, i.failure, i.is_weak, i.is_volatile, i.alignment)
+            when i: Operation.READ_MODIFY_WRITE then
+                return Operation.READ_MODIFY_WRITE(
+                    _name(i.result), i.operator, rename(i.pointer), rename(i.value), i.ordering, i.is_volatile, i.alignment)
+            when _: Operation.FENCE then return operation
+            when i: Operation.GET_ELEMENT_POINTER then
+                return Operation.GET_ELEMENT_POINTER(
+                    _name(i.result), i.source, rename(i.pointer), i.indices |> map(v => rename(v)) |> ARRAY(), i.in_bounds)
+            when i: Operation.BINARY then
+                return Operation.BINARY(_name(i.result), i.operator, i.flags, i.fast_math, rename(i.left), rename(i.right))
+            when i: Operation.NEGATE then return Operation.NEGATE(_name(i.result), i.fast_math, rename(i.operand))
+            when i: Operation.INTEGER_COMPARE then
+                return Operation.INTEGER_COMPARE(_name(i.result), i.predicate, rename(i.left), rename(i.right))
+            when i: Operation.FLOAT_COMPARE then
+                return Operation.FLOAT_COMPARE(_name(i.result), i.predicate, i.fast_math, rename(i.left), rename(i.right))
+            when i: Operation.CONVERT then
+                return Operation.CONVERT(_name(i.result), i.operator, i.flags, rename(i.value), i.to)
+            when i: Operation.SELECT then
+                return Operation.SELECT(_name(i.result), rename(i.condition), rename(i.if_true), rename(i.if_false))
+            when i: Operation.CALL then
+                return Operation.CALL(
+                    _optional(i.result), i.tail, i.calling_convention, i.function_type, rename(i.callee),
+                    _arguments(i.arguments), i.result_attributes, i.attributes)
+            when i: Operation.EXTRACT_VALUE then
+                return Operation.EXTRACT_VALUE(_name(i.result), rename(i.aggregate), i.indices)
+            when i: Operation.INSERT_VALUE then
+                return Operation.INSERT_VALUE(_name(i.result), rename(i.aggregate), rename(i.element), i.indices)
+            when i: Operation.RETURN then
+                return Operation.RETURN(if let value = i.value then rename(value) else null fi)
+            when i: Operation.BRANCH then return Operation.BRANCH(_name(i.target))
+            when i: Operation.CONDITIONAL_BRANCH then
+                return Operation.CONDITIONAL_BRANCH(rename(i.condition), _name(i.if_true), _name(i.if_false))
+            when i: Operation.SWITCH then
+                let cases = LIST[(value: Value, target: string)]()
+
+                for (value, target) in i.cases do
+                    cases.add((value, _name(target)))
+                od
+
+                return Operation.SWITCH(rename(i.value), _name(i.otherwise), cases.to_array())
+            when _: Operation.UNREACHABLE then return operation
+            when i: Operation.INVOKE then
+                return Operation.INVOKE(
+                    _optional(i.result), i.calling_convention, i.function_type, rename(i.callee),
+                    _arguments(i.arguments), i.result_attributes, i.attributes, _name(i.normal), _name(i.unwind))
+            when i: Operation.LANDING_PAD then
+                return Operation.LANDING_PAD(_name(i.result), i.type, i.is_cleanup, i.catches)
+            when i: Operation.RESUME then return Operation.RESUME(rename(i.value))
+            else
+                throw UnsupportedException("inlining a {operation.get_type()}")
+            esac
+        si
+    si
+si

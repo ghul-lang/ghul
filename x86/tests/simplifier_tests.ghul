@@ -1,0 +1,242 @@
+namespace X86.UnitTests is
+    use X86
+
+    use Ghul.Pipes
+
+    use LLVM.FUNCTION
+    use LLVM.MODULE
+    use LLVM.PARAMETER
+    use LLVM.Types
+    use LLVM.Values
+
+    use Assertions
+
+    class SIMPLIFIER_TESTS is
+        init() is si
+
+        _function(parameters: ARRAY[PARAMETER]) -> FUNCTION =>
+            MODULE().add_function(FUNCTION("f", Types.i32, parameters))
+
+        _i32(name: string) -> PARAMETER => PARAMETER(Types.i32, name)
+
+        // What the function returns, if it is a constant.
+        _constant_result(function: FUNCTION) -> int? is
+            for block in function.blocks do
+                if
+                    let return_: LLVM.Operation.RETURN = block.last_instruction.operation,
+                        value: LLVM.Value.INTEGER = return_.value
+                then
+                    return int(value.value)
+                fi
+            od
+
+            return null
+        si
+
+        _loads(function: FUNCTION) -> int =>
+            function.blocks |> map(b => b.instructions |> count(i => isa LLVM.Operation.LOAD(i.operation))) |> sum()
+
+        @test()
+        run__of_a_local_stored_to_once__uses_what_was_stored() is
+            let function = _function([_i32("a")])
+            let entry = function.add_block("entry")
+            let after = function.add_block("after")
+            let local = entry.alloca(Types.i32, 4)
+
+            entry.store(function.parameter(0), local, 4)
+            entry.branch(after)
+            after.return_value(after.load(Types.i32, local, 4))
+
+            SIMPLIFIER(function).run()
+
+            are_equal(0, _loads(function))
+        si
+
+        @test()
+        run__of_a_local_read_before_its_only_store__still_reads_it() is
+            let function = _function([_i32("a")])
+            let entry = function.add_block("entry")
+            let loop = function.add_block("loop")
+            let end = function.add_block("end")
+            let local = entry.alloca(Types.i32, 4)
+
+            entry.branch(loop)
+
+            // The second time around, this reads what the first stored.
+            let read = loop.load(Types.i32, local, 4)
+
+            loop.store(function.parameter(0), local, 4)
+            loop.branch(loop.compare(LLVM.IntegerPredicate.EQ, read, function.parameter(0)), end, loop)
+            end.return_value(read)
+
+            SIMPLIFIER(function).run()
+
+            are_equal(1, _loads(function))
+        si
+
+        @test()
+        run__of_a_local_whose_address_is_passed_on__still_reads_it() is
+            let module = MODULE()
+            let change = module.add_function(FUNCTION("g", LLVM.Type.VOID, [PARAMETER(Types.pointer, "p")]))
+            let function = module.add_function(FUNCTION("f", Types.i32, [_i32("a")]))
+            let entry = function.add_block("entry")
+            let local = entry.alloca(Types.i32, 4)
+
+            entry.store(function.parameter(0), local, 4)
+            entry.call(change, [local])
+            entry.return_value(entry.load(Types.i32, local, 4))
+
+            SIMPLIFIER(function).run()
+
+            are_equal(1, _loads(function))
+        si
+
+        @test()
+        run__of_arithmetic_on_constants__wraps_at_the_width() is
+            let function = _function([])
+            let entry = function.add_block("entry")
+
+            entry.return_value(
+                entry.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, Values.i32(2147483647), Values.i32(1)))
+
+            SIMPLIFIER(function).run()
+
+            are_equal(int.min_value, _constant_result(function) ?? 0)
+        si
+
+        @test()
+        run__of_a_branch_on_a_constant__drops_the_other_way() is
+            let function = _function([])
+            let entry = function.add_block("entry")
+            let yes = function.add_block("yes")
+            let no = function.add_block("no")
+
+            entry.branch(entry.compare(LLVM.IntegerPredicate.SLT, Values.i32(-1), Values.i32(1)), yes, no)
+            yes.return_value(Values.i32(7))
+            no.return_value(Values.i32(8))
+
+            SIMPLIFIER(function).run()
+
+            are_equal(7, _constant_result(function) ?? 0)
+            are_equal(2, function.blocks.count)
+        si
+
+        _count(function: FUNCTION, is_counted: (LLVM.Operation) -> bool) -> int =>
+            function.blocks |> map(b => b.instructions |> count(i => is_counted(i.operation))) |> sum()
+
+        @test()
+        run__of_a_test_an_earlier_branch_settled__drops_it() is
+            let function = _function([PARAMETER(Types.pointer, "p")])
+            let entry = function.add_block("entry")
+            let null_1 = function.add_block("null_1")
+            let first = function.add_block("first")
+            let null_2 = function.add_block("null_2")
+            let second = function.add_block("second")
+            let pointer = function.parameter(0)
+            let null_ = LLVM.Value.NULL(Types.pointer)
+
+            entry.branch(entry.compare(LLVM.IntegerPredicate.EQ, pointer, null_), null_1, first)
+            null_1.unreachable()
+
+            let value = first.load(Types.i32, pointer, 4)
+
+            first.branch(first.compare(LLVM.IntegerPredicate.EQ, pointer, null_), null_2, second)
+            null_2.unreachable()
+            second.return_value(value)
+
+            SIMPLIFIER(function).run()
+
+            are_equal(1, _count(function, o => isa LLVM.Operation.INTEGER_COMPARE(o)))
+            are_equal(1, _count(function, o => isa LLVM.Operation.UNREACHABLE(o)))
+        si
+
+        @test()
+        run__of_a_field_read_twice__reads_it_once_only_if_it_never_changes() is
+            for is_invariant in [true, false] do
+                let module = MODULE()
+                let function = module.add_function(FUNCTION("f", Types.i32, [PARAMETER(Types.pointer, "p")]))
+                let entry = function.add_block("entry")
+
+                let read = () -> LLVM.Value is
+                    let address =
+                        entry.element_pointer(Types.i8, function.parameter(0), [Values.i32(12)], true)
+
+                    let value = entry.load(Types.i32, address, 4)
+
+                    if is_invariant then
+                        entry.last_instruction.attach("invariant.group", module.empty_metadata())
+                    fi
+
+                    return value
+                si
+
+                let first = read()
+                let second = read()
+
+                entry.return_value(entry.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, first, second))
+
+                SIMPLIFIER(function).run()
+
+                are_equal(if is_invariant then 1 else 2 fi, _loads(function))
+            od
+        si
+
+        @test()
+        run__of_the_same_sum_on_both_sides_of_a_branch__works_out_each() is
+            let function = _function([_i32("a"), _i32("b")])
+            let entry = function.add_block("entry")
+            let yes = function.add_block("yes")
+            let no = function.add_block("no")
+            let a = function.parameter(0)
+            let b = function.parameter(1)
+            let add = (block: LLVM.BLOCK) =>
+                block.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, a, b)
+
+            entry.branch(entry.compare(LLVM.IntegerPredicate.EQ, a, b), yes, no)
+            yes.return_value(add(yes))
+            no.return_value(no.binary(LLVM.BinaryOperator.MUL, LLVM.IntegerFlags.NONE, add(no), add(no)))
+
+            SIMPLIFIER(function).run()
+
+            are_equal(3, _count(function, o => isa LLVM.Operation.BINARY(o)))
+        si
+    si
+
+    class INLINER_TESTS is
+        init() is si
+
+        _calls(function: FUNCTION) -> int =>
+            function.blocks |> map(b => b.instructions |> count(i => isa LLVM.Operation.CALL(i.operation))) |> sum()
+
+        @test()
+        run__of_a_call_to_a_small_function__replaces_it() is
+            let module = MODULE()
+            let callee = module.add_function(FUNCTION("g", Types.i32, [PARAMETER(Types.i32, "a")]))
+            let caller = module.add_function(FUNCTION("f", Types.i32, [PARAMETER(Types.i32, "a")]))
+            let body = callee.add_block("entry")
+            let entry = caller.add_block("entry")
+
+            body.return_value(
+                body.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, callee.parameter(0), Values.i32(1)))
+
+            entry.return_value(entry.call(callee, [caller.parameter(0)])!)
+
+            INLINER(module).run()
+
+            are_equal(0, _calls(caller))
+        si
+
+        @test()
+        run__of_a_recursive_function__leaves_its_call_to_itself() is
+            let module = MODULE()
+            let function = module.add_function(FUNCTION("f", Types.i32, [PARAMETER(Types.i32, "a")]))
+            let entry = function.add_block("entry")
+
+            entry.return_value(entry.call(function, [function.parameter(0)])!)
+
+            INLINER(module).run()
+
+            are_equal(1, _calls(function))
+        si
+    si
+si
