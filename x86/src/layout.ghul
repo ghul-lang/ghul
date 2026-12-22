@@ -1,0 +1,129 @@
+namespace X86 is
+    /// How values of LLVM types are laid out in memory on x86-64 Linux.
+    class LAYOUT is
+        _module: LLVM.MODULE
+
+        /// - module: the module whose named types the types laid out refer to
+        init(module: LLVM.MODULE) is
+            _module = module
+        si
+
+        /// The bytes from one value of `type` to the next in an array.
+        size_of(type: LLVM.Type) -> int =>
+            case type
+            when integer: LLVM.Type.INTEGER then _integer_size(integer.width)
+            when _: LLVM.Type.HALF then 2
+            when _: LLVM.Type.FLOAT then 4
+            when _: LLVM.Type.DOUBLE then 8
+            when _: LLVM.Type.POINTER then 8
+            when array: LLVM.Type.ARRAY then array.count * size_of(array.element)
+            when structure: LLVM.Type.STRUCT then
+                _align(offset_of(structure, structure.fields.count), alignment_of(structure))
+            when named: LLVM.Type.NAMED then size_of(_resolve(named))
+            else throw UnsupportedException("the size of a {type.get_type()}")
+            esac
+
+        /// The alignment of a value of `type` in bytes.
+        alignment_of(type: LLVM.Type) -> int is
+            case type
+            when array: LLVM.Type.ARRAY then
+                return alignment_of(array.element)
+            when structure: LLVM.Type.STRUCT then
+                if structure.packed then
+                    return 1
+                fi
+
+                let largest mut = 1
+
+                for contained in structure.fields do
+                    let alignment = alignment_of(contained)
+
+                    if alignment > largest then
+                        largest = alignment
+                    fi
+                od
+
+                return largest
+            when named: LLVM.Type.NAMED then
+                return alignment_of(_resolve(named))
+            else
+                return size_of(type)
+            esac
+        si
+
+        /// The offset of a struct's field in bytes. The offset of the field
+        /// one past the last is where the last one ends.
+        offset_of(structure: LLVM.Type.STRUCT, index: int) -> int is
+            let offset mut = 0
+
+            for i in 0..index do
+                offset = _field_start(structure, i, offset) + size_of(structure.fields[i])
+            od
+
+            return _field_start(structure, index, offset)
+        si
+
+        /// The scalars a value of `type` is made of, in order, each with its
+        /// offset in bytes. A scalar is made of itself.
+        scalars_of(type: LLVM.Type) -> Collections.List[(type: LLVM.Type, offset: int)] is
+            let result = Collections.LIST[(type: LLVM.Type, offset: int)]()
+
+            _add_scalars(result, type, 0)
+
+            return result
+        si
+
+        _add_scalars(scalars: Collections.LIST[(type: LLVM.Type, offset: int)], type: LLVM.Type, offset: int) is
+            case resolve(type)
+            when structure: LLVM.Type.STRUCT then
+                for i in 0..structure.fields.count do
+                    _add_scalars(scalars, structure.fields[i], offset + offset_of(structure, i))
+                od
+            when array: LLVM.Type.ARRAY then
+                for i in 0..array.count do
+                    _add_scalars(scalars, array.element, offset + i * size_of(array.element))
+                od
+            else
+                scalars.add((type = type, offset = offset))
+            esac
+        si
+
+        /// Reads the type a name stands for, and leaves any other type as it
+        /// is.
+        resolve(type: LLVM.Type) -> LLVM.Type =>
+            if let named: LLVM.Type.NAMED = type then _resolve(named) else type fi
+
+        _resolve(named: LLVM.Type.NAMED) -> LLVM.Type is
+            if let definition = _module.type_named(named.name), body = definition.body then
+                return body
+            fi
+
+            throw UnsupportedException("the opaque type %{named.name}")
+        si
+
+        _field_start(structure: LLVM.Type.STRUCT, index: int, offset: int) -> int =>
+            if structure.packed \/ index >= structure.fields.count then
+                offset
+            else
+                _align(offset, alignment_of(structure.fields[index]))
+            fi
+
+        _integer_size(width: int) -> int =>
+            if width <= 8 then 1
+            elif width <= 16 then 2
+            elif width <= 32 then 4
+            elif width <= 64 then 8
+            else throw UnsupportedException("i{width}")
+            fi
+
+        _align(offset: int, alignment: int) -> int => (offset + alignment - 1) / alignment * alignment
+    si
+
+    /// Thrown for a function that uses something the code generator doesn't
+    /// handle yet. The message names it.
+    class UnsupportedException: Ghul.Exception is
+        init(message: string) is
+            super.init(message)
+        si
+    si
+si

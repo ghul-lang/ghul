@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# llvm-library-tests.sh - build the WebAssembly and LLVM libraries' unit
-# tests on the ghul-testing runner for llvm, and run them.
+# llvm-library-tests.sh - build the WebAssembly, LLVM and x86-64
+# libraries' unit tests on the ghul-testing runner for llvm, and run them.
 #
 # Usage: build/llvm-library-tests.sh <work> <ghul-testing> <compiler command...>
 #
@@ -11,7 +11,7 @@
 # ghul-testing's sources, into <work>/<library>-tests/<library>-tests, which
 # runs every test. The compiler links with the ghul-llvm on the PATH or in
 # GHUL_LLVM. Arguments for the runner go in UNIT_TEST_ARGUMENTS. Exits nonzero
-# if either library's tests fail to build or a test fails.
+# if any library's tests fail to build or a test fails.
 set -euo pipefail
 
 if [ $# -lt 3 ]; then
@@ -26,7 +26,7 @@ shift 2
 
 status=0
 
-for library in wasm llvm; do
+for library in wasm llvm x86; do
     directory=$work/$library-tests
     mkdir -p "$directory"
 
@@ -38,6 +38,8 @@ for library in wasm llvm; do
     } > "$directory/libraries.rsp"
 
     {
+        # The x86-64 library reads modules made with the LLVM one.
+        [ "$library" != x86 ] || find "$root/llvm/src" -name '*.ghul' -not -path '*/bin/*' -not -path '*/obj/*' | sort
         find "$root/$library/src" -name '*.ghul' -not -path '*/bin/*' -not -path '*/obj/*' | sort
         find "$root/$library/tests" -maxdepth 1 -name '*.ghul' | sort
     } > "$directory/sources.rsp"

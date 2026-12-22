@@ -26,7 +26,7 @@ mkdir -p "$output"
     find "$runtime/ghul-core/src" "$runtime/ghul-runtime/src" -name '*.ghul' | sort
 } > "$output/libraries.rsp"
 
-for directory in src wasm/src llvm/src analysis-protocol/src; do
+for directory in src wasm/src llvm/src x86/src analysis-protocol/src; do
     find "$root/$directory" -name '*.ghul' -not -path '*/bin/*' -not -path '*/obj/*'
 done | sort > "$output/sources.rsp"
 

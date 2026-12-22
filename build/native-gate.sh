@@ -32,7 +32,7 @@
 #      of CI's wasm bootstrap (build/wasm-bootstrap.sh --pass-1): source
 #      only that target compiles fails here rather than in CI
 #   6. the unit tests, on the ghul-testing runner
-#   7. the WebAssembly and LLVM libraries' unit tests, on the ghul-testing
+#   7. the WebAssembly, LLVM and x86-64 libraries' unit tests, on the ghul-testing
 #      runner
 #   8. the analysis tests, their client built for llvm, against the compiler
 #      tested as the analyser, reading the runtime from its sources

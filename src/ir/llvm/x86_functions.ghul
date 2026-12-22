@@ -1,0 +1,76 @@
+namespace IR.LLVMTarget is
+    use Collections.LIST
+    use Collections.SET
+
+    use IO.File
+
+    use LLVM.FUNCTION
+    use LLVM.MODULE
+
+    /// Compiles the functions of a module that the x86-64 code generator
+    /// handles, leaving LLVM the rest.
+    class X86_FUNCTIONS is
+        /// Writes an object holding every function of `module` the code
+        /// generator can compile, and turns each into a declaration in the
+        /// module. What the object refers to is given external linkage, so
+        /// the linker can join the two. A line for each function left to
+        /// LLVM, saying why, goes in `log_path`.
+        ///
+        /// - module: the module, whose declarations must all resolve within the executable
+        /// - path: the object to write
+        /// - log_path: the list of functions left to LLVM
+        /// - is_alternate: whether to leave LLVM every second function whether or not it can be compiled
+        compile(module: MODULE, path: string, log_path: string, is_alternate: bool) static is
+            let object = X86.ELF_OBJECT()
+            let generator = X86.CODE_GENERATOR(module, object)
+            let compiled = LIST[FUNCTION]()
+            let log = LIST[string]()
+            let is_skipped mut = false
+
+            for function in module.functions do
+                if function.is_declaration then
+                    continue
+                fi
+
+                is_skipped = !is_skipped
+
+                if is_alternate /\ is_skipped then
+                    log.add("{function.name}: skipped")
+                    continue
+                fi
+
+                let linkage = function.linkage
+
+                // Set first, since it decides how the object declares the
+                // symbol.
+                function.linkage = LLVM.Linkage.EXTERNAL
+
+                try
+                    generator.compile(function)
+                    compiled.add(function)
+                catch unsupported: X86.UnsupportedException
+                    function.linkage = linkage
+                    log.add("{function.name}: {unsupported.message}")
+                yrt
+            od
+
+            for function in compiled do
+                function.clear_body()
+                function.dso_local = true
+            od
+
+            for name in object.undefined do
+                if let function = module.function_named(name) then
+                    function.linkage = LLVM.Linkage.EXTERNAL
+                elif let global = module.global_named(name) then
+                    global.linkage = LLVM.Linkage.EXTERNAL
+                fi
+            od
+
+            File.write_all_bytes(path, object.to_array())
+
+            log.insert(0, "compiled {compiled.count} of {compiled.count + log.count} functions, {object.text_size} bytes")
+            File.write_all_text(log_path, "{string.join("\n", log)}\n")
+        si
+    si
+si
