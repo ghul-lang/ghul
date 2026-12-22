@@ -35,9 +35,22 @@ namespace X86 is
 
                 _assembler.bind(_labels[block.name])
 
-                for instruction in block.instructions do
+                for n in 0..block.instructions.count do
+                    let instruction = block.instructions[n]
+
                     if let jump: Instruction.JUMP = instruction /\ jump.target =~ next then
                         continue
+                    fi
+
+                    // A jump over a jump is one jump on the opposite
+                    // condition, whose number differs in the lowest bit.
+                    if
+                        let branch: Instruction.JUMP_IF = instruction,
+                            jump: Instruction.JUMP = block.instructions[n + 1] /\
+                        branch.target =~ next
+                    then
+                        _emit(Instruction.JUMP_IF(cast Condition(cast int(branch.condition) ^ 1), jump.target))
+                        break
                     fi
 
                     _emit(instruction)
@@ -54,17 +67,23 @@ namespace X86 is
         _lay_out_frame() -> int is
             let depth mut = 0
 
+            depth = _function.saved.count * 8
+
             for (size, alignment) in _function.slots do
                 depth = _align(depth + size, alignment)
                 _offsets.add(-depth)
             od
 
-            return _align(depth + _function.outgoing, 16)
+            return _align(depth + _function.outgoing, 16) - _function.saved.count * 8
         si
 
         _prologue(size: int) is
             _assembler.push(Register.RBP)
             _assembler.move(Register.RBP, Register.RSP)
+
+            for register in _function.saved do
+                _assembler.push(_real(register))
+            od
 
             // Each page is touched in order, so running out of stack faults
             // in the guard page rather than somewhere past it.
@@ -113,6 +132,12 @@ namespace X86 is
             when i: Instruction.POP_X87 then
                 let (base, displacement) = _locate(i.address)
                 _assembler.pop_x87(i.wide, base, displacement)
+            when i: Instruction.NOTHING then
+            when i: Instruction.ARITHMETIC_CONSTANT then
+                _assembler.arithmetic(i.operator, i.wide, _real(i.value), i.number)
+            when i: Instruction.COMPARE_CONSTANT then
+                _assembler.arithmetic(Arithmetic.CMP, i.wide, _real(i.left), i.number)
+            when i: Instruction.SHIFT_CONSTANT then _assembler.shift(i.operator, i.wide, _real(i.value), i.count)
             when i: Instruction.CONSTANT then _assembler.move(_real(i.to), i.number)
             when i: Instruction.SYMBOL then _assembler.load_address(_real(i.to), i.name)
             when i: Instruction.ADDRESS then
@@ -169,6 +194,10 @@ namespace X86 is
             when i: Instruction.JUMP_IF then _assembler.jump_if(i.condition, _labels[i.target])
             when i: Instruction.JUMP then _assembler.jump(_labels[i.target])
             when i: Instruction.RETURN then
+                for n in 0.._function.saved.count do
+                    _assembler.load(8, _real(_function.saved[n]), Register.RBP, -8 * (n + 1))
+                od
+
                 _assembler.leave()
                 _assembler.return_()
             esac

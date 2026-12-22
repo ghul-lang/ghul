@@ -1,0 +1,264 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.VECTOR
+
+    /// A set of registers, by number.
+    class REGISTER_SET is
+        _words: VECTOR[long]
+
+        /// - size: one more than the greatest number it can hold
+        init(size: int) is
+            _words = repeat_zero((size + 63) / 64)
+        si
+
+        /// Whether the set holds a register.
+        [register: int] -> bool => ((_words[register >> 6] >> (register & 63)) & 1L) != 0L
+
+        /// The members below `Registers.FIRST_VIRTUAL`, a bit for each.
+        real: long => _words[0]
+
+        /// Adds a register.
+        add(register: int) is
+            let word = register >> 6
+
+            _words[word] = _words[word] | (1L << (register & 63))
+        si
+
+        /// Takes out a register, if it is there.
+        remove(register: int) is
+            let word = register >> 6
+
+            _words[word] = _words[word] & \(1L << (register & 63))
+        si
+
+        /// Makes this set equal to another of the same size.
+        assign(other: REGISTER_SET) is
+            for i in 0.._words.count do
+                _words[i] = other._words[i]
+            od
+        si
+
+        /// Adds every member of another set of the same size, and tells
+        /// whether any was new.
+        add_all(other: REGISTER_SET) -> bool is
+            let is_changed mut = false
+
+            for i in 0.._words.count do
+                let before = _words[i]
+                let after = before | other._words[i]
+
+                if after != before then
+                    _words[i] = after
+                    is_changed = true
+                fi
+            od
+
+            return is_changed
+        si
+
+        /// Adds the members of `added` that aren't in `except`, and tells
+        /// whether any was new.
+        add_all(added: REGISTER_SET, except: REGISTER_SET) -> bool is
+            let is_changed mut = false
+
+            for i in 0.._words.count do
+                let before = _words[i]
+                let after = before | (added._words[i] & \except._words[i])
+
+                if after != before then
+                    _words[i] = after
+                    is_changed = true
+                fi
+            od
+
+            return is_changed
+        si
+
+        /// Adds each virtual register in the set to `to`.
+        copy_virtual(to: LIST[int]) is
+            for i in 1.._words.count do
+                let rest mut = _words[i]
+
+                while rest != 0L do
+                    to.add((i << 6) + Bits.lowest(rest))
+                    rest = rest & (rest - 1L)
+                od
+            od
+        si
+
+        repeat_zero(count: int) -> VECTOR[long] static => Ghul.Pipes.repeat(0L) |> VECTOR(count)
+    si
+
+    /// Operations on the bits of a number.
+    class Bits is
+        /// The index of the lowest set bit of a number that isn't zero.
+        lowest(value: long) -> int static is
+            let result mut = 0
+            let rest mut = value
+
+            if (rest & 0xFFFF_FFFFL) == 0L then
+                result = 32
+                rest = rest >> 32
+            fi
+
+            if (rest & 0xFFFFL) == 0L then
+                result = result + 16
+                rest = rest >> 16
+            fi
+
+            if (rest & 0xFFL) == 0L then
+                result = result + 8
+                rest = rest >> 8
+            fi
+
+            while (rest & 1L) == 0L do
+                result = result + 1
+                rest = rest >> 1
+            od
+
+            return result
+        si
+
+        /// The number of set bits.
+        count(value: long) -> int static is
+            let result mut = 0
+            let rest mut = value
+
+            while rest != 0L do
+                result = result + 1
+                rest = rest & (rest - 1L)
+            od
+
+            return result
+        si
+    si
+
+    /// Part of a block that control leaves only at its end.
+    class SEGMENT is
+        /// The index of the block it is part of.
+        block: int
+
+        /// Its first instruction, and one after its last.
+        start: int
+        end: int
+
+        /// The segments control can go to from its end.
+        next: LIST[SEGMENT]
+
+        /// The registers whose values are used after it starts, before
+        /// anything writes them.
+        live_in: REGISTER_SET public
+
+        // The registers it writes.
+        written: REGISTER_SET public
+
+        init(block: int, start: int, end: int, size: int) is
+            self.block = block
+            self.start = start
+            self.end = end
+            next = LIST[SEGMENT]()
+            live_in = REGISTER_SET(size)
+            written = REGISTER_SET(size)
+        si
+    si
+
+    /// Finds which registers hold a value that is still needed at each point
+    /// in a function.
+    class LIVENESS is
+        /// The function's segments, in order.
+        segments: LIST[SEGMENT]
+
+        _size: int
+
+        init(function: MACHINE_FUNCTION) is
+            segments = LIST[SEGMENT]()
+            _size = function.register_count
+
+            _divide(function)
+            _solve(function)
+        si
+
+        /// The registers needed after a segment ends.
+        live_out(segment: SEGMENT) -> REGISTER_SET is
+            let result = REGISTER_SET(_size)
+
+            for next in segment.next do
+                result.add_all(next.live_in)
+            od
+
+            return result
+        si
+
+        _divide(function: MACHINE_FUNCTION) is
+            let first = MAP[string, SEGMENT]()
+
+            for b in 0..function.blocks.count do
+                let block = function.blocks[b]
+                let start mut = 0
+
+                for i in 0..block.instructions.count do
+                    let is_last = i + 1 == block.instructions.count
+
+                    if is_last \/ Operands.target(block.instructions[i])? then
+                        let segment = SEGMENT(b, start, i + 1, _size)
+
+                        if start == 0 then
+                            first[block.name] = segment
+                        fi
+
+                        segments.add(segment)
+                        start = i + 1
+                    fi
+                od
+            od
+
+            for s in 0..segments.count do
+                let segment = segments[s]
+                let last = function.blocks[segment.block].instructions[segment.end - 1]
+
+                if let target = Operands.target(last) then
+                    segment.next.add(first[target])
+                fi
+
+                if !Operands.is_end(last) then
+                    segment.next.add(segments[s + 1])
+                fi
+            od
+        si
+
+        _solve(function: MACHINE_FUNCTION) is
+            for segment in segments do
+                let instructions = function.blocks[segment.block].instructions
+
+                for i in segment.start..segment.end do
+                    for register in Operands.reads(instructions[i]) do
+                        if !segment.written[register] then
+                            segment.live_in.add(register)
+                        fi
+                    od
+
+                    for register in Operands.writes(instructions[i]) do
+                        segment.written.add(register)
+                    od
+                od
+            od
+
+            let is_changed mut = true
+
+            while is_changed do
+                is_changed = false
+
+                for back in 1::segments.count do
+                    let segment = segments[segments.count - back]
+
+                    for next in segment.next do
+                        if segment.live_in.add_all(next.live_in, segment.written) then
+                            is_changed = true
+                        fi
+                    od
+                od
+            od
+        si
+    si
+si
