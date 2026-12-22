@@ -11,14 +11,25 @@ It is experimental, and nothing uses it unless `--x86-codegen` is given.
 - `assembler.ghul` - `ASSEMBLER`, a method per instruction, with labels and
   references the linker fills in.
 - `layout.ghul` - `LAYOUT`, sizes, alignments and field offsets.
-- `code_generator.ghul` - `CODE_GENERATOR`, one function at a time.
+- `machine_instruction.ghul`, `machine_function.ghul` - the machine IR:
+  instructions, blocks and the parts of the stack frame.
+- `instruction_selector.ghul` - `INSTRUCTION_SELECTOR`, an LLVM function to
+  machine instructions over virtual registers.
+- `spill_allocator.ghul` - `SPILL_ALLOCATOR`, virtual registers to real ones.
+- `emitter.ghul` - `EMITTER`, the prologue, the frame and the encoding.
+- `code_generator.ghul` - `CODE_GENERATOR`, which runs those for a function.
 - `elf_object.ghul` - `ELF_OBJECT`, the object file and its unwind tables.
 
 ## How code is generated
 
-There is no register allocation. Every value has 8 bytes of the stack frame;
-an instruction loads its operands into rax, rcx and rdx and stores its result.
-A slot keeps an integer narrower than 64 bits with the bits above it clear.
+Each LLVM value becomes a virtual register, and an integer narrower than 64
+bits is kept with the bits above it clear. `Operands` lists the registers each
+machine instruction reads and writes, those it uses implicitly included, so an
+allocator needs to know nothing else about instructions.
+
+`SPILL_ALLOCATOR` gives every virtual register 8 bytes of the stack frame,
+loads operands into r10 and r11 before each instruction and stores the result
+after it.
 
 Pointers are therefore always on the stack across a call, where the
 conservative collector finds them. Every function keeps a frame pointer, so one

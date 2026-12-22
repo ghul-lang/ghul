@@ -1,0 +1,102 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+
+    /// Allocates registers by giving every virtual register a place in the
+    /// stack frame, loaded before each instruction that reads it and stored
+    /// after each that writes it.
+    ///
+    /// The code is slow and the allocator has little to get wrong, so a
+    /// failure that stays with it in use is somewhere else.
+    class SPILL_ALLOCATOR is
+        _function: MACHINE_FUNCTION
+        _slots: MAP[int, int]
+        _output: LIST[Instruction]
+
+        // Nothing selects these, and they hold no arguments, so they are
+        // free around every instruction.
+        _scratch: ARRAY[int]
+
+        init(function: MACHINE_FUNCTION) is
+            _function = function
+            _slots = MAP[int, int]()
+            _output = LIST[Instruction]()
+            _scratch = [Registers.number(Register.R10), Registers.number(Register.R11)]
+        si
+
+        /// Rewrites the function to use only real registers.
+        allocate() is
+            for block in _function.blocks do
+                _output = LIST[Instruction]()
+
+                for instruction in block.instructions do
+                    _rewrite(instruction)
+                od
+
+                block.instructions = _output
+            od
+        si
+
+        _rewrite(instruction: Instruction) is
+            // A copy to or from a real register is a load or a store.
+            if let move: Instruction.MOVE = instruction then
+                if Registers.is_virtual(move.from) /\ !Registers.is_virtual(move.to) then
+                    _output.add(Instruction.LOAD(8, move.to, _place_of(move.from)))
+                    return
+                elif Registers.is_virtual(move.to) /\ !Registers.is_virtual(move.from) then
+                    _output.add(Instruction.STORE(8, _place_of(move.to), move.from))
+                    return
+                fi
+            fi
+
+            let assigned = MAP[int, int]()
+
+            for register in Operands.reads(instruction) do
+                if Registers.is_virtual(register) /\ !assigned.contains_key(register) then
+                    _output.add(Instruction.LOAD(8, _assign(assigned, register), _place_of(register)))
+                fi
+            od
+
+            let written = LIST[int]()
+
+            for register in Operands.writes(instruction) do
+                if Registers.is_virtual(register) then
+                    if !assigned.contains_key(register) then
+                        // Every operand is read before the result is
+                        // written, so the result can take one's register.
+                        assigned[register] = _scratch[0]
+                    fi
+
+                    written.add(register)
+                fi
+            od
+
+            _output.add(Operands.rename(instruction, r => if Registers.is_virtual(r) then assigned[r] else r fi))
+
+            for register in written do
+                _output.add(Instruction.STORE(8, _place_of(register), assigned[register]))
+            od
+        si
+
+        _assign(assigned: MAP[int, int], register: int) -> int is
+            assert assigned.count < _scratch.count else "an instruction reads more virtual registers than there are to load them into"
+
+            let scratch = _scratch[assigned.count]
+
+            assigned[register] = scratch
+
+            return scratch
+        si
+
+        _place_of(register: int) -> Address is
+            let slot: int mut
+
+            if !_slots.try_get_value(register, slot ref) then
+                slot = _function.new_slot(8, 8)
+                _slots[register] = slot
+            fi
+
+            return Address.FRAME(slot, 0)
+        si
+    si
+si

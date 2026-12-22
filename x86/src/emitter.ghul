@@ -1,0 +1,141 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+
+    /// Encodes a function whose registers have been allocated.
+    ///
+    /// The frame is addressed from rbp, with the arguments of calls that
+    /// don't fit in registers at its lowest address.
+    class EMITTER is
+        _function: MACHINE_FUNCTION
+        _assembler: ASSEMBLER
+        _labels: MAP[string, int]
+
+        // Where each part of the frame is, as a distance from rbp.
+        _offsets: LIST[int]
+
+        init(function: MACHINE_FUNCTION) is
+            _function = function
+            _assembler = ASSEMBLER()
+            _labels = MAP[string, int]()
+            _offsets = LIST[int]()
+        si
+
+        /// The function's instructions, with their labels resolved.
+        emit() -> ASSEMBLER is
+            for block in _function.blocks do
+                _labels[block.name] = _assembler.new_label()
+            od
+
+            _prologue(_lay_out_frame())
+
+            for i in 0.._function.blocks.count do
+                let block = _function.blocks[i]
+                let next = if i + 1 < _function.blocks.count then _function.blocks[i + 1].name else "" fi
+
+                _assembler.bind(_labels[block.name])
+
+                for instruction in block.instructions do
+                    if let jump: Instruction.JUMP = instruction /\ jump.target =~ next then
+                        continue
+                    fi
+
+                    _emit(instruction)
+                od
+            od
+
+            _assembler.resolve_labels()
+
+            return _assembler
+        si
+
+        // rbp is 16-byte aligned, so a distance that is a multiple of an
+        // alignment is an aligned address.
+        _lay_out_frame() -> int is
+            let depth mut = 0
+
+            for (size, alignment) in _function.slots do
+                depth = _align(depth + size, alignment)
+                _offsets.add(-depth)
+            od
+
+            return _align(depth + _function.outgoing, 16)
+        si
+
+        _prologue(size: int) is
+            _assembler.push(Register.RBP)
+            _assembler.move(Register.RBP, Register.RSP)
+
+            // Each page is touched in order, so running out of stack faults
+            // in the guard page rather than somewhere past it.
+            let remaining mut = size
+
+            while remaining > PAGE_SIZE do
+                _assembler.reserve_stack(PAGE_SIZE)
+                _assembler.probe_stack()
+                remaining = remaining - PAGE_SIZE
+            od
+
+            if remaining > 0 then
+                _assembler.reserve_stack(remaining)
+            fi
+        si
+
+        _emit(instruction: Instruction) is
+            case instruction
+            when i: Instruction.MOVE then
+                if i.to != i.from then
+                    _assembler.move(_real(i.to), _real(i.from))
+                fi
+            when i: Instruction.CONSTANT then _assembler.move(_real(i.to), i.number)
+            when i: Instruction.SYMBOL then _assembler.load_address(_real(i.to), i.name)
+            when i: Instruction.ADDRESS then
+                let (base, displacement) = _locate(i.address)
+                _assembler.load_address(_real(i.to), base, displacement)
+            when i: Instruction.LOAD then
+                let (base, displacement) = _locate(i.address)
+                _assembler.load(i.size, _real(i.to), base, displacement)
+            when i: Instruction.STORE then
+                let (base, displacement) = _locate(i.address)
+                _assembler.store(i.size, base, displacement, _real(i.from))
+            when i: Instruction.ARITHMETIC then _assembler.arithmetic(i.operator, i.wide, _real(i.value), _real(i.operand))
+            when i: Instruction.MULTIPLY then _assembler.multiply(i.wide, _real(i.value), _real(i.operand))
+            when i: Instruction.DIVIDE then _assembler.divide(i.signed, i.wide, _real(i.divisor))
+            when i: Instruction.SHIFT then _assembler.shift(i.operator, i.wide, _real(i.value))
+            when i: Instruction.NEGATE then _assembler.negate(i.wide, _real(i.value))
+            when i: Instruction.KEEP_LOWEST_BIT then _assembler.keep_lowest_bit(_real(i.value))
+            when i: Instruction.ZERO_EXTEND then _assembler.zero_extend(i.size, _real(i.to), _real(i.from))
+            when i: Instruction.SIGN_EXTEND then _assembler.sign_extend(i.size, _real(i.to), _real(i.from))
+            when i: Instruction.COMPARE then _assembler.arithmetic(Arithmetic.CMP, i.wide, _real(i.left), _real(i.right))
+            when i: Instruction.TEST then _assembler.test(_real(i.operand))
+            when i: Instruction.SET then _assembler.set(i.condition, _real(i.to))
+            when i: Instruction.MOVE_IF then _assembler.move_if(i.condition, _real(i.value), _real(i.from))
+            when i: Instruction.CALL then _assembler.call(i.name)
+            when i: Instruction.CALL_INDIRECT then _assembler.call(_real(i.address))
+            when i: Instruction.FENCE then _assembler.fence()
+            when i: Instruction.TRAP then _assembler.trap()
+            when i: Instruction.JUMP_IF then _assembler.jump_if(i.condition, _labels[i.target])
+            when i: Instruction.JUMP then _assembler.jump(_labels[i.target])
+            when i: Instruction.RETURN then
+                _assembler.leave()
+                _assembler.return_()
+            esac
+        si
+
+        _locate(address: Address) -> (Register, int) =>
+            case address
+            when based: Address.BASED then (_real(based.base), based.displacement)
+            when frame: Address.FRAME then (Register.RBP, _offsets[frame.slot] + frame.displacement)
+            esac
+
+        _real(register: int) -> Register is
+            assert register < 16 else "register {register} was never allocated"
+
+            return cast Register(register)
+        si
+
+        _align(size: int, alignment: int) -> int => (size + alignment - 1) / alignment * alignment
+
+        PAGE_SIZE: int static => 4096
+    si
+si
