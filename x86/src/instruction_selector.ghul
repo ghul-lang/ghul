@@ -118,13 +118,15 @@ namespace X86 is
             od
 
             // Every argument register is copied before anything else runs.
-            for i in 0..incoming.count do
-                if i < Registers.arguments.count then
-                    _add(Instruction.MOVE(incoming[i], Registers.arguments[i]))
-                else
-                    let offset = 16 + (i - Registers.arguments.count) * 8
+            let (places, _) = _argument_places(incoming)
 
-                    _add(Instruction.LOAD(8, incoming[i], Address.BASED(Registers.number(Register.RBP), offset)))
+            for i in 0..incoming.count do
+                if places[i] >= 0 then
+                    _add(Instruction.MOVE(incoming[i], places[i]))
+                else
+                    let address = Address.BASED(Registers.number(Register.RBP), 16 + (-1 - places[i]) * 8)
+
+                    _add(Instruction.LOAD(8, incoming[i], address))
                 fi
             od
 
@@ -132,6 +134,31 @@ namespace X86 is
             for parameter in _function.parameters do
                 _normalize_all(_registers_of(parameter.value), parameter.type)
             od
+        si
+
+        // Where each argument goes, given the registers that hold them: a real
+        // register, or for the nth on the stack -1 - n. Then how many bytes
+        // of the stack they take.
+        _argument_places(arguments: Collections.List[int]) -> (ARRAY[int], int) is
+            let places = LIST[int]()
+            let integers mut = 0
+            let vectors mut = 0
+            let on_stack mut = 0
+
+            for argument in arguments do
+                if _machine.is_vector(argument) /\ vectors < Registers.vector_arguments.count then
+                    places.add(Registers.vector_arguments[vectors])
+                    vectors = vectors + 1
+                elif !_machine.is_vector(argument) /\ integers < Registers.arguments.count then
+                    places.add(Registers.arguments[integers])
+                    integers = integers + 1
+                else
+                    places.add(-1 - on_stack)
+                    on_stack = on_stack + 1
+                fi
+            od
+
+            return (places.to_array(), on_stack * 8)
         si
 
         _select(operation: Operation) is
@@ -171,9 +198,7 @@ namespace X86 is
                 let condition = _read(select.condition)
 
                 for i in 0..results.count do
-                    _add(Instruction.MOVE(results[i], if_true[i]))
-                    _add(Instruction.TEST(condition))
-                    _add(Instruction.MOVE_IF(Condition.EQUAL, results[i], if_false[i]))
+                    _choose(results[i], condition, if_true[i], if_false[i])
                 od
             when call: Operation.CALL then
                 if call.tail == LLVM.TailCall.MUST_TAIL then
@@ -215,10 +240,17 @@ namespace X86 is
                 _compare_exchange(exchange)
             when update: Operation.READ_MODIFY_WRITE then
                 _read_modify_write(update)
-            when _: Operation.NEGATE then
-                throw UnsupportedException("fneg")
-            when _: Operation.FLOAT_COMPARE then
-                throw UnsupportedException("fcmp")
+            when negate: Operation.NEGATE then
+                // Only the sign changes, whatever the value, so this isn't a
+                // subtraction from zero.
+                let width = _width_of(negate.operand.type)
+                let bits = _machine.new_register()
+
+                _add(Instruction.TRANSFER(bits, _read(negate.operand)))
+                _add(Instruction.ARITHMETIC(Arithmetic.XOR, true, bits, _load_constant(1L << (width - 1))))
+                _add(Instruction.TRANSFER(_float_register_of(negate.result), bits))
+            when compare: Operation.FLOAT_COMPARE then
+                _compare_floats(compare)
             when extract: Operation.EXTRACT_VALUE then
                 let (first, type) = _part_of(extract.aggregate.type, extract.indices)
                 let from = _read_all(extract.aggregate)
@@ -300,6 +332,12 @@ namespace X86 is
 
         _binary(binary: Operation.BINARY) is
             let width = _width_of(binary.left.type)
+
+            if _is_float(binary.left.type) then
+                _float_binary(binary, width == 64)
+                return
+            fi
+
             let result = _register_of(binary.result)
 
             case binary.operator
@@ -321,12 +359,103 @@ namespace X86 is
             when LLVM.BinaryOperator.SDIV then _divide(true, Register.RAX, binary, result, width)
             when LLVM.BinaryOperator.SREM then _divide(true, Register.RDX, binary, result, width)
             else
-                throw UnsupportedException("floating point arithmetic")
+                throw UnsupportedException("a floating point operator on integers")
             esac
 
             // A 32-bit operation clears the bits above its result itself.
             if width < 32 then
                 _normalize(result, width)
+            fi
+        si
+
+        _float_binary(binary: Operation.BINARY, wide: bool) is
+            let result = _float_register_of(binary.result)
+            let left = _read(binary.left)
+            let right = _read(binary.right)
+
+            if binary.operator == LLVM.BinaryOperator.FREM then
+                let (first, second) = (Registers.vector_arguments[0], Registers.vector_arguments[1])
+
+                _add(Instruction.MOVE(first, left))
+                _add(Instruction.MOVE(second, right))
+                _add(Instruction.CALL(if wide then "fmod" else "fmodf" fi, [first, second], null))
+                _add(Instruction.MOVE(result, Registers.vector_results[0]))
+                return
+            fi
+
+            let operator =
+                case binary.operator
+                when LLVM.BinaryOperator.FADD then FloatArithmetic.ADD
+                when LLVM.BinaryOperator.FSUB then FloatArithmetic.SUBTRACT
+                when LLVM.BinaryOperator.FMUL then FloatArithmetic.MULTIPLY
+                when LLVM.BinaryOperator.FDIV then FloatArithmetic.DIVIDE
+                else throw UnsupportedException("an integer operator on floating point values")
+                esac
+
+            _add(Instruction.MOVE(result, left))
+            _add(Instruction.FLOAT_ARITHMETIC(operator, wide, result, right))
+        si
+
+        // A NaN makes `BELOW` and `EQUAL` hold, so a predicate that is false
+        // for one is tested with `ABOVE`, its operands swapped if need be,
+        // and one that is true for one with `BELOW`.
+        _compare_floats(compare: Operation.FLOAT_COMPARE) is
+            let wide = _width_of(compare.left.type) == 64
+            let result = _register_of(compare.result)
+            let left = _read(compare.left)
+            let right = _read(compare.right)
+
+            let test = (condition: Condition, first: int, second: int) -> void is
+                _add(Instruction.COMPARE_FLOATS(wide, first, second))
+                _add(Instruction.SET(condition, result))
+            si
+
+            case compare.predicate
+            when LLVM.FloatPredicate.FALSE then _add(Instruction.CONSTANT(result, 0L))
+            when LLVM.FloatPredicate.TRUE then _add(Instruction.CONSTANT(result, 1L))
+            when LLVM.FloatPredicate.OGT then test(Condition.ABOVE, left, right)
+            when LLVM.FloatPredicate.OGE then test(Condition.ABOVE_OR_EQUAL, left, right)
+            when LLVM.FloatPredicate.OLT then test(Condition.ABOVE, right, left)
+            when LLVM.FloatPredicate.OLE then test(Condition.ABOVE_OR_EQUAL, right, left)
+            when LLVM.FloatPredicate.ONE then test(Condition.NOT_EQUAL, left, right)
+            when LLVM.FloatPredicate.ORD then test(Condition.NO_PARITY, left, right)
+            when LLVM.FloatPredicate.UEQ then test(Condition.EQUAL, left, right)
+            when LLVM.FloatPredicate.UGT then test(Condition.BELOW, right, left)
+            when LLVM.FloatPredicate.UGE then test(Condition.BELOW_OR_EQUAL, right, left)
+            when LLVM.FloatPredicate.ULT then test(Condition.BELOW, left, right)
+            when LLVM.FloatPredicate.ULE then test(Condition.BELOW_OR_EQUAL, left, right)
+            when LLVM.FloatPredicate.UNO then test(Condition.PARITY, left, right)
+            when LLVM.FloatPredicate.OEQ then
+                let is_ordered = _machine.new_register()
+
+                test(Condition.EQUAL, left, right)
+                _add(Instruction.SET(Condition.NO_PARITY, is_ordered))
+                _add(Instruction.ARITHMETIC(Arithmetic.AND, false, result, is_ordered))
+            when LLVM.FloatPredicate.UNE then
+                let is_unordered = _machine.new_register()
+
+                test(Condition.NOT_EQUAL, left, right)
+                _add(Instruction.SET(Condition.PARITY, is_unordered))
+                _add(Instruction.ARITHMETIC(Arithmetic.OR, false, result, is_unordered))
+            esac
+        si
+
+        // Copies one register or the other to `result`, by whether `condition`
+        // holds 1 or 0. Only general registers have a conditional move.
+        _choose(result: int, condition: int, if_true: int, if_false: int) is
+            if _machine.is_vector(result) then
+                let chosen = _machine.new_register()
+                let other = _machine.new_register()
+
+                _add(Instruction.TRANSFER(chosen, if_true))
+                _add(Instruction.TRANSFER(other, if_false))
+                _add(Instruction.TEST(condition))
+                _add(Instruction.MOVE_IF(Condition.EQUAL, chosen, other))
+                _add(Instruction.TRANSFER(result, chosen))
+            else
+                _add(Instruction.MOVE(result, if_true))
+                _add(Instruction.TEST(condition))
+                _add(Instruction.MOVE_IF(Condition.EQUAL, result, if_false))
             fi
         si
 
@@ -391,27 +520,155 @@ namespace X86 is
         _convert(convert: Operation.CONVERT) is
             let from = _width_of(convert.value.type)
             let to = _width_of(convert.to)
-            let result = _register_of(convert.result)
-
-            _read_into(result, convert.value)
+            let results = _registers_of(convert.result, convert.to)
+            let result = results[0]
+            let value = _read(convert.value)
 
             case convert.operator
             when
                 LLVM.Conversion.TRUNCATE,
                 LLVM.Conversion.POINTER_TO_INTEGER,
                 LLVM.Conversion.INTEGER_TO_POINTER,
-                LLVM.Conversion.BIT_CAST,
                 LLVM.Conversion.ZERO_EXTEND
             then
+                _add(Instruction.MOVE(result, value))
+
                 if to < from then
                     _normalize(result, to)
                 fi
+            when LLVM.Conversion.BIT_CAST then
+                if _machine.is_vector(result) == _machine.is_vector(value) then
+                    _add(Instruction.MOVE(result, value))
+                else
+                    _add(Instruction.TRANSFER(result, value))
+
+                    // Nothing says what is above a single in its register.
+                    if !_machine.is_vector(result) then
+                        _normalize(result, to)
+                    fi
+                fi
             when LLVM.Conversion.SIGN_EXTEND then
+                _add(Instruction.MOVE(result, value))
                 _sign_extend(result, from)
                 _normalize(result, to)
+            when LLVM.Conversion.FLOAT_TRUNCATE then
+                _add(Instruction.FLOAT_RESIZE(false, result, value))
+            when LLVM.Conversion.FLOAT_EXTEND then
+                _add(Instruction.FLOAT_RESIZE(true, result, value))
+            when LLVM.Conversion.FLOAT_TO_SIGNED then
+                _add(Instruction.FLOAT_TO_INTEGER(from == 64, to == 64, result, value))
+                _normalize(result, to)
+            when LLVM.Conversion.FLOAT_TO_UNSIGNED then
+                _float_to_unsigned(result, value, from == 64)
+                _normalize(result, to)
+            when LLVM.Conversion.SIGNED_TO_FLOAT then
+                let extended = _machine.new_register()
+
+                _add(Instruction.MOVE(extended, value))
+                _sign_extend(extended, from)
+                _add(Instruction.INTEGER_TO_FLOAT(to == 64, result, extended))
+            when LLVM.Conversion.UNSIGNED_TO_FLOAT then
+                if from < 64 then
+                    _add(Instruction.INTEGER_TO_FLOAT(to == 64, result, value))
+                else
+                    _unsigned_to_float(result, value, to == 64)
+                fi
             else
-                throw UnsupportedException("a floating point or address space conversion")
+                throw UnsupportedException("an address space conversion")
             esac
+        si
+
+        // Converts a floating point value to an unsigned 64-bit integer. One
+        // of 2^63 or more converts as signed to the least integer, whose only
+        // bit is the top one, and what is left after taking 2^63 from the
+        // value gives the bits below it.
+        _float_to_unsigned(result: int, value: int, wide: bool) is
+            let reduced = _machine.new_register(true)
+            let low = _machine.new_register()
+            let mask = _machine.new_register()
+
+            _add(Instruction.FLOAT_TO_INTEGER(wide, true, result, value))
+            _add(Instruction.MOVE(reduced, value))
+            _add(Instruction.FLOAT_ARITHMETIC(FloatArithmetic.SUBTRACT, wide, reduced, _load_power(63, wide)))
+            _add(Instruction.FLOAT_TO_INTEGER(wide, true, low, reduced))
+
+            // All ones if the first conversion was out of range.
+            _add(Instruction.MOVE(mask, result))
+            _add(Instruction.CONSTANT(Registers.number(Register.RCX), 63L))
+            _add(Instruction.SHIFT(Shift.RIGHT_ARITHMETIC, true, mask))
+            _add(Instruction.ARITHMETIC(Arithmetic.AND, true, low, mask))
+            _add(Instruction.ARITHMETIC(Arithmetic.OR, true, result, low))
+        si
+
+        // Converts an unsigned 64-bit integer. One with its top bit set is
+        // halved first, keeping the bit shifted out so that it still rounds
+        // the same way, and the result doubled.
+        _unsigned_to_float(result: int, value: int, wide: bool) is
+            let halved = _machine.new_register()
+            let lowest = _machine.new_register()
+            let direct = _machine.new_register(true)
+            let doubled = _machine.new_register(true)
+            let is_large = _machine.new_register()
+
+            _add(Instruction.MOVE(is_large, value))
+            _add(Instruction.CONSTANT(Registers.number(Register.RCX), 63L))
+            _add(Instruction.SHIFT(Shift.RIGHT_LOGICAL, true, is_large))
+
+            _add(Instruction.MOVE(halved, value))
+            _add(Instruction.CONSTANT(Registers.number(Register.RCX), 1L))
+            _add(Instruction.SHIFT(Shift.RIGHT_LOGICAL, true, halved))
+            _add(Instruction.MOVE(lowest, value))
+            _add(Instruction.KEEP_LOWEST_BIT(lowest))
+            _add(Instruction.ARITHMETIC(Arithmetic.OR, true, halved, lowest))
+
+            _add(Instruction.INTEGER_TO_FLOAT(wide, direct, value))
+            _add(Instruction.INTEGER_TO_FLOAT(wide, doubled, halved))
+            _add(Instruction.FLOAT_ARITHMETIC(FloatArithmetic.ADD, wide, doubled, doubled))
+            _choose(result, is_large, doubled, direct)
+        si
+
+        // `llvm.fptosi.sat` and `llvm.fptoui.sat`: a value out of range gives
+        // the nearest integer in it, and a NaN gives zero.
+        _saturate(result: string, value: Value, to: LLVM.Type, is_signed: bool) is
+            let wide = _width_of(value.type) == 64
+            let width = _width_of(to)
+            let converted = _register_of(result)
+            let from = _read(value)
+            let bits = if is_signed then width - 1 else width fi
+
+            let greatest = _load_constant(if bits == 64 then -1L elif bits == 63 then 0x7FFF_FFFF_FFFF_FFFFL else (1L << bits) - 1L fi)
+            let least = _load_constant(if is_signed then -1L << (width - 1) else 0L fi)
+            let zero = _load_constant(0L)
+            let above = _load_power(bits, wide)
+            let lowest = if is_signed then _load_float(_power_bits(bits, wide) | (1L << (if wide then 63 else 31 fi))) else _load_float(0L) fi
+
+            if is_signed then
+                _add(Instruction.FLOAT_TO_INTEGER(wide, true, converted, from))
+            else
+                _float_to_unsigned(converted, from, wide)
+            fi
+
+            _add(Instruction.COMPARE_FLOATS(wide, from, above))
+            _add(Instruction.MOVE_IF(Condition.ABOVE_OR_EQUAL, converted, greatest))
+            _add(Instruction.COMPARE_FLOATS(wide, lowest, from))
+            _add(Instruction.MOVE_IF(Condition.ABOVE, converted, least))
+            _add(Instruction.COMPARE_FLOATS(wide, from, from))
+            _add(Instruction.MOVE_IF(Condition.PARITY, converted, zero))
+            _normalize(converted, width)
+        si
+
+        // A register holding 2 to the power `exponent`.
+        _load_power(exponent: int, wide: bool) -> int => _load_float(_power_bits(exponent, wide))
+
+        _power_bits(exponent: int, wide: bool) -> long =>
+            if wide then long(exponent + 1023) << 52 else long(exponent + 127) << 23 fi
+
+        _load_float(bits: long) -> int is
+            let result = _machine.new_register(true)
+
+            _add(Instruction.TRANSFER(result, _load_constant(bits)))
+
+            return result
         si
 
         _compare_exchange(exchange: Operation.COMPARE_EXCHANGE) is
@@ -430,6 +687,11 @@ namespace X86 is
         _read_modify_write(update: Operation.READ_MODIFY_WRITE) is
             let result = _register_of(update.result)
             let size = _bytes_of(update.value.type)
+
+            if _is_float(update.value.type) then
+                throw UnsupportedException("atomicrmw of a floating point value")
+            fi
+
             let address = _address_of(update.pointer)
 
             _read_into(result, update.value)
@@ -459,6 +721,16 @@ namespace X86 is
         ) is
             _require_c_convention(convention)
 
+            if let global: Value.GLOBAL = callee /\ result? then
+                if global.name.starts_with("llvm.fptosi.sat.") then
+                    _saturate(result, arguments[0].value, _result_type(type), true)
+                    return
+                elif global.name.starts_with("llvm.fptoui.sat.") then
+                    _saturate(result, arguments[0].value, _result_type(type), false)
+                    return
+                fi
+            fi
+
             let function_type =
                 if let function: LLVM.Type.FUNCTION = type then
                     function
@@ -474,7 +746,7 @@ namespace X86 is
 
             // The memory intrinsics take a last argument that only the
             // compiler reads.
-            let count =
+            let argument_count =
                 if let global: Value.GLOBAL = callee /\ global.name.starts_with("llvm.") then
                     arguments.count - 1
                 else
@@ -494,31 +766,34 @@ namespace X86 is
                 outgoing.add(place)
             fi
 
-            for i in 0..count do
+            for i in 0..argument_count do
                 outgoing.add_range(_argument(arguments[i], _attributes_of(declared, i)))
             od
 
             let used = LIST[int]()
+            let (places, stack_size) = _argument_places(outgoing)
+
+            if stack_size > _machine.outgoing then
+                _machine.outgoing = stack_size
+            fi
 
             for i in 0..outgoing.count do
-                if i < Registers.arguments.count then
-                    _add(Instruction.MOVE(Registers.arguments[i], outgoing[i]))
-                    used.add(Registers.arguments[i])
+                if places[i] >= 0 then
+                    _add(Instruction.MOVE(places[i], outgoing[i]))
+                    used.add(places[i])
                 else
-                    let offset = (i - Registers.arguments.count) * 8
+                    let address = Address.BASED(Registers.number(Register.RSP), (-1 - places[i]) * 8)
 
-                    _add(Instruction.STORE(8, Address.BASED(Registers.number(Register.RSP), offset), outgoing[i]))
-
-                    if offset + 8 > _machine.outgoing then
-                        _machine.outgoing = offset + 8
-                    fi
+                    _add(Instruction.STORE(8, address, outgoing[i]))
                 fi
             od
 
             if function_type.variadic then
                 // A function with variable arguments reads from al how many
                 // vector registers hold arguments.
-                _add(Instruction.CONSTANT(Registers.number(Register.RAX), 0L))
+                let vectors = used |> count(r => _machine.is_vector(r))
+
+                _add(Instruction.CONSTANT(Registers.number(Register.RAX), long(vectors)))
                 used.add(Registers.number(Register.RAX))
             fi
 
@@ -534,14 +809,18 @@ namespace X86 is
                 if result_slot >= 0 then
                     _load(results, function_type.result, Address.FRAME(result_slot, 0))
                 else
-                    for i in 0..results.count do
-                        _add(Instruction.MOVE(results[i], Registers.results[i]))
-                    od
-
+                    _receive_results(results, function_type.result)
                     _normalize_all(results, function_type.result)
                 fi
             fi
         si
+
+        _result_type(type: LLVM.Type) -> LLVM.Type =>
+            if let function: LLVM.Type.FUNCTION = type then
+                function.result
+            else
+                throw UnsupportedException("a call to something that isn't a function")
+            fi
 
         // The registers holding an argument's scalars.
         _argument(argument: Argument, declared: Collections.Iterable[LLVM.Attribute]) -> ARRAY[int] is
@@ -574,10 +853,7 @@ namespace X86 is
                     _add(Instruction.MOVE(Registers.results[0], _result_address))
                     used.add(Registers.results[0])
                 else
-                    for i in 0..values.count do
-                        _add(Instruction.MOVE(Registers.results[i], values[i]))
-                        used.add(Registers.results[i])
-                    od
+                    used.add_range(_send_results(values, value.type))
 
                     if _is_sign_extended(_function.result_attributes) then
                         _sign_extend(Registers.results[0], _width_of(value.type))
@@ -588,8 +864,77 @@ namespace X86 is
             _add(Instruction.RETURN(used))
         si
 
-        _returns_through_memory(type: LLVM.Type) -> bool =>
-            if let _: LLVM.Type.VOID = type then false else _layout.scalars_of(type).count > Registers.results.count fi
+        // Copies what a function returns to where its caller looks: integers
+        // to rax, rdx and rcx, and floating point values to xmm0, xmm1 and
+        // the top two places on the x87 stack. Returns the registers used.
+        _send_results(values: ARRAY[int], type: LLVM.Type) -> Collections.List[int] is
+            let used = LIST[int]()
+            let scalars = _layout.scalars_of(type)
+            let integers mut = 0
+            let vectors mut = 0
+            let on_x87 = LIST[int]()
+
+            for i in 0..values.count do
+                if !_machine.is_vector(values[i]) then
+                    _add(Instruction.MOVE(Registers.results[integers], values[i]))
+                    used.add(Registers.results[integers])
+                    integers = integers + 1
+                elif vectors < Registers.vector_results.count then
+                    _add(Instruction.MOVE(Registers.vector_results[vectors], values[i]))
+                    used.add(Registers.vector_results[vectors])
+                    vectors = vectors + 1
+                else
+                    on_x87.add(i)
+                fi
+            od
+
+            // The first is popped first, so it is pushed last.
+            let place = if on_x87.count > 0 then _machine.new_slot(8, 8) else -1 fi
+
+            for n in 0..on_x87.count do
+                let i = on_x87[on_x87.count - 1 - n]
+                let size = _bytes_of(scalars[i].type)
+
+                _add(Instruction.STORE(size, Address.FRAME(place, 0), values[i]))
+                _add(Instruction.PUSH_X87(size == 8, Address.FRAME(place, 0)))
+            od
+
+            return used
+        si
+
+        // Copies what a call returned from where `_send_results` leaves it.
+        _receive_results(results: ARRAY[int], type: LLVM.Type) is
+            let scalars = _layout.scalars_of(type)
+            let integers mut = 0
+            let vectors mut = 0
+
+            for i in 0..results.count do
+                if !_machine.is_vector(results[i]) then
+                    _add(Instruction.MOVE(results[i], Registers.results[integers]))
+                    integers = integers + 1
+                elif vectors < Registers.vector_results.count then
+                    _add(Instruction.MOVE(results[i], Registers.vector_results[vectors]))
+                    vectors = vectors + 1
+                else
+                    let size = _bytes_of(scalars[i].type)
+                    let place = Address.FRAME(_machine.new_slot(8, 8), 0)
+
+                    _add(Instruction.POP_X87(size == 8, place))
+                    _add(Instruction.LOAD(size, results[i], place))
+                fi
+            od
+        si
+
+        _returns_through_memory(type: LLVM.Type) -> bool is
+            if type =~ LLVM.Type.VOID then
+                return false
+            fi
+
+            let scalars = _layout.scalars_of(type)
+            let vectors = scalars |> count(s => _is_float(s.type))
+
+            return vectors > Registers.vector_results.count + 2 \/ scalars.count - vectors > Registers.results.count
+        si
 
         // Where the part of a struct or array that `indices` lead to is
         // among its scalars, and its type.
@@ -659,18 +1004,22 @@ namespace X86 is
             _block.instructions.add(instruction)
         si
 
-        // The register of a value that is a single scalar.
-        _register_of(name: string) -> int => _registers_named(name, 1)[0]
+        // The register of a value that is a single integer or pointer.
+        _register_of(name: string) -> int => _registers_named(name, [false])[0]
+
+        // The register of a value that is a single floating point value.
+        _float_register_of(name: string) -> int => _registers_named(name, [true])[0]
 
         // The registers of a value of `type`.
         _registers_of(name: string, type: LLVM.Type) -> ARRAY[int] is
-            let scalars = _layout.scalars_of(type)
+            let are_vectors = LIST[bool]()
 
-            for scalar in scalars do
+            for scalar in _layout.scalars_of(type) do
                 _width_of(scalar.type)
+                are_vectors.add(_is_float(scalar.type))
             od
 
-            return _registers_named(name, scalars.count)
+            return _registers_named(name, are_vectors)
         si
 
         _registers_of(value: Value) -> ARRAY[int] =>
@@ -680,14 +1029,14 @@ namespace X86 is
                 throw UnsupportedException("a result that isn't a local value")
             fi
 
-        _registers_named(name: string, count: int) -> ARRAY[int] is
+        _registers_named(name: string, are_vectors: Collections.List[bool]) -> ARRAY[int] is
             let registers: ARRAY[int] mut
 
             if !_registers.try_get_value(name, registers ref) then
                 let made = LIST[int]()
 
-                for i in 0..count do
-                    made.add(_machine.new_register())
+                for is_vector in are_vectors do
+                    made.add(_machine.new_register(is_vector))
                 od
 
                 registers = made.to_array()
@@ -727,7 +1076,7 @@ namespace X86 is
             let zeros = LIST[int]()
 
             for scalar in _layout.scalars_of(value.type) do
-                let zero = _machine.new_register()
+                let zero = _machine.new_register(_is_float(scalar.type))
 
                 _zero(zero, scalar.type)
                 zeros.add(zero)
@@ -741,11 +1090,11 @@ namespace X86 is
         _read(value: Value) -> int is
             if let local: Value.LOCAL = value then
                 if !_storage.contains_key(local.name) then
-                    return _register_of(local.name)
+                    return _registers_named(local.name, [_is_float(local.type)])[0]
                 fi
             fi
 
-            let result = _machine.new_register()
+            let result = _machine.new_register(_is_float(value.type))
 
             _read_into(result, value)
 
@@ -776,7 +1125,7 @@ namespace X86 is
                 if _storage.try_get_value(local.name, slot ref) then
                     _add(Instruction.ADDRESS(to, Address.FRAME(slot, 0)))
                 else
-                    _add(Instruction.MOVE(to, _register_of(local.name)))
+                    _add(Instruction.MOVE(to, _read(value)))
                 fi
             when global: Value.GLOBAL then
                 _add(Instruction.SYMBOL(to, global.name))
@@ -785,6 +1134,9 @@ namespace X86 is
                 let bits = _signed_constant(integer, width)
 
                 _add(Instruction.CONSTANT(to, if width == 64 then bits else bits & ((1L << width) - 1L) fi))
+            when floating: Value.FLOATING then
+                _width_of(floating.type)
+                _add(Instruction.TRANSFER(to, _load_constant(cast long(floating.bits))))
             when _: Value.NULL then
                 _add(Instruction.CONSTANT(to, 0L))
             when _: Value.ZERO then
@@ -800,7 +1152,12 @@ namespace X86 is
 
         _zero(to: int, type: LLVM.Type) is
             _width_of(type)
-            _add(Instruction.CONSTANT(to, 0L))
+
+            if _is_float(type) then
+                _add(Instruction.TRANSFER(to, _load_constant(0L)))
+            else
+                _add(Instruction.CONSTANT(to, 0L))
+            fi
         si
 
         _load_constant(number: long) -> int is
@@ -867,7 +1224,9 @@ namespace X86 is
             let scalars = _layout.scalars_of(type)
 
             for i in 0..scalars.count do
-                _normalize(registers[i], _width_of(scalars[i].type))
+                if !_is_float(scalars[i].type) then
+                    _normalize(registers[i], _width_of(scalars[i].type))
+                fi
             od
         si
 
@@ -894,6 +1253,13 @@ namespace X86 is
             esac
         si
 
+        _is_float(type: LLVM.Type) -> bool =>
+            case type
+            when _: LLVM.Type.FLOAT then true
+            when _: LLVM.Type.DOUBLE then true
+            else false
+            esac
+
         _bytes_of(type: LLVM.Type) -> int => (_width_of(type) + 7) / 8
 
         // The width of a type a register can hold.
@@ -908,12 +1274,12 @@ namespace X86 is
                 esac
             when _: LLVM.Type.POINTER then
                 return 64
-            when _: LLVM.Type.HALF then
-                throw UnsupportedException("floating point values")
             when _: LLVM.Type.FLOAT then
-                throw UnsupportedException("floating point values")
+                return 32
             when _: LLVM.Type.DOUBLE then
-                throw UnsupportedException("floating point values")
+                return 64
+            when _: LLVM.Type.HALF then
+                throw UnsupportedException("half precision values")
             else
                 throw UnsupportedException("struct, array and vector values")
             esac

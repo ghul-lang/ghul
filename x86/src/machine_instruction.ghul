@@ -16,17 +16,22 @@ namespace X86 is
     /// One machine instruction before registers are allocated, or a short
     /// fixed sequence that acts as one.
     ///
-    /// A register is a number: below `Registers.FIRST_VIRTUAL` a `Register`,
-    /// and from there up a virtual register, which an allocator gives a real
-    /// one. As on the processor, an operand called `value` is both read and
+    /// A register is a number: a `Register`, or from
+    /// `Registers.FIRST_VECTOR` up a `VectorRegister`, or from
+    /// `Registers.FIRST_VIRTUAL` up a virtual register, which an allocator
+    /// gives a real one of its kind. As on the processor, an operand called `value` is both read and
     /// written.
     ///
-    /// `COMPARE`, `TEST` and `COMPARE_EXCHANGE` set the flags that `SET`, `MOVE_IF` and
-    /// `JUMP_IF` read. Only `MOVE`, `LOAD`, `STORE` and `ADDRESS` can go
-    /// between the two; anything else may change the flags.
+    /// `COMPARE`, `TEST`, `COMPARE_FLOATS` and `COMPARE_EXCHANGE` set the
+    /// flags that `SET`, `MOVE_IF` and `JUMP_IF` read. Only those three and
+    /// `MOVE`, `TRANSFER`, `LOAD`, `STORE` and `ADDRESS` can go between the
+    /// two; anything else may change the flags.
     union Instruction is
-        /// Copies a register, 64 bits wide.
+        /// Copies a register to another of the same kind, 64 bits wide.
         MOVE(to: int, from: int)
+
+        /// Copies the 64 bits of a register to one of the other kind.
+        TRANSFER(to: int, from: int)
 
         /// Loads a constant.
         CONSTANT(to: int, number: long)
@@ -37,7 +42,8 @@ namespace X86 is
         /// Loads the address itself rather than what is there.
         ADDRESS(to: int, address: Address)
 
-        /// Reads `size` bytes, clearing the rest of the register.
+        /// Reads `size` bytes into a register of either kind, clearing the
+        /// rest of its low 64 bits. A vector register takes 4 bytes or 8.
         LOAD(size: int, to: int, address: Address)
 
         /// Writes the low `size` bytes of a register.
@@ -66,6 +72,30 @@ namespace X86 is
 
         /// Copies the low `size` bytes, filling the rest with their sign.
         SIGN_EXTEND(size: int, to: int, from: int)
+
+        /// Applies an operator to floating point values, leaving the result
+        /// in `value`. They are doubles if `wide` and singles otherwise.
+        FLOAT_ARITHMETIC(operator: FloatArithmetic, wide: bool, value: int, operand: int)
+
+        /// Converts a double to a single, or if `wide` a single to a double.
+        FLOAT_RESIZE(wide: bool, to: int, from: int)
+
+        /// Converts a floating point value to a signed integer of 32 bits,
+        /// or 64 if `is_long`, dropping its fraction. One out of range
+        /// becomes the least integer of that width.
+        FLOAT_TO_INTEGER(wide: bool, is_long: bool, to: int, from: int)
+
+        /// Converts a signed 64-bit integer to a floating point value.
+        INTEGER_TO_FLOAT(wide: bool, to: int, from: int)
+
+        /// Sets the flags from a comparison of floating point values.
+        COMPARE_FLOATS(wide: bool, left: int, right: int)
+
+        /// Pushes the floating point value at an address on the x87 stack.
+        PUSH_X87(wide: bool, address: Address)
+
+        /// Pops the x87 stack into an address.
+        POP_X87(wide: bool, address: Address)
 
         /// Sets the flags from the difference of two registers.
         COMPARE(wide: bool, left: int, right: int)
@@ -124,12 +154,18 @@ namespace X86 is
     /// Register numbers and the sets of registers the calling convention
     /// defines.
     class Registers is
+        /// The first number that is a vector register, `xmm0`.
+        FIRST_VECTOR: int static => 16
+
         /// The first number that is a virtual register rather than a real
         /// one.
         FIRST_VIRTUAL: int static => 64
 
         /// The number of a real register.
         number(register: Register) -> int static => cast int(register)
+
+        /// The number of a real vector register.
+        number(register: VectorRegister) -> int static => FIRST_VECTOR + cast int(register)
 
         /// Whether a number is a virtual register's.
         is_virtual(register: int) -> bool static => register >= FIRST_VIRTUAL
@@ -138,8 +174,16 @@ namespace X86 is
         /// order.
         arguments: ARRAY[int] static
 
-        /// The registers that hold what a function returns, in order.
+        /// The registers that hold a function's first floating point
+        /// arguments, in order.
+        vector_arguments: ARRAY[int] static
+
+        /// The registers that hold the integers a function returns, in order.
         results: ARRAY[int] static
+
+        /// The registers that hold the first floating point values a
+        /// function returns, in order. Two more can be on the x87 stack.
+        vector_results: ARRAY[int] static
 
         /// The registers a call may change.
         caller_saved: ARRAY[int] static
@@ -149,10 +193,15 @@ namespace X86 is
 
             results = _numbers([Register.RAX, Register.RDX, Register.RCX])
 
-            caller_saved = _numbers([
+            vector_arguments = 0..8 |> map(i => FIRST_VECTOR + i) |> ARRAY()
+            vector_results = 0..2 |> map(i => FIRST_VECTOR + i) |> ARRAY()
+
+            let integers = _numbers([
                 Register.RAX, Register.RCX, Register.RDX, Register.RSI, Register.RDI,
                 Register.R8, Register.R9, Register.R10, Register.R11
             ])
+
+            caller_saved = integers |> cat(0..16 |> map(i => FIRST_VECTOR + i)) |> ARRAY()
         si
 
         _numbers(registers: ARRAY[Register]) -> ARRAY[int] static =>
@@ -168,6 +217,18 @@ namespace X86 is
 
             case instruction
             when i: Instruction.MOVE then result.add(i.from)
+            when i: Instruction.TRANSFER then result.add(i.from)
+            when i: Instruction.FLOAT_ARITHMETIC then
+                result.add(i.value)
+                result.add(i.operand)
+            when i: Instruction.FLOAT_RESIZE then result.add(i.from)
+            when i: Instruction.FLOAT_TO_INTEGER then result.add(i.from)
+            when i: Instruction.INTEGER_TO_FLOAT then result.add(i.from)
+            when i: Instruction.COMPARE_FLOATS then
+                result.add(i.left)
+                result.add(i.right)
+            when i: Instruction.PUSH_X87 then _add_base(result, i.address)
+            when i: Instruction.POP_X87 then _add_base(result, i.address)
             when i: Instruction.CONSTANT then
             when i: Instruction.SYMBOL then
             when i: Instruction.ADDRESS then _add_base(result, i.address)
@@ -231,6 +292,14 @@ namespace X86 is
 
             case instruction
             when i: Instruction.MOVE then result.add(i.to)
+            when i: Instruction.TRANSFER then result.add(i.to)
+            when i: Instruction.FLOAT_ARITHMETIC then result.add(i.value)
+            when i: Instruction.FLOAT_RESIZE then result.add(i.to)
+            when i: Instruction.FLOAT_TO_INTEGER then result.add(i.to)
+            when i: Instruction.INTEGER_TO_FLOAT then result.add(i.to)
+            when i: Instruction.COMPARE_FLOATS then
+            when i: Instruction.PUSH_X87 then
+            when i: Instruction.POP_X87 then
             when i: Instruction.CONSTANT then result.add(i.to)
             when i: Instruction.SYMBOL then result.add(i.to)
             when i: Instruction.ADDRESS then result.add(i.to)
@@ -274,6 +343,15 @@ namespace X86 is
         rename(instruction: Instruction, map: (int) -> int) -> Instruction static =>
             case instruction
             when i: Instruction.MOVE then Instruction.MOVE(map(i.to), map(i.from))
+            when i: Instruction.TRANSFER then Instruction.TRANSFER(map(i.to), map(i.from))
+            when i: Instruction.FLOAT_ARITHMETIC then
+                Instruction.FLOAT_ARITHMETIC(i.operator, i.wide, map(i.value), map(i.operand))
+            when i: Instruction.FLOAT_RESIZE then Instruction.FLOAT_RESIZE(i.wide, map(i.to), map(i.from))
+            when i: Instruction.FLOAT_TO_INTEGER then Instruction.FLOAT_TO_INTEGER(i.wide, i.is_long, map(i.to), map(i.from))
+            when i: Instruction.INTEGER_TO_FLOAT then Instruction.INTEGER_TO_FLOAT(i.wide, map(i.to), map(i.from))
+            when i: Instruction.COMPARE_FLOATS then Instruction.COMPARE_FLOATS(i.wide, map(i.left), map(i.right))
+            when i: Instruction.PUSH_X87 then Instruction.PUSH_X87(i.wide, _rename_base(i.address, map))
+            when i: Instruction.POP_X87 then Instruction.POP_X87(i.wide, _rename_base(i.address, map))
             when i: Instruction.CONSTANT then Instruction.CONSTANT(map(i.to), i.number)
             when i: Instruction.SYMBOL then Instruction.SYMBOL(map(i.to), i.name)
             when i: Instruction.ADDRESS then Instruction.ADDRESS(map(i.to), _rename_base(i.address, map))
