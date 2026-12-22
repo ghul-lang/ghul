@@ -1299,7 +1299,7 @@ class COUNTER is
 si
 ```
 
-An indexer is a property reached with `[` and `]`. It takes one or more arguments, declared between the brackets, and is read as `x[i]` or `x[i, j]` and assigned as `x[i, j] = v`. To read one that may not have a value at the index, write [`x[?i]`](#collections-and-pipes). The compiler chooses among the overloads of an indexer using all its arguments:
+An indexer is a property reached with `[` and `]`. It takes one or more arguments, declared between the brackets, and you read it as `x[i]` or `x[i, j]` and assign to it with `x[i, j] = v`. To read one that may not have a value at the index, write [`x[?i]`](#collections-and-pipes). The compiler chooses among the overloads of an indexer using all its arguments:
 
 ```ghul
 class GRID is
@@ -2323,7 +2323,7 @@ let third = primes[?2];                 // 5
 let tenth = primes[?9];                 // absent
 ```
 
-It works on any type with an `int` indexer and a `count` or `length`. `m[key]?` is different: it reads the key, throws if the key is missing, and tests whether the value is present.
+`[?` works on any type with an `int` indexer and a `count` or `length`. `m[key]?` is different: it reads the key, throws if the key is missing, and tests whether the value is present.
 
 To compute a map from a sequence, give `collect_map` a key function and a value function: `words |> collect_map(w => w, w => w.length)`. To create a map that starts empty and is filled later, construct it without arguments: `MAP()`. The compiler takes its types from how the map is used.
 
