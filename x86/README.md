@@ -25,15 +25,15 @@ It is experimental, and nothing uses it unless `--x86-codegen` is given.
 Each LLVM value becomes a virtual register, and an integer narrower than 64
 bits is kept with the bits above it clear. `Operands` lists the registers each
 machine instruction reads and writes, those it uses implicitly included, so an
-allocator needs to know nothing else about instructions.
+allocator only has to understand registers, not instructions.
 
 `SPILL_ALLOCATOR` gives every virtual register 8 bytes of the stack frame,
-loads operands into r10 and r11, or xmm14 and xmm15, before each instruction and stores the result
-after it.
+loads operands into r10 and r11, or xmm14 and xmm15, before each instruction
+and stores the result after it.
 
 A struct is one virtual register for each scalar in it. Arguments and results
-are passed as LLVM passes them, since either side of a call may be compiled by
-it: each scalar on its own. A function returns up to three integers in rax,
+are passed as LLVM passes them, because LLVM can have compiled either side of a
+call: each scalar on its own. A function returns up to three integers in rax,
 rdx and rcx, and up to four floating point values in xmm0, xmm1 and the x87
 stack; a result of more than that goes through memory.
 
@@ -41,8 +41,8 @@ A call whose exceptions the function handles names its handler's block, and
 `ELF_OBJECT` writes those calls to a table for ghūl's personality function to
 search.
 
-Pointers are always on the stack across a call, where the
-conservative collector finds them. Every function keeps a frame pointer, so one
+Pointers are always on the stack across a call, where the conservative
+collector finds them. Every function keeps a frame pointer, so one
 fixed description per function is enough for an exception to unwind through it.
 
 ## What it leaves to LLVM
@@ -54,7 +54,7 @@ lists them in `<output>.x86.log`.
 
 ## Tests
 
-- `dotnet run --project x86/tests` checks instruction encodings.
+- `dotnet run --project x86/tests` tests the parts on their own.
 - `ghul-test --config x86 integration-tests` builds the integration tests for
   llvm with this generator, using the native compiler in `hosts/llvm/`.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
