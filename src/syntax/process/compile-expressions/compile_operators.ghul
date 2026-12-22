@@ -4259,19 +4259,179 @@ namespace Syntax.Process is
 
         visit_index(index: Trees.Expressions.INDEX) is
             if !_deferred_for(index)? then
-                _visit_index(index)
+                _compile_index(index)
 
                 return
             fi
 
             try
-                _visit_index(index)
+                _compile_index(index)
             finally
                 _deferred_operands.remove_at(_deferred_operands.count - 1)
 
                 _flow.commit()
                 _logger.commit()
             yrt
+        si
+
+        _compile_index(index: Trees.Expressions.INDEX) is
+            if let optional: Trees.Expressions.OPTIONAL_INDEX = index then
+                _visit_optional_index(optional)
+            else
+                _visit_index(index)
+            fi
+        si
+
+        // `m[?k]` and `xs[?i]`. A map is read by one call of its
+        // `try_get_value`, and anything else with an int indexer by
+        // comparing the index with its count first.
+        _visit_optional_index(index: Trees.Expressions.OPTIONAL_INDEX) is
+            if index.value? /\ index.value.is_need_store then
+                _logger.error(index.location, "optional-index-assignment", "cannot assign through '[?': write the index without the '?'")
+
+                index.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), index.location)
+                return
+            fi
+
+            let left_value = index.left.value
+            let index_value = index.index.value
+
+            if !left_value? \/ !index_value? then
+                return
+            fi
+
+            let type = left_value.type
+            let index_type = index_value.type
+
+            if
+                !type? \/ type.is_error \/ !index_type? \/
+                (index_type.is_error /\ !index.index.awaits_context_type)
+            then
+                index.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), index.location)
+                return
+            fi
+
+            if let placeholder: Semantic.Types.INFERRED_VARIABLE_TYPE = type then
+                _wait_for_index_receiver(index, placeholder, index_type)
+                return
+            fi
+
+            let reads = OPTIONAL_INDEX_READS(_innate_symbol_lookup, read => _resolve_index_read(index.location, read, index_type))
+
+            let read = reads.find(type)
+
+            if !read? then
+                if reads.has_indexer /\ !reads.is_index_accepted then
+                    _logger.error(index.location, "indexer-not-found", "indexer '[{index_type}]' not found in '{type}'")
+                else
+                    _logger.error(
+                        index.location,
+                        "optional-index-not-supported",
+                        "cannot read '{type}' with '[?': it is not a map with 'try_get_value', and doesn't have an int indexer with a 'count' or 'length'")
+                fi
+
+                index.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), index.location)
+                return
+            fi
+
+            if _resolve_deferred_index(index, read.indexer) then
+                _visit_optional_index(index)
+                return
+            fi
+
+            let optional_type = read.optional_type(_innate_symbol_lookup)
+
+            if !optional_type? then
+                _logger.poison(index.location, "no optional type for '{read.value_type}'")
+                index.compile_expressions_state.value = DUMMY(Semantic.Types.ERROR(), index.location)
+                return
+            fi
+
+            _symbol_use_locations.add_symbol_use(
+                LOCATION(
+                    index.left.location.file_name,
+                    index.left.location.end_line,
+                    index.left.location.end_column + 1,
+                    index.location.end_line,
+                    index.location.end_column
+                ), read.try_get_value ?? read.indexer)
+
+            if let try_get_value = read.try_get_value then
+                let found = IR.LOCAL(".found.{IR.TEMP.get_next_id()}", read.value_type)
+                let reference = ADDRESS(found.load(), _innate_symbol_lookup.get_reference_type(read.value_type))
+
+                index.compile_expressions_state.value =
+                    IR.Values.MAP_LOOKUP(
+                        optional_type,
+                        found,
+                        try_get_value.call(index.location, left_value, Collections.LIST[Value]([index_value, reference]: Value), null, _function_caller))
+            else
+                let receiver = IR.LOCAL(".receiver.{IR.TEMP.get_next_id()}", type)
+                let position = IR.LOCAL(".position.{IR.TEMP.get_next_id()}", index_type)
+
+                index.compile_expressions_state.value =
+                    IR.Values.LIST_LOOKUP(
+                        optional_type,
+                        receiver,
+                        left_value,
+                        position,
+                        index_value,
+                        read.count!.call(index.location, receiver.load(), Collections.LIST[Value](), null, _function_caller),
+                        read.indexer.call(index.location, receiver.load(), Collections.LIST[Value]([position.load()]), null, _function_caller))
+            fi
+        si
+
+        // The overload of the indexer group `read` that takes an index of
+        // `index_type`, or null where none does. Reports nothing.
+        _resolve_index_read(location: LOCATION, read: Semantic.Symbols.FUNCTION_GROUP, index_type: Type) -> Semantic.Symbols.Function? is
+            let use logger_snapshot = _logger.speculate_then_backtrack()
+
+            let result = _overload_resolver.resolve(location, read, Collections.LIST[Type]([index_type]), false, true, false)
+
+            logger_snapshot.backtrack()
+
+            return result?.function
+        si
+
+        _wait_for_index_receiver(
+            index: Trees.Expressions.INDEX,
+            placeholder: Semantic.Types.INFERRED_VARIABLE_TYPE,
+            index_type: Type
+        ) is
+            // An index whose own type is not settled yet says
+            // only that the receiver is indexed by something
+            // unknown, and a constraint is never withdrawn - so
+            // recording it here judges every candidate the
+            // receiver later settles on against an index type
+            // that no longer describes the index. Wait for it
+            // instead: what the index resolves to is the
+            // deduction this constraint is meant to carry.
+            if index_type.is_settled /\ index.indexes.count == 1 then
+                let constraint =
+                    if _range_slice_resolver.is_range(index_type) then
+                        Semantic.INDEX_CONSTRAINT(
+                            index_type,
+                            candidate => _range_slice_resolver.try_resolve_for(index.location, candidate, index_type)?)
+                    else
+                        Semantic.INDEX_CONSTRAINT(index_type)
+                    fi
+
+                _logger.mark_consumed_any_if(Semantic.INFERENCE_TRACE.add_constraint("operators.index", placeholder.origin, constraint))
+            else
+                Semantic.OBLIGATIONS.defer("index", index_type, index.location)
+            fi
+
+            // As a member read does, the index waits with a
+            // receiver the call site types rather than standing as
+            // an error: a function literal whose body reads it would
+            // otherwise look failed to the call it is passed to,
+            // which then never types the receiver.
+            index.compile_expressions_state.value =
+                if Semantic.OPERAND_WAIT.is_typed_by_the_call_site(placeholder) then
+                    DUMMY(Semantic.Types.INFERRED_JOIN_TYPE(placeholder), index.location)
+                else
+                    DUMMY(Semantic.Types.ERROR(), index.location)
+                fi
         si
 
         _visit_index(index: Trees.Expressions.INDEX) is
@@ -4303,42 +4463,7 @@ namespace Syntax.Process is
                     isa Semantic.Types.INFERRED_VARIABLE_TYPE(type) /\
                     index_type?
                 then
-                    let placeholder = type
-
-                    // An index whose own type is not settled yet says
-                    // only that the receiver is indexed by something
-                    // unknown, and a constraint is never withdrawn - so
-                    // recording it here judges every candidate the
-                    // receiver later settles on against an index type
-                    // that no longer describes the index. Wait for it
-                    // instead: what the index resolves to is the
-                    // deduction this constraint is meant to carry.
-                    if index_type.is_settled /\ index.indexes.count == 1 then
-                        let constraint =
-                            if _range_slice_resolver.is_range(index_type) then
-                                Semantic.INDEX_CONSTRAINT(
-                                    index_type,
-                                    candidate => _range_slice_resolver.try_resolve_for(index.location, candidate, index_type)?)
-                            else
-                                Semantic.INDEX_CONSTRAINT(index_type)
-                            fi
-
-                        _logger.mark_consumed_any_if(Semantic.INFERENCE_TRACE.add_constraint("operators.index", placeholder.origin, constraint))
-                    else
-                        Semantic.OBLIGATIONS.defer("index", index_type, index.location)
-                    fi
-
-                    // As a member read does, the index waits with a
-                    // receiver the call site types rather than standing as
-                    // an error: a function literal whose body reads it would
-                    // otherwise look failed to the call it is passed to,
-                    // which then never types the receiver.
-                    index.compile_expressions_state.value =
-                        if Semantic.OPERAND_WAIT.is_typed_by_the_call_site(placeholder) then
-                            DUMMY(Semantic.Types.INFERRED_JOIN_TYPE(placeholder), index.location)
-                        else
-                            DUMMY(Semantic.Types.ERROR(), index.location)
-                        fi
+                    _wait_for_index_receiver(index, type, index_type)
 
                     return
                 fi
