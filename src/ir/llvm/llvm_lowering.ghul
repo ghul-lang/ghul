@@ -2186,6 +2186,11 @@ namespace IR.LLVMTarget is
                 if let held = _value_of(value) then
                     _push(_box_value(objects, box_type, held, value.type))
                 fi
+            elif let objects = _objects, m = objects.maybe_of(_specialize(value.type)) /\ objects.is_collapsed_maybe(m) then
+                // A MAYBE held as its reference boxes as what it holds.
+                if let held = _value_of(value) then
+                    _push(_maybe_payload(held))
+                fi
             elif let held = _held(value.type) /\ isa LLVM.Type.POINTER(held) then
                 gen(value)
             else
@@ -5184,7 +5189,8 @@ namespace IR.LLVMTarget is
 
         // MAYBE's two fields where the MAYBE is held as its reference: its
         // presence flag, the first, is whether the reference is not null,
-        // and its value, the second, is the reference.
+        // and its value, the second, is the reference, with PRESENT_NULL
+        // read as null.
         _load_collapsed_maybe_field(from: Value?, symbol: Semantic.Symbols.Symbol) is
             let objects = _objects!
 
@@ -5203,14 +5209,26 @@ namespace IR.LLVMTarget is
             if (objects.field_position(symbol) ?? -1) == 0 then
                 _push(_current.compare(IntegerPredicate.NE, reference, LLVM.Values.null_pointer))
             else
-                _push(reference)
+                _push(_maybe_payload(reference))
             fi
+        si
+
+        _present_null() -> LLVM.Value =>
+            _current.convert(Conversion.INTEGER_TO_POINTER, LLVM.Values.i64(LLVM_OBJECTS.PRESENT_NULL), Types.pointer)
+
+        // The reference `held`, a MAYBE held as its reference, holds: null
+        // where it is absent or holds null.
+        _maybe_payload(held: LLVM.Value) -> LLVM.Value is
+            let marker = _present_null()
+
+            return _current.select(_current.compare(IntegerPredicate.EQ, held, marker), LLVM.Values.null_pointer, held)
         si
 
         // Storing MAYBE's value stores the reference; storing its presence
         // flag stores nothing, since a present MAYBE's flag is set only
         // alongside its value, by the constructor that takes one, and the
-        // reference already says whether it is present.
+        // reference already says whether it is present, a null one being
+        // stored as PRESENT_NULL.
         _store_collapsed_maybe_field(from: Value?, symbol: Semantic.Symbols.Symbol, value: Value) is
             let objects = _objects!
 
@@ -5219,7 +5237,9 @@ namespace IR.LLVMTarget is
             fi
 
             if let f = from, address = _address_of(f), reference = _value_of(value) then
-                _current.store(reference, address, 0)
+                let is_null = _current.compare(IntegerPredicate.EQ, reference, LLVM.Values.null_pointer)
+
+                _current.store(_current.select(is_null, _present_null(), reference), address, 0)
             fi
         si
 
