@@ -17,8 +17,10 @@ These options control an `llvm` build:
 - `--llvm-program-only` keeps in that text only the functions compiled from the program's own sources.
 - `--debug` adds line tables and variables, so a debugger and a crash's backtrace show ghūl files, lines and variables.
 - `--optimise <0-3>` sets the optimisation level. The default is 2, and 0 for a `--debug` build that doesn't set a level.
-- `--llvm-parallel-gc` is accepted and doesn't have any effect: every `llvm` program links the collector that marks with several threads, as many as there are processors up to four, or `GC_MARKERS` of them where that is set.
+- `--llvm-parallel-gc` is accepted and doesn't have any effect: every `llvm` program links the collector that marks with several threads, as many as there are processors up to four, or `GC_MARKERS` of them if that is set.
 - `--llvm-link-mode static|dynamic` chooses how the executable is linked. `static`, the default, links it against musl, and the program runs on any Linux of the same architecture. `dynamic` links it against the glibc of the machine it is built on, and lets `--native-library` name the system's shared libraries (see [foreign functions](#foreign-functions)). The program then needs glibc 2.34 or later and those libraries where it runs. Linking dynamically doesn't need a C compiler or development packages.
+- `--x86-codegen` is experimental. The compiler generates the machine code itself for an executable that runs on x86-64 Linux, instead of using LLVM. It leaves the functions it can't compile to LLVM, and lists them in `<output>.x86.log` with the reasons. You can only use it to build a statically linked executable, so the compiler reports an error if you combine it with `--object` or `--llvm-link-mode dynamic`. LLVM still writes the program's data and links it.
+- `--x86-alternate` is experimental, and is for testing the compiler. It does the same as `--x86-codegen`, but leaves every second function to LLVM, to test calls between code from the two.
 
 A library build writes the module's text and doesn't link anything.
 

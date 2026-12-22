@@ -2,7 +2,7 @@
 
 Compiles functions of the LLVM module model in `../llvm` to x86-64 machine
 code for Linux, and writes them as an ELF object. No part of LLVM is used.
-It is experimental, and nothing uses it unless `--x86-codegen` is given.
+It is experimental, and the compiler only uses it if you pass `--x86-codegen`.
 
 ## The files
 
@@ -32,8 +32,8 @@ loads operands into r10 and r11, or xmm14 and xmm15, before each instruction
 and stores the result after it.
 
 A struct is one virtual register for each scalar in it. Arguments and results
-are passed as LLVM passes them, because LLVM can have compiled either side of a
-call: each scalar on its own. A function returns up to three integers in rax,
+are passed as LLVM passes them, each scalar on its own, because LLVM can have
+compiled the other side of a call. A function returns up to three integers in rax,
 rdx and rcx, and up to four floating point values in xmm0, xmm1 and the x87
 stack; a result of more than that goes through memory.
 
@@ -58,4 +58,4 @@ lists them in `<output>.x86.log`.
 - `ghul-test --config x86 integration-tests` builds the integration tests for
   llvm with this generator, using the native compiler in `hosts/llvm/`.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
-  second function left to LLVM, which tests the calls between the two.
+  second function left to LLVM. This tests the calls between the two.
