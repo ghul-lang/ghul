@@ -1,0 +1,191 @@
+namespace X86.UnitTests is
+    use Collections.LIST
+
+    use X86
+
+    use Ghul.Pipes
+
+    use Assertions
+
+    class GRAPH_ALLOCATOR_TESTS is
+        init() is si
+
+        // Virtual registers, by a short number.
+        _v(index: int) -> int => Registers.FIRST_VIRTUAL + index
+
+        _function(count: int) -> MACHINE_FUNCTION is
+            let result = MACHINE_FUNCTION("f")
+
+            for i in 0..count do
+                result.new_register()
+            od
+
+            return result
+        si
+
+        _allocate(count: int, instructions: Collections.Iterable[Instruction]) -> MACHINE_FUNCTION is
+            let function = _function(count)
+
+            function.add_block("entry").instructions.add_range(instructions)
+            GRAPH_ALLOCATOR(function).allocate()
+
+            for instruction in function.blocks[0].instructions do
+                for register in Operands.reads(instruction) ++ Operands.writes(instruction) do
+                    is_false(Registers.is_virtual(register))
+                od
+            od
+
+            return function
+        si
+
+        _rax: int => Registers.number(Register.RAX)
+        _return: Instruction => Instruction.RETURN([_rax])
+
+        @test()
+        allocate__of_a_copy__gives_both_registers_the_same_one() is
+            let argument = Registers.arguments[0]
+
+            let instructions = _allocate(2, [
+                Instruction.MOVE(_v(0), argument),
+                Instruction.MOVE(_v(1), _v(0)),
+                Instruction.MOVE(_rax, _v(1)),
+                _return
+            ]).blocks[0].instructions
+
+            let copies = instructions |> count(i => if let move: Instruction.MOVE = i then move.to != move.from else false fi)
+
+            are_equal(1, copies)
+        si
+
+        @test()
+        allocate__of_a_result_nothing_uses__leaves_the_instruction_out() is
+            let instructions = _allocate(1, [Instruction.CONSTANT(_v(0), 1L), Instruction.RETURN([])]).blocks[0].instructions
+
+            are_equal(1, instructions.count)
+        si
+
+        @test()
+        allocate__of_a_load_nothing_uses__keeps_it_as_it_can_fault() is
+            let load = Instruction.LOAD(8, _v(0), Address.BASED(Registers.arguments[0], 0))
+
+            are_equal(2, _allocate(1, [load, Instruction.RETURN([])]).blocks[0].instructions.count)
+        si
+
+        @test()
+        allocate__of_a_value_live_across_a_call__uses_a_register_calls_preserve() is
+            let function = _allocate(1, [
+                Instruction.MOVE(_v(0), Registers.arguments[0]),
+                Instruction.CALL("g", [], null),
+                Instruction.MOVE(_rax, _v(0)),
+                _return
+            ])
+
+            are_equal(1, function.saved.count)
+            are_equal(0, function.slots.count)
+        si
+
+        @test()
+        allocate__of_a_floating_point_value_live_across_a_call__spills_it() is
+            let function = _function(0)
+            let value = function.new_register(true)
+            let xmm0 = Registers.vector_results[0]
+
+            function.add_block("entry").instructions.add_range([
+                Instruction.MOVE(value, xmm0),
+                Instruction.CALL("g", [], null),
+                Instruction.MOVE(xmm0, value),
+                Instruction.RETURN([xmm0])
+            ])
+
+            GRAPH_ALLOCATOR(function).allocate()
+
+            are_equal(0, function.saved.count)
+            are_equal(1, function.slots.count)
+        si
+
+        @test()
+        allocate__of_a_value_only_a_handler_uses__keeps_it_across_the_call() is
+            let function = _function(1)
+
+            function.add_block("entry").instructions.add_range([
+                Instruction.MOVE(_v(0), Registers.arguments[0]),
+                Instruction.CALL("g", [], "handler"),
+                Instruction.RETURN([])
+            ])
+
+            function.add_block("handler").instructions.add_range([
+                Instruction.CAUGHT,
+                Instruction.MOVE(_rax, _v(0)),
+                _return
+            ])
+
+            GRAPH_ALLOCATOR(function).allocate()
+
+            are_equal(1, function.saved.count)
+        si
+
+        @test()
+        allocate__of_a_divisor__never_uses_rdx() is
+            let instructions = _allocate(1, [
+                Instruction.MOVE(_v(0), Registers.number(Register.RDX)),
+                Instruction.MOVE(_rax, Registers.arguments[0]),
+                Instruction.DIVIDE(true, true, _v(0)),
+                _return
+            ]).blocks[0].instructions
+
+            for instruction in instructions do
+                if let divide: Instruction.DIVIDE = instruction then
+                    is_false(divide.divisor == Registers.number(Register.RDX))
+                    is_false(divide.divisor == _rax)
+                fi
+            od
+        si
+
+        @test()
+        allocate__of_more_values_than_registers__computes_the_same_result() is
+            let instructions = LIST[Instruction]()
+
+            for i in 0..40 do
+                instructions.add(Instruction.CONSTANT(_v(i), long(i * i + 1)))
+            od
+
+            for i in 1..40 do
+                instructions.add(Instruction.ARITHMETIC(Arithmetic.ADD, true, _v(0), _v(i)))
+            od
+
+            instructions.add(Instruction.MOVE(_rax, _v(0)))
+            instructions.add(_return)
+
+            let function = _allocate(40, instructions)
+
+            is_true(function.slots.count > 0)
+            are_equal(0..40 |> map(i => i * i + 1) |> sum(), int(_run(function)))
+        si
+
+        // What the instructions these tests use leave in rax.
+        _run(function: MACHINE_FUNCTION) -> long is
+            let registers = Collections.MAP[int, long]()
+            let slots = Collections.MAP[int, long]()
+
+            for instruction in function.blocks[0].instructions do
+                case instruction
+                when i: Instruction.CONSTANT then registers[i.to] = i.number
+                when i: Instruction.MOVE then registers[i.to] = registers[i.from]
+                when i: Instruction.ARITHMETIC then registers[i.value] = registers[i.value] + registers[i.operand]
+                when i: Instruction.LOAD then
+                    if let frame: Address.FRAME = i.address then
+                        registers[i.to] = slots[frame.slot]
+                    fi
+                when i: Instruction.STORE then
+                    if let frame: Address.FRAME = i.address then
+                        slots[frame.slot] = registers[i.from]
+                    fi
+                when i: Instruction.RETURN then return registers[_rax]
+                else assert false else "{instruction} isn't one _run knows"
+                esac
+            od
+
+            return -1L
+        si
+    si
+si

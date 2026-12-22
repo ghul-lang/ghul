@@ -13,9 +13,18 @@ It is experimental, and the compiler only uses it if you pass `--x86-codegen`.
 - `layout.ghul` - `LAYOUT`, sizes, alignments and field offsets.
 - `machine_instruction.ghul`, `machine_function.ghul` - the machine IR:
   instructions, blocks and the parts of the stack frame.
+- `inliner.ghul` - `INLINER`, which replaces calls to small functions with
+  their bodies, throughout an LLVM module.
+- `simplifier.ghul` - `SIMPLIFIER`, which removes locals whose value is
+  known, folds constants and copies short tests to where they are reached from.
+- `promotion.ghul` - `PROMOTION`, which finds the `alloca`s that can be
+  registers.
 - `instruction_selector.ghul` - `INSTRUCTION_SELECTOR`, an LLVM function to
   machine instructions over virtual registers.
-- `spill_allocator.ghul` - `SPILL_ALLOCATOR`, virtual registers to real ones.
+- `liveness.ghul` - `LIVENESS`, the registers live at each point.
+- `graph_allocator.ghul` - `GRAPH_ALLOCATOR`, virtual registers to real ones.
+- `spill_allocator.ghul` - `SPILL_ALLOCATOR`, the same with every value in
+  memory, to tell whether a mistake is in the other allocator or elsewhere.
 - `emitter.ghul` - `EMITTER`, the prologue, the frame and the encoding.
 - `code_generator.ghul` - `CODE_GENERATOR`, which runs those for a function.
 - `elf_object.ghul` - `ELF_OBJECT`, the object file and its unwind tables.
@@ -26,6 +35,15 @@ Each LLVM value becomes a virtual register, and an integer narrower than 64
 bits is kept with the bits above it clear. `Operands` lists the registers each
 machine instruction reads and writes, those it uses implicitly included, so an
 allocator only has to understand registers, not instructions.
+
+With `--optimise 1` or more, `INLINER` and `SIMPLIFIER` first rework the LLVM
+functions. They run before any function is compiled, so with `--x86-alternate`
+LLVM gets the reworked functions too.
+
+`GRAPH_ALLOCATOR` colors a graph of the registers that are live at the same
+time, joining the two sides of a copy if it can, as George and Appel
+describe in "Iterated Register Coalescing" (1996). A value live across a call
+gets a register the callee keeps, or goes to the stack.
 
 `SPILL_ALLOCATOR` gives every virtual register 8 bytes of the stack frame,
 loads operands into r10 and r11, or xmm14 and xmm15, before each instruction
@@ -41,9 +59,10 @@ A call whose exceptions the function handles names its handler's block, and
 `ELF_OBJECT` writes those calls to a table for ghūl's personality function to
 search.
 
-Pointers are always on the stack across a call, where the conservative
-collector finds them. Every function keeps a frame pointer, so one
-fixed description per function is enough for an exception to unwind through it.
+A pointer live across a call is on the stack or in a register the callee
+keeps, and the conservative collector scans both. Every function keeps a
+frame pointer and saves registers straight after setting it, so one fixed
+description per function is enough for an exception to unwind through it.
 
 ## What it leaves to LLVM
 
@@ -57,5 +76,7 @@ lists them in `<output>.x86.log`.
 - `dotnet run --project x86/tests` tests the parts on their own.
 - `ghul-test --config x86 integration-tests` builds the integration tests for
   llvm with this generator, using the native compiler in `hosts/llvm/`.
+- `ghul-test --config x86-optimised integration-tests` does the same with
+  inlining and simplification.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
   second function left to LLVM. This tests the calls between the two.

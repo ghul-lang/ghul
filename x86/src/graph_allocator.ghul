@@ -1,0 +1,772 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+    use Collections.VECTOR
+
+    use Ghul.Pipes
+
+    /// Allocates registers by coloring a graph that joins each two virtual
+    /// registers whose values are needed at the same time, as George and
+    /// Appel describe in "Iterated Register Coalescing" (1996).
+    ///
+    /// A copy whose two registers can share one is removed, if that can't
+    /// make the graph harder to color. A register that gets no color goes in
+    /// the stack frame, and the graph is made again.
+    ///
+    /// The real registers aren't nodes: each node has a mask of those it
+    /// can't be given.
+    class GRAPH_ALLOCATOR is
+        _function: MACHINE_FUNCTION
+
+        // The first register made to hold a spilled one for one instruction.
+        // Spilling these again would gain nothing.
+        _first_temporary: int
+
+        // What follows is made anew for each graph, indexed by register.
+        _states: VECTOR[NodeState]
+        _neighbors: VECTOR[LIST[int]]
+        _edges: SET[long]
+        _forbidden: VECTOR[long]
+        _degrees: VECTOR[int]
+        _aliases: VECTOR[int]
+        _colors: VECTOR[int]
+        _costs: VECTOR[double]
+        _moves_of: VECTOR[LIST[int]]
+
+        _moves: LIST[(to: int, from: int)]
+        _move_states: LIST[MoveState]
+
+        // Work to do. An entry may be out of date, which its state tells.
+        _to_simplify: LIST[int]
+        _to_coalesce: LIST[int]
+        _to_freeze: LIST[int]
+        _to_spill: LIST[int]
+
+        _removed: LIST[int]
+
+        // The registers a call preserves that this function uses so far.
+        _used: long
+
+        init(function: MACHINE_FUNCTION) is
+            _function = function
+            _first_temporary = function.register_count
+            _reset()
+        si
+
+        /// Rewrites the function to use only real registers.
+        allocate() is
+            for round in 0..40 do
+                _reset()
+                _build()
+                _color()
+
+                if !_spill() then
+                    _rename()
+                    return
+                fi
+            od
+
+            throw Ghul.InvalidOperationException("{_function.name}: registers still don't fit after every value was spilled")
+        si
+
+        _reset() is
+            let count = _function.register_count
+            let none = LIST[int]()
+
+            _states = repeat(NodeState.UNUSED) |> VECTOR(count)
+            _neighbors = repeat(none) |> VECTOR(count)
+            _edges = SET[long]()
+            _forbidden = repeat(0L) |> VECTOR(count)
+            _degrees = repeat(0) |> VECTOR(count)
+            _aliases = 0..count |> VECTOR()
+            _colors = repeat(-1) |> VECTOR(count)
+            _costs = repeat(0.0) |> VECTOR(count)
+            _moves_of = repeat(none) |> VECTOR(count)
+            _moves = LIST[(to: int, from: int)]()
+            _move_states = LIST[MoveState]()
+            _to_simplify = LIST[int]()
+            _to_coalesce = LIST[int]()
+            _to_freeze = LIST[int]()
+            _to_spill = LIST[int]()
+            _removed = LIST[int]()
+            _used = 0L
+        si
+
+        // The graph. Instructions whose results nothing uses are dropped on
+        // the way.
+        _build() is
+            let liveness = LIVENESS(_function)
+            let weights = _weights()
+            let across = LIST[int]()
+
+            let s mut = liveness.segments.count - 1
+
+            while s >= 0 do
+                let segment = liveness.segments[s]
+                let instructions = _function.blocks[segment.block].instructions
+                let live = liveness.live_out(segment)
+                let i mut = segment.end - 1
+
+                while i >= segment.start do
+                    if _is_unused(instructions[i], live) then
+                        instructions[i] = Instruction.NOTHING
+                    else
+                        _scan(instructions[i], live, weights[segment.block], across)
+                    fi
+
+                    i = i - 1
+                od
+
+                s = s - 1
+            od
+
+            for block in _function.blocks do
+                block.instructions = block.instructions |> filter(i => !isa Instruction.NOTHING(i)) |> LIST()
+            od
+
+            for register in Registers.FIRST_VIRTUAL.._function.register_count do
+                if _states[register] != NodeState.UNUSED then
+                    _degrees[register] = _neighbors[register].count + Bits.count(_forbidden[register] & _allocatable(register))
+                    _enlist(register)
+                fi
+            od
+        si
+
+        _is_unused(instruction: Instruction, live: REGISTER_SET) -> bool is
+            if !Operands.is_pure(instruction) then
+                return false
+            fi
+
+            for register in Operands.writes(instruction) do
+                if !Registers.is_virtual(register) \/ live[register] then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        // Joins what an instruction writes to what is live after it, then
+        // makes `live` what is live before it.
+        _scan(instruction: Instruction, live: REGISTER_SET, weight: double, across: LIST[int]) is
+            let written = Operands.writes(instruction)
+            let read = Operands.reads(instruction)
+
+            // A copy and what it was copied from hold the same value.
+            if let move: Instruction.MOVE = instruction then
+                live.remove(move.from)
+                _add_move(move.to, move.from)
+            fi
+
+            if written.count > 0 then
+                across.clear()
+                live.copy_virtual(across)
+
+                let real mut = 0L
+
+                for register in written do
+                    if Registers.is_virtual(register) then
+                        _use(register, weight)
+                        _forbid(register, live.real)
+
+                        for other in across do
+                            _join(register, other)
+                        od
+                    else
+                        real = real | (1L << register)
+                    fi
+                od
+
+                if real != 0L then
+                    for other in across do
+                        _forbid(other, real)
+                    od
+                fi
+
+                for register in written do
+                    live.remove(register)
+                od
+            fi
+
+            for register in read do
+                live.add(register)
+
+                if Registers.is_virtual(register) then
+                    _use(register, weight)
+                fi
+            od
+
+            // rdx is changed before the divisor is read.
+            if let divide: Instruction.DIVIDE = instruction /\ Registers.is_virtual(divide.divisor) then
+                _forbid(divide.divisor, 1L << Registers.number(Register.RDX))
+            fi
+        si
+
+        // How often each block is likely to run: ten times as often for each
+        // loop around it. A jump back to an earlier block is taken to make a
+        // loop of all the blocks between.
+        _weights() -> VECTOR[double] is
+            let positions = MAP[string, int]()
+            let result = repeat(1.0) |> VECTOR(_function.blocks.count)
+
+            for b in 0.._function.blocks.count do
+                positions[_function.blocks[b].name] = b
+            od
+
+            let loops = SET[int]()
+
+            for back in 1::_function.blocks.count do
+                let b = _function.blocks.count - back
+
+                for instruction in _function.blocks[b].instructions do
+                    if let target = Operands.target(instruction) /\ positions[target] <= b /\ loops.add(positions[target]) then
+                        for inside in positions[target]::b do
+                            if result[inside] < 1.0e6 then
+                                result[inside] = result[inside] * 10.0
+                            fi
+                        od
+                    fi
+                od
+            od
+
+            return result
+        si
+
+        _use(register: int, weight: double) is
+            if _states[register] == NodeState.UNUSED then
+                _states[register] = NodeState.INITIAL
+                _neighbors[register] = LIST[int]()
+                _moves_of[register] = LIST[int]()
+            fi
+
+            _costs[register] = _costs[register] + weight
+        si
+
+        _forbid(register: int, real: long) is
+            _forbidden[register] = _forbidden[register] | real
+        si
+
+        _add_move(to: int, from: int) is
+            if to == from \/ !_can_share(to, from) then
+                return
+            fi
+
+            let index = _moves.count
+
+            _moves.add((to, from))
+            _move_states.add(MoveState.WAITING)
+            _to_coalesce.add(index)
+
+            for register in [to, from] do
+                if Registers.is_virtual(register) then
+                    _use(register, 0.0)
+                    _moves_of[register].add(index)
+                fi
+            od
+        si
+
+        _can_share(a: int, b: int) -> bool =>
+            if Registers.is_virtual(a) then
+                Registers.is_virtual(b) \/ ((_allocatable(a) >> b) & 1L) != 0L
+            else
+                Registers.is_virtual(b) /\ ((_allocatable(b) >> a) & 1L) != 0L
+            fi
+
+        // Joins two registers unless they are joined already, are the same or
+        // are of different kinds. Returns whether it did.
+        _join(a: int, b: int) -> bool is
+            if a == b \/ _function.is_vector(a) != _function.is_vector(b) \/ !_edges.add(_edge(a, b)) then
+                return false
+            fi
+
+            // One not yet met on the way back through the code is met later.
+            _use(a, 0.0)
+            _use(b, 0.0)
+            _neighbors[a].add(b)
+            _neighbors[b].add(a)
+
+            return true
+        si
+
+        _edge(a: int, b: int) -> long =>
+            if a < b then (long(a) << 32) | long(b) else (long(b) << 32) | long(a) fi
+
+        // The real registers of a register's kind.
+        _allocatable(register: int) -> long =>
+            if _function.is_vector(register) then Registers.allocatable_vectors else Registers.allocatable fi
+
+        _color_count(register: int) -> int => if _function.is_vector(register) then 16 else 14 fi
+
+        _color() is
+            do
+                if _to_simplify.count > 0 then
+                    let register = _take(_to_simplify)
+
+                    if _states[register] == NodeState.TO_SIMPLIFY then
+                        _simplify(register)
+                    fi
+                elif _to_coalesce.count > 0 then
+                    let move = _take(_to_coalesce)
+
+                    if _move_states[move] == MoveState.WAITING then
+                        _coalesce(move)
+                    fi
+                elif _to_freeze.count > 0 then
+                    let register = _take(_to_freeze)
+
+                    if _states[register] == NodeState.TO_FREEZE then
+                        _give_up_moves(register)
+                        _enlist(register, NodeState.TO_SIMPLIFY)
+                    fi
+                elif !_choose_spill() then
+                    break
+                fi
+            od
+
+            _assign()
+        si
+
+        _take(list: LIST[int]) -> int is
+            let result = list[list.count - 1]
+
+            list.remove_at(list.count - 1)
+
+            return result
+        si
+
+        // Puts a register on the list its degree and moves call for.
+        _enlist(register: int) is
+            _enlist(
+                register,
+                if _degrees[register] >= _color_count(register) then NodeState.TO_SPILL
+                elif _is_moved(register) then NodeState.TO_FREEZE
+                else NodeState.TO_SIMPLIFY fi)
+        si
+
+        _enlist(register: int, state: NodeState) is
+            if _states[register] == state then
+                return
+            fi
+
+            _states[register] = state
+
+            case state
+            when NodeState.TO_SIMPLIFY then _to_simplify.add(register)
+            when NodeState.TO_FREEZE then _to_freeze.add(register)
+            else _to_spill.add(register)
+            esac
+        si
+
+        // Whether a copy to or from the register may still be removed.
+        _is_moved(register: int) -> bool is
+            for move in _moves_of[register] do
+                if _move_states[move] == MoveState.WAITING \/ _move_states[move] == MoveState.ACTIVE then
+                    return true
+                fi
+            od
+
+            return false
+        si
+
+        // Whether a register is still in the graph.
+        _is_present(register: int) -> bool =>
+            _states[register] != NodeState.REMOVED /\ _states[register] != NodeState.COALESCED
+
+        _simplify(register: int) is
+            _states[register] = NodeState.REMOVED
+            _removed.add(register)
+
+            for other in _neighbors[register] do
+                if _is_present(other) then
+                    _lower_degree(other)
+                fi
+            od
+        si
+
+        _lower_degree(register: int) is
+            let degree = _degrees[register]
+
+            _degrees[register] = degree - 1
+
+            if degree == _color_count(register) then
+                _retry_moves(register)
+
+                for other in _neighbors[register] do
+                    if _is_present(other) then
+                        _retry_moves(other)
+                    fi
+                od
+
+                if _states[register] == NodeState.TO_SPILL then
+                    _enlist(register)
+                fi
+            fi
+        si
+
+        _retry_moves(register: int) is
+            for move in _moves_of[register] do
+                if _move_states[move] == MoveState.ACTIVE then
+                    _move_states[move] = MoveState.WAITING
+                    _to_coalesce.add(move)
+                fi
+            od
+        si
+
+        _coalesce(move: int) is
+            let (to, from) = _moves[move]
+            let a = _root(to)
+            let b = _root(from)
+
+            // A real register is always the one kept.
+            let (kept, merged) = if Registers.is_virtual(b) then (a, b) else (b, a) fi
+
+            if kept == merged then
+                _move_states[move] = MoveState.DONE
+                _maybe_simplify(kept)
+            elif !Registers.is_virtual(merged) \/ _interferes(kept, merged) then
+                _move_states[move] = MoveState.DONE
+                _maybe_simplify(kept)
+                _maybe_simplify(merged)
+            elif _is_safe(kept, merged) then
+                _move_states[move] = MoveState.DONE
+                _merge(kept, merged)
+                _maybe_simplify(kept)
+            else
+                _move_states[move] = MoveState.ACTIVE
+            fi
+        si
+
+        _root(register: int) -> int is
+            let result mut = register
+
+            while _aliases[result] != result do
+                result = _aliases[result]
+            od
+
+            return result
+        si
+
+        _interferes(kept: int, merged: int) -> bool =>
+            if Registers.is_virtual(kept) then
+                _edges.contains(_edge(kept, merged))
+            else
+                ((_forbidden[merged] >> kept) & 1L) != 0L
+            fi
+
+        // Whether merging can't turn a graph that can be colored into one
+        // that can't: every neighbor `merged` brings either will be
+        // simplified away or is already a neighbor of `kept`, or the result
+        // has too few neighbors that won't be simplified to matter.
+        _is_safe(kept: int, merged: int) -> bool is
+            let is_real = !Registers.is_virtual(kept)
+            let brings_none mut = is_real \/ (_forbidden[merged] & _allocatable(merged) & \_forbidden[kept]) == 0L
+
+            if brings_none then
+                for other in _neighbors[merged] do
+                    if _is_present(other) /\ _degrees[other] >= _color_count(other) /\ !_interferes(kept, other) then
+                        brings_none = false
+                        break
+                    fi
+                od
+            fi
+
+            if brings_none \/ is_real then
+                return brings_none
+            fi
+
+            let lasting mut = Bits.count((_forbidden[kept] | _forbidden[merged]) & _allocatable(kept))
+
+            for other in _neighbors[kept] do
+                if _is_present(other) then
+                    let degree = _degrees[other] - (if _interferes(merged, other) then 1 else 0 fi)
+
+                    if degree >= _color_count(other) then
+                        lasting = lasting + 1
+                    fi
+                fi
+            od
+
+            for other in _neighbors[merged] do
+                if _is_present(other) /\ _degrees[other] >= _color_count(other) /\ !_interferes(kept, other) then
+                    lasting = lasting + 1
+                fi
+            od
+
+            return lasting < _color_count(kept)
+        si
+
+        _merge(kept: int, merged: int) is
+            _states[merged] = NodeState.COALESCED
+            _aliases[merged] = kept
+
+            if !Registers.is_virtual(kept) then
+                for other in _neighbors[merged] do
+                    if _is_present(other) then
+                        if _interferes(kept, other) then
+                            _lower_degree(other)
+                        else
+                            _forbid(other, 1L << kept)
+                        fi
+                    fi
+                od
+
+                return
+            fi
+
+            _retry_moves(merged)
+            _moves_of[kept].add_range(_moves_of[merged])
+            _costs[kept] = _costs[kept] + _costs[merged]
+
+            let added = _forbidden[merged] & \_forbidden[kept] & _allocatable(kept)
+
+            _forbid(kept, _forbidden[merged])
+            _degrees[kept] = _degrees[kept] + Bits.count(added)
+
+            for other in _neighbors[merged] do
+                if _is_present(other) then
+                    if _join(kept, other) then
+                        _degrees[kept] = _degrees[kept] + 1
+                    else
+                        _lower_degree(other)
+                    fi
+                fi
+            od
+
+            if _degrees[kept] >= _color_count(kept) /\ _states[kept] == NodeState.TO_FREEZE then
+                _enlist(kept, NodeState.TO_SPILL)
+            fi
+        si
+
+        _maybe_simplify(register: int) is
+            if
+                Registers.is_virtual(register) /\
+                _states[register] == NodeState.TO_FREEZE /\
+                _degrees[register] < _color_count(register) /\
+                !_is_moved(register)
+            then
+                _enlist(register, NodeState.TO_SIMPLIFY)
+            fi
+        si
+
+        // Leaves the register's copies in the code.
+        _give_up_moves(register: int) is
+            for move in _moves_of[register] do
+                if _move_states[move] == MoveState.WAITING \/ _move_states[move] == MoveState.ACTIVE then
+                    _move_states[move] = MoveState.DONE
+
+                    let (to, from) = _moves[move]
+
+                    _maybe_simplify(_root(to))
+                    _maybe_simplify(_root(from))
+                fi
+            od
+        si
+
+        // Takes the register that costs least to keep in memory for the
+        // neighbors it frees out of the graph. It still gets a register if
+        // its neighbors turn out to leave one.
+        _choose_spill() -> bool is
+            let best mut = -1
+            let best_cost mut = 0.0
+            let kept mut = 0
+
+            for register in _to_spill do
+                if _states[register] == NodeState.TO_SPILL then
+                    _to_spill[kept] = register
+                    kept = kept + 1
+
+                    let cost =
+                        if register >= _first_temporary then 1.0e300
+                        else _costs[register] / double(_degrees[register]) fi
+
+                    if best < 0 \/ cost < best_cost then
+                        best = register
+                        best_cost = cost
+                    fi
+                fi
+            od
+
+            _to_spill.remove_range(kept, _to_spill.count - kept)
+
+            if best < 0 then
+                return false
+            fi
+
+            _give_up_moves(best)
+            _enlist(best, NodeState.TO_SIMPLIFY)
+
+            return true
+        si
+
+        _assign() is
+            while _removed.count > 0 do
+                let register = _take(_removed)
+                let free mut = _allocatable(register) & \_forbidden[register]
+
+                for other in _neighbors[register] do
+                    let color = _color_of(other)
+
+                    if color >= 0 then
+                        free = free & \(1L << color)
+                    fi
+                od
+
+                if free != 0L then
+                    let color = _pick(free)
+
+                    _colors[register] = color
+                    _used = _used | ((1L << color) & Registers.preserved)
+                fi
+            od
+        si
+
+        // A register a call may change costs nothing to use, and one it
+        // preserves costs nothing more once it is used.
+        _pick(free: long) -> int is
+            let unsaved = free & \Registers.preserved
+
+            if unsaved != 0L then
+                return Bits.lowest(unsaved)
+            fi
+
+            let saved = free & _used
+
+            return Bits.lowest(if saved != 0L then saved else free fi)
+        si
+
+        _color_of(register: int) -> int is
+            let root = _root(register)
+
+            return if Registers.is_virtual(root) then _colors[root] else root fi
+        si
+
+        // Moves each register without a color to the stack frame. Returns
+        // whether there was one.
+        _spill() -> bool is
+            let slots = MAP[int, int]()
+
+            for register in Registers.FIRST_VIRTUAL.._states.count do
+                if _states[register] == NodeState.REMOVED /\ _colors[register] < 0 then
+                    slots[register] = _function.new_slot(8, 8)
+                fi
+            od
+
+            if slots.count == 0 then
+                return false
+            fi
+
+            for block in _function.blocks do
+                let output = LIST[Instruction]()
+
+                for instruction in block.instructions do
+                    _spill(instruction, slots, output)
+                od
+
+                block.instructions = output
+            od
+
+            return true
+        si
+
+        _spill(instruction: Instruction, slots: MAP[int, int], output: LIST[Instruction]) is
+            if let move: Instruction.MOVE = instruction then
+                let to = _slot_of(move.to, slots)
+                let from = _slot_of(move.from, slots)
+
+                if to >= 0 /\ from < 0 then
+                    output.add(Instruction.STORE(8, Address.FRAME(to, 0), move.from))
+                    return
+                elif from >= 0 /\ to < 0 then
+                    output.add(Instruction.LOAD(8, move.to, Address.FRAME(from, 0)))
+                    return
+                elif to >= 0 /\ to == from then
+                    return
+                fi
+            fi
+
+            let temporaries = MAP[int, int]()
+
+            for register in Operands.reads(instruction) do
+                let slot = _slot_of(register, slots)
+
+                if slot >= 0 /\ !temporaries.contains_key(register) then
+                    let temporary = _function.new_register(_function.is_vector(register))
+
+                    temporaries[register] = temporary
+                    output.add(Instruction.LOAD(8, temporary, Address.FRAME(slot, 0)))
+                fi
+            od
+
+            let stores = LIST[Instruction]()
+
+            for register in Operands.writes(instruction) do
+                let slot = _slot_of(register, slots)
+
+                if slot >= 0 then
+                    if !temporaries.contains_key(register) then
+                        temporaries[register] = _function.new_register(_function.is_vector(register))
+                    fi
+
+                    stores.add(Instruction.STORE(8, Address.FRAME(slot, 0), temporaries[register]))
+                fi
+            od
+
+            if temporaries.count == 0 then
+                output.add(instruction)
+            else
+                output.add(Operands.rename(instruction, r => if temporaries.contains_key(r) then temporaries[r] else r fi))
+                output.add_range(stores)
+            fi
+        si
+
+        _slot_of(register: int, slots: MAP[int, int]) -> int is
+            if !Registers.is_virtual(register) then
+                return -1
+            fi
+
+            let slot: int mut
+
+            return if slots.try_get_value(_root(register), slot ref) then slot else -1 fi
+        si
+
+        _rename() is
+            for block in _function.blocks do
+                for i in 0..block.instructions.count do
+                    block.instructions[i] = Operands.rename(block.instructions[i], r => if Registers.is_virtual(r) then _color_of(r) else r fi)
+                od
+            od
+
+            for register in 0..Registers.FIRST_VECTOR do
+                if ((_used >> register) & 1L) != 0L then
+                    _function.saved.add(register)
+                fi
+            od
+        si
+    si
+
+    enum NodeState is
+        UNUSED,
+        INITIAL,
+        TO_SIMPLIFY,
+        TO_FREEZE,
+        TO_SPILL,
+
+        // Out of the graph, waiting for a color or given one.
+        REMOVED,
+
+        // Out of the graph, sharing the register of its alias.
+        COALESCED
+    si
+
+    enum MoveState is
+        // Not yet tried since something near it changed.
+        WAITING,
+
+        // Tried, and not safe to remove for now.
+        ACTIVE,
+
+        // Removed, or left in the code for good.
+        DONE
+    si
+si

@@ -101,8 +101,13 @@ namespace X86 is
 
         /// Reads `size` bytes at `base + displacement`, clearing the rest of
         /// the register.
-        load(size: int, to: Register, base: Register, displacement: int) is
-            _prefix(size == 8, cast int(to), base, false)
+        load(size: int, to: Register, base: Register, displacement: int) =>
+            load(size, to, PLACE(base, displacement))
+
+        /// Reads `size` bytes at a place in memory, clearing the rest of the
+        /// register.
+        load(size: int, to: Register, from: PLACE) is
+            _prefix(size == 8, cast int(to), from, false)
 
             case size
             when 1 then
@@ -115,26 +120,34 @@ namespace X86 is
                 code.write_8(0x8B)
             esac
 
-            _memory(cast int(to), base, displacement)
+            _memory(cast int(to), from)
         si
 
         /// Writes the low `size` bytes of a register at `base +
         /// displacement`.
-        store(size: int, base: Register, displacement: int, from: Register) is
+        store(size: int, base: Register, displacement: int, from: Register) =>
+            store(size, PLACE(base, displacement), from)
+
+        /// Writes the low `size` bytes of a register at a place in memory.
+        store(size: int, to: PLACE, from: Register) is
             if size == 2 then
                 code.write_8(0x66)
             fi
 
-            _prefix(size == 8, cast int(from), base, size == 1 /\ cast int(from) >= 4)
+            _prefix(size == 8, cast int(from), to, size == 1 /\ cast int(from) >= 4)
             code.write_8(if size == 1 then 0x88 else 0x89 fi)
-            _memory(cast int(from), base, displacement)
+            _memory(cast int(from), to)
         si
 
         /// `lea to, [base + displacement]`.
-        load_address(to: Register, base: Register, displacement: int) is
-            _prefix(true, cast int(to), base, false)
+        load_address(to: Register, base: Register, displacement: int) =>
+            load_address(to, PLACE(base, displacement))
+
+        /// `lea to, [place]`.
+        load_address(to: Register, place: PLACE) is
+            _prefix(true, cast int(to), place, false)
             code.write_8(0x8D)
-            _memory(cast int(to), base, displacement)
+            _memory(cast int(to), place)
         si
 
         /// Loads the address of a symbol in the same executable.
@@ -149,6 +162,25 @@ namespace X86 is
         /// or only setting the flags for `CMP`.
         arithmetic(operator: Arithmetic, wide: bool, to: Register, from: Register) is
             _registers(wide, cast int(operator), from, to)
+        si
+
+        /// Applies `operator` to a register and a constant.
+        arithmetic(operator: Arithmetic, wide: bool, to: Register, number: int) is
+            let is_short = number >= -128 /\ number <= 127
+
+            _single(wide, if is_short then 0x83 else 0x81 fi, cast int(operator) >> 3, to)
+
+            if is_short then
+                code.write_8(number)
+            else
+                code.write_32(number)
+            fi
+        si
+
+        /// Shifts by a constant count.
+        shift(operator: Shift, wide: bool, value: Register, count: int) is
+            _single(wide, 0xC1, cast int(operator), value)
+            code.write_8(count)
         si
 
         /// `sub rsp, amount`.
@@ -280,14 +312,22 @@ namespace X86 is
 
         /// Reads a double, or a single if not `wide`, at `base +
         /// displacement`.
-        load(wide: bool, to: VectorRegister, base: Register, displacement: int) is
-            _vector_memory(wide, 0x10, to, base, displacement)
+        load(wide: bool, to: VectorRegister, base: Register, displacement: int) =>
+            load(wide, to, PLACE(base, displacement))
+
+        /// Reads a double, or a single if not `wide`, at a place in memory.
+        load(wide: bool, to: VectorRegister, from: PLACE) is
+            _vector_memory(wide, 0x10, to, from)
         si
 
         /// Writes a double, or a single if not `wide`, at `base +
         /// displacement`.
-        store(wide: bool, base: Register, displacement: int, from: VectorRegister) is
-            _vector_memory(wide, 0x11, from, base, displacement)
+        store(wide: bool, base: Register, displacement: int, from: VectorRegister) =>
+            store(wide, PLACE(base, displacement), from)
+
+        /// Writes a double, or a single if not `wide`, at a place in memory.
+        store(wide: bool, to: PLACE, from: VectorRegister) is
+            _vector_memory(wide, 0x11, from, to)
         si
 
         /// Applies `operator` to two doubles, or singles if not `wide`,
@@ -332,7 +372,7 @@ namespace X86 is
         _x87(wide: bool, extension: int, base: Register, displacement: int) is
             _prefix(false, 0, base, false)
             code.write_8(if wide then 0xDD else 0xD9 fi)
-            _memory(extension, base, displacement)
+            _memory(extension, PLACE(base, displacement))
         si
 
         // What tells an instruction on a double from one on a single.
@@ -347,12 +387,12 @@ namespace X86 is
             _extended(wide, opcode, cast Register(reg), cast Register(other), false)
         si
 
-        _vector_memory(wide: bool, opcode: int, value: VectorRegister, base: Register, displacement: int) is
+        _vector_memory(wide: bool, opcode: int, value: VectorRegister, place: PLACE) is
             code.write_8(_scalar_prefix(wide))
-            _prefix(false, cast int(value), base, false)
+            _prefix(false, cast int(value), place, false)
             code.write_8(0x0F)
             code.write_8(opcode)
-            _memory(cast int(value), base, displacement)
+            _memory(cast int(value), place)
         si
 
         /// Sends exceptions thrown by the call that starts at `start` and
@@ -393,7 +433,7 @@ namespace X86 is
             fi
 
             code.write_8(if size == 1 then opcode - 1 else opcode fi)
-            _memory(cast int(reg), base, displacement)
+            _memory(cast int(reg), PLACE(base, displacement))
         si
 
         /// `push value`.
@@ -438,12 +478,16 @@ namespace X86 is
         // The REX prefix, where one is needed: for a 64-bit operation, for
         // r8 to r15, and to name the low byte of rsp, rbp, rsi or rdi, which
         // without a prefix means ah, ch, dh or bh.
-        _prefix(wide: bool, reg: int, other: Register, names_low_byte: bool) is
-            let rm = cast int(other)
+        _prefix(wide: bool, reg: int, other: Register, names_low_byte: bool) =>
+            _prefix(wide, reg, PLACE(other, 0), names_low_byte)
+
+        _prefix(wide: bool, reg: int, place: PLACE, names_low_byte: bool) is
+            let rm = cast int(place.base)
 
             let bits =
                 (if wide then 8 else 0 fi) |
                 (if reg >= 8 then 4 else 0 fi) |
+                (if place.scale != 0 /\ cast int(place.index) >= 8 then 2 else 0 fi) |
                 (if rm >= 8 then 1 else 0 fi)
 
             if bits != 0 \/ names_low_byte then
@@ -470,23 +514,46 @@ namespace X86 is
             code.write_8(0xC0 | (extension << 3) | (cast int(value) & 7))
         si
 
-        // The operand `[base + displacement]`. A base of rsp or r12 needs a
-        // scale byte, since its number in the first byte means one follows.
-        _memory(reg: int, base: Register, displacement: int) is
-            let low = cast int(base) & 7
-            let is_short = displacement >= -128 /\ displacement <= 127
+        // A place in memory as an operand. A scale byte follows the first one
+        // if there is an index, and for a base of rsp or r12, whose number in
+        // the first byte means that one does.
+        _memory(reg: int, place: PLACE) is
+            let base = cast int(place.base) & 7
+            let is_indexed = place.scale != 0
+            let is_short = place.displacement >= -128 /\ place.displacement <= 127
 
-            code.write_8((if is_short then 0x40 else 0x80 fi) | ((reg & 7) << 3) | low)
+            code.write_8(
+                (if is_short then 0x40 else 0x80 fi) | ((reg & 7) << 3) | (if is_indexed then 4 else base fi))
 
-            if low == 4 then
+            if is_indexed then
+                let scale =
+                    case place.scale
+                    when 1 then 0
+                    when 2 then 1
+                    when 4 then 2
+                    else 3
+                    esac
+
+                code.write_8((scale << 6) | ((cast int(place.index) & 7) << 3) | base)
+            elif base == 4 then
                 code.write_8(0x24)
             fi
 
             if is_short then
-                code.write_8(displacement)
+                code.write_8(place.displacement)
             else
-                code.write_32(displacement)
+                code.write_32(place.displacement)
             fi
+        si
+    si
+
+    /// A place in memory: `displacement` bytes from the address in `base`,
+    /// and `scale` times the number in `index` past that. With a scale of
+    /// zero there is no index. Otherwise it is 1, 2, 4 or 8, and the index
+    /// can't be rsp.
+    struct PLACE(base: Register public, displacement: int public, index: Register public, scale: int public) is
+        init(base: Register, displacement: int) is
+            self.init(base, displacement, Register.RAX, 0)
         si
     si
 si

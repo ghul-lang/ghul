@@ -36,6 +36,19 @@ namespace X86 is
         // The frame slot of each alloca's storage.
         _storage: MAP[string, int]
 
+        // The allocas kept in registers instead, and the registers of each.
+        // Unlike a value's, these are written more than once.
+        _promotion: PROMOTION
+        _promoted: MAP[string, ARRAY[int]]
+
+        // The values that are addresses an instruction can work out itself.
+        _addresses: MAP[string, Address]
+
+        // What the next branch tests, where the instructions that work it out
+        // are folded into it, and whether it goes the other way.
+        _condition: Operation?
+        _is_negated: bool
+
         init(module: LLVM.MODULE, function: LLVM.FUNCTION) is
             _module = module
             _function = function
@@ -44,6 +57,9 @@ namespace X86 is
             _block = MACHINE_BLOCK("")
             _registers = MAP[string, ARRAY[int]]()
             _storage = MAP[string, int]()
+            _promotion = PROMOTION(function, _layout)
+            _promoted = MAP[string, ARRAY[int]]()
+            _addresses = MAP[string, Address]()
         si
 
         /// The function's machine instructions.
@@ -68,16 +84,193 @@ namespace X86 is
                     _parameters()
                 fi
 
-                for instruction in block.instructions do
+                let n mut = 0
+
+                while n < block.instructions.count do
+                    let instruction = block.instructions[n]
+
+                    let folded = _fold_condition(block, n)
+
+                    if folded > 0 then
+                        n = n + folded
+                        continue
+                    fi
+
                     if let result: Value.LOCAL = instruction.result then
                         _registers_of(result)
                     fi
 
                     _select(instruction.operation)
+                    n = n + 1
                 od
             od
 
+            _arrange_blocks()
+
             return _machine
+        si
+
+        // If the instructions from `start` only work out the condition of the
+        // branch after them, sets up `_condition` for the branch and returns
+        // how many there are. Otherwise returns 0.
+        _fold_condition(block: LLVM.BLOCK, start: int) -> int is
+            let first = block.instructions[start].operation
+            let next mut = start
+            let is_negated mut = false
+            let name mut = ""
+
+            if let compare: Operation.INTEGER_COMPARE = first then
+                name = compare.result
+                next = start + 1
+
+                if _promotion.uses_of(name) != 1 then
+                    return 0
+                fi
+            fi
+
+            while let negation: Operation.BINARY = block.instructions[next].operation /\ _is_negation(negation, name) do
+                name = negation.result
+                is_negated = !is_negated
+                next = next + 1
+
+                if _promotion.uses_of(name) != 1 then
+                    return 0
+                fi
+            od
+
+            if
+                let branch: Operation.CONDITIONAL_BRANCH = block.instructions[next].operation,
+                    condition: Value.LOCAL = branch.condition /\
+                condition.name =~ name /\
+                next > start
+            then
+                _condition = first
+                _is_negated = is_negated
+
+                return next - start
+            fi
+
+            return 0
+        si
+
+        // Whether an operation negates the `i1` called `name`, or any `i1` if
+        // that is empty.
+        _is_negation(operation: Operation.BINARY, name: string) -> bool =>
+            operation.operator == LLVM.BinaryOperator.XOR /\
+            operation.right.type =~ Types.i1 /\
+            (_constant(operation.right) ?? 0L) != 0L /\
+            (if let local: Value.LOCAL = operation.left then name =~ "" \/ name =~ local.name else false fi)
+
+        _opposite(condition: Condition) -> Condition => cast Condition(cast int(condition) ^ 1)
+
+        // Takes out the blocks nothing goes to, and puts the rest in the order
+        // they are laid out in.
+        _arrange_blocks() is
+            let blocks = MAP[string, MACHINE_BLOCK]()
+            let reached = Collections.SET[string]()
+            let waiting = LIST[MACHINE_BLOCK]()
+
+            for block in _machine.blocks do
+                blocks[block.name] = block
+            od
+
+            _skip_jumps(blocks)
+
+            waiting.add(_machine.blocks[0])
+            reached.add(_machine.blocks[0].name)
+
+            while waiting.count > 0 do
+                let block = waiting[waiting.count - 1]
+
+                waiting.remove_at(waiting.count - 1)
+
+                for instruction in block.instructions do
+                    if let target = Operands.target(instruction) /\ reached.add(target) then
+                        waiting.add(blocks[target])
+                    fi
+                od
+            od
+
+            let kept = LIST[MACHINE_BLOCK]()
+            let seldom = LIST[MACHINE_BLOCK]()
+            let placed = Collections.SET[string]()
+
+            for first in _machine.blocks do
+                let block: MACHINE_BLOCK? mut = first
+
+                // Each block is followed by one it goes to, if there is one
+                // left, so that it needs no jump to it.
+                while let b = block /\ reached.contains(b.name) /\ placed.add(b.name) do
+                    // A block that ends by throwing seldom runs, so it goes
+                    // last, out of the way of the rest.
+                    if kept.count > 0 /\ isa Instruction.TRAP(b.instructions[b.instructions.count - 1]) then
+                        seldom.add(b)
+                        block = null
+                    else
+                        kept.add(b)
+                        block = _follower_of(b, blocks, placed)
+                    fi
+                od
+            od
+
+            kept.add_range(seldom)
+
+            _machine.blocks.clear()
+            _machine.blocks.add_range(kept)
+        si
+
+        _follower_of(block: MACHINE_BLOCK, blocks: MAP[string, MACHINE_BLOCK], placed: Collections.SET[string]) -> MACHINE_BLOCK? is
+            let i mut = block.instructions.count - 1
+
+            while i >= 0 do
+                let instruction = block.instructions[i]
+
+                if !isa Instruction.JUMP(instruction) /\ !isa Instruction.JUMP_IF(instruction) then
+                    return null
+                fi
+
+                if let target = Operands.target(instruction) /\ !placed.contains(target) then
+                    let next = blocks[target]
+
+                    if !isa Instruction.TRAP(next.instructions[next.instructions.count - 1]) then
+                        return next
+                    fi
+                fi
+
+                i = i - 1
+            od
+
+            return null
+        si
+
+        // Sends each jump to a block that is only a jump on to where that one
+        // goes.
+        _skip_jumps(blocks: MAP[string, MACHINE_BLOCK]) is
+            let final = (name: string) -> string is
+                let result mut = name
+
+                for step in 0..10 do
+                    if let jump: Instruction.JUMP = blocks[result].instructions[0] then
+                        result = jump.target
+                    else
+                        break
+                    fi
+                od
+
+                return result
+            si
+
+            for block in _machine.blocks do
+                for i in 0..block.instructions.count do
+                    case block.instructions[i]
+                    when jump: Instruction.JUMP then
+                        block.instructions[i] = Instruction.JUMP(final(jump.target))
+                    when jump: Instruction.JUMP_IF then
+                        block.instructions[i] = Instruction.JUMP_IF(jump.condition, final(jump.target))
+                    else
+                    esac
+                od
+            od
         si
 
         // Every alloca is given its storage first, since a block can use
@@ -90,6 +283,11 @@ namespace X86 is
                         // once, and each run makes new storage.
                         if alloca.count? \/ i > 0 then
                             throw UnsupportedException("an alloca whose size isn't fixed")
+                        fi
+
+                        if let scalars = _promotion.scalars_of(alloca.result) then
+                            _promoted[alloca.result] = scalars |> map(s => _machine.new_register(_is_float(s.type))) |> ARRAY()
+                            continue
                         fi
 
                         let natural = _layout.alignment_of(alloca.type)
@@ -168,11 +366,29 @@ namespace X86 is
             when _: Operation.DEBUG_DECLARE then
                 return
             when load: Operation.LOAD then
+                let results = _registers_of(load.result, load.type)
+
+                if let place = _promoted_registers(load.pointer, load.type) then
+                    for i in 0..results.count do
+                        _add(Instruction.MOVE(results[i], place[i]))
+                    od
+
+                    return
+                fi
+
                 // An ordinary load is already ordered as strongly as an
                 // atomic one on x86-64.
-                _load(_registers_of(load.result, load.type), load.type, _address_of(load.pointer))
+                _load(results, load.type, _address_of(load.pointer))
             when store: Operation.STORE then
                 let values = _read_all(store.value)
+
+                if let place = _promoted_registers(store.pointer, store.value.type) then
+                    for i in 0..values.count do
+                        _add(Instruction.MOVE(place[i], values[i]))
+                    od
+
+                    return
+                fi
 
                 _store(_address_of(store.pointer), store.value.type, values)
 
@@ -220,8 +436,23 @@ namespace X86 is
             when branch: Operation.BRANCH then
                 _add(Instruction.JUMP(branch.target))
             when branch: Operation.CONDITIONAL_BRANCH then
-                _add(Instruction.TEST(_read(branch.condition)))
-                _add(Instruction.JUMP_IF(Condition.NOT_EQUAL, branch.if_true))
+                let condition mut = Condition.NOT_EQUAL
+
+                if let compare: Operation.INTEGER_COMPARE = _condition then
+                    condition = _set_flags(compare)
+                elif let negation: Operation.BINARY = _condition then
+                    _add(Instruction.TEST(_read(negation.left)))
+                else
+                    _add(Instruction.TEST(_read(branch.condition)))
+                fi
+
+                if _is_negated then
+                    condition = _opposite(condition)
+                fi
+
+                _condition = null
+                _is_negated = false
+                _add(Instruction.JUMP_IF(condition, branch.if_true))
                 _add(Instruction.JUMP(branch.if_false))
             when switch: Operation.SWITCH then
                 let subject = _read(switch.value)
@@ -276,6 +507,11 @@ namespace X86 is
         si
 
         _element_pointer(address: Operation.GET_ELEMENT_POINTER) is
+            // The loads and stores through it name the registers themselves.
+            if _promotion.place_of(address.pointer)? then
+                return
+            fi
+
             let result = _register_of(address.result)
             let type mut = address.source
             let displacement mut = 0L
@@ -310,18 +546,24 @@ namespace X86 is
                     _read_into(offset, index)
                     _sign_extend(offset, _width_of(index.type))
 
-                    if scale != 1L then
-                        _add(Instruction.MULTIPLY(true, offset, _load_constant(scale)))
+                    let is_scaled = scale == 1L \/ scale == 2L \/ scale == 4L \/ scale == 8L
+
+                    if !is_scaled then
+                        _multiply(offset, scale, true)
                     fi
 
-                    _add(Instruction.ADDRESS(result, base))
-                    _add(Instruction.ARITHMETIC(Arithmetic.ADD, true, result, offset))
-                    base = Address.BASED(result, 0)
+                    let start = _unindexed(base)
+
+                    base = Address.INDEXED(start.base, offset, if is_scaled then int(scale) else 1 fi, start.displacement)
                 fi
             od
 
             if displacement >= -0x4000_0000L /\ displacement <= 0x4000_0000L then
-                _add(Instruction.ADDRESS(result, _displace(base, cast int(displacement))))
+                base = _displace(base, cast int(displacement))
+                _add(Instruction.ADDRESS(result, base))
+
+                // Whatever uses the address can work it out itself.
+                _addresses[address.result] = base
             else
                 let distance = _load_constant(displacement)
 
@@ -347,10 +589,15 @@ namespace X86 is
             when LLVM.BinaryOperator.OR then _arithmetic(Arithmetic.OR, binary, result, width)
             when LLVM.BinaryOperator.XOR then _arithmetic(Arithmetic.XOR, binary, result, width)
             when LLVM.BinaryOperator.MUL then
-                let operand = _read(binary.right)
+                if let number = _immediate(binary.right, width, false) then
+                    _read_into(result, binary.left)
+                    _multiply(result, long(number), width == 64)
+                else
+                    let operand = _read(binary.right)
 
-                _read_into(result, binary.left)
-                _add(Instruction.MULTIPLY(width == 64, result, operand))
+                    _read_into(result, binary.left)
+                    _add(Instruction.MULTIPLY(width == 64, result, operand))
+                fi
             when LLVM.BinaryOperator.SHL then _shift(Shift.LEFT, binary, result, width)
             when LLVM.BinaryOperator.LSHR then _shift(Shift.RIGHT_LOGICAL, binary, result, width)
             when LLVM.BinaryOperator.ASHR then _shift(Shift.RIGHT_ARITHMETIC, binary, result, width)
@@ -362,10 +609,15 @@ namespace X86 is
                 throw UnsupportedException("a floating point operator on integers")
             esac
 
-            // A 32-bit operation clears the bits above its result itself.
-            if width < 32 then
-                _normalize(result, width)
-            fi
+            // A 32-bit operation clears the bits above its result itself, and
+            // these can't set one that is clear in both operands.
+            case binary.operator
+            when LLVM.BinaryOperator.AND, LLVM.BinaryOperator.OR, LLVM.BinaryOperator.XOR then
+            else
+                if width < 32 then
+                    _normalize(result, width)
+                fi
+            esac
         si
 
         _float_binary(binary: Operation.BINARY, wide: bool) is
@@ -460,10 +712,61 @@ namespace X86 is
         si
 
         _arithmetic(operator: Arithmetic, binary: Operation.BINARY, result: int, width: int) is
+            if let number = _immediate(binary.right, width, false) then
+                _read_into(result, binary.left)
+                _add(Instruction.ARITHMETIC_CONSTANT(operator, width == 64, result, number))
+                return
+            fi
+
             let operand = _read(binary.right)
 
             _read_into(result, binary.left)
             _add(Instruction.ARITHMETIC(operator, width == 64, result, operand))
+        si
+
+        // Multiplies a register by a constant.
+        _multiply(register: int, number: long, wide: bool) is
+            if number > 0L /\ (number & (number - 1L)) == 0L then
+                if number != 1L then
+                    _add(Instruction.SHIFT_CONSTANT(Shift.LEFT, wide, register, Bits.lowest(number)))
+                elif !wide then
+                    _normalize(register, 32)
+                fi
+            else
+                _add(Instruction.MULTIPLY(wide, register, _load_constant(number)))
+            fi
+        si
+
+        // A constant an instruction can hold, as a register would hold it or
+        // with its sign extended, or absent if the value isn't one.
+        _immediate(value: Value, width: int, is_signed: bool) -> int? is
+            if isa Value.NULL(value) then
+                return 0
+            fi
+
+            if let number = _constant(value) then
+                if width == 1 then
+                    return int(if is_signed then number else number & 1L fi)
+                elif width < 32 /\ !is_signed then
+                    return int(number & ((1L << width) - 1L))
+                elif number >= -0x8000_0000L /\ number <= 0x7FFF_FFFFL then
+                    return int(number)
+                fi
+            fi
+
+            return null
+        si
+
+        // The registers of the scalars a pointer into a promoted alloca
+        // points to, or absent if it is any other pointer.
+        _promoted_registers(pointer: Value, type: LLVM.Type) -> ARRAY[int]? is
+            if let place = _promotion.place_of(pointer), all = _promotion.scalars_of(place.alloca) then
+                let registers = _promoted[place.alloca]
+
+                return _layout.scalars_of(type) |> map(s => registers[PROMOTION.index_of(all, place.offset + s.offset)]) |> ARRAY()
+            fi
+
+            return null
         si
 
         _shift(operator: Shift, binary: Operation.BINARY, result: int, width: int) is
@@ -473,8 +776,12 @@ namespace X86 is
                 _sign_extend(result, width)
             fi
 
-            _read_into(Registers.number(Register.RCX), binary.right)
-            _add(Instruction.SHIFT(operator, width == 64, result))
+            if let count = _immediate(binary.right, width, false) then
+                _add(Instruction.SHIFT_CONSTANT(operator, width == 64, result, count & (if width == 64 then 63 else 31 fi)))
+            else
+                _read_into(Registers.number(Register.RCX), binary.right)
+                _add(Instruction.SHIFT(operator, width == 64, result))
+            fi
         si
 
         // The quotient is left in rax and the remainder in rdx.
@@ -493,6 +800,14 @@ namespace X86 is
         si
 
         _compare(compare: Operation.INTEGER_COMPARE) is
+            let condition = _set_flags(compare)
+
+            _add(Instruction.SET(condition, _register_of(compare.result)))
+        si
+
+        // Compares two values, and returns the condition that then tells
+        // the result.
+        _set_flags(compare: Operation.INTEGER_COMPARE) -> Condition is
             let width = _width_of(compare.left.type)
 
             let condition =
@@ -511,10 +826,16 @@ namespace X86 is
 
             let is_signed = cast int(condition) >= cast int(Condition.LESS)
             let left = if is_signed then _read_signed(compare.left, width) else _read(compare.left) fi
-            let right = if is_signed then _read_signed(compare.right, width) else _read(compare.right) fi
 
-            _add(Instruction.COMPARE(width == 64, left, right))
-            _add(Instruction.SET(condition, _register_of(compare.result)))
+            if let number = _immediate(compare.right, width, is_signed) then
+                _add(Instruction.COMPARE_CONSTANT(width == 64, left, number))
+            else
+                let right = if is_signed then _read_signed(compare.right, width) else _read(compare.right) fi
+
+                _add(Instruction.COMPARE(width == 64, left, right))
+            fi
+
+            return condition
         si
 
         _convert(convert: Operation.CONVERT) is
@@ -675,7 +996,7 @@ namespace X86 is
             let type = exchange.expected.type
             let results = _registers_of(exchange.result, Types.structure([type, Types.i1]))
             let replacement = _read(exchange.replacement)
-            let address = _address_of(exchange.pointer)
+            let address = _unindexed(_address_of(exchange.pointer))
             let accumulator = Registers.number(Register.RAX)
 
             _read_into(accumulator, exchange.expected)
@@ -692,7 +1013,7 @@ namespace X86 is
                 throw UnsupportedException("atomicrmw of a floating point value")
             fi
 
-            let address = _address_of(update.pointer)
+            let address = _unindexed(_address_of(update.pointer))
 
             _read_into(result, update.value)
 
@@ -729,6 +1050,10 @@ namespace X86 is
                     _saturate(result, arguments[0].value, _result_type(type), false)
                     return
                 fi
+            fi
+
+            if let global: Value.GLOBAL = callee /\ global.name =~ "llvm.memset.p0.i64" /\ _clear(arguments) then
+                return
             fi
 
             let function_type =
@@ -813,6 +1138,27 @@ namespace X86 is
                     _normalize_all(results, function_type.result)
                 fi
             fi
+        si
+
+        // Clears a small piece of memory of known size with stores, and
+        // returns whether it did.
+        _clear(arguments: ARRAY[Argument]) -> bool is
+            if let value = _constant(arguments[1].value), size = _constant(arguments[2].value) then
+                if value != 0L \/ size <= 0L \/ size > 64L \/ size % 8L != 0L then
+                    return false
+                fi
+
+                let to = _address_of(arguments[0].value)
+                let zero = _load_constant(0L)
+
+                for i in 0..int(size) / 8 do
+                    _add(Instruction.STORE(8, _displace(to, i * 8), zero))
+                od
+
+                return true
+            fi
+
+            return false
         si
 
         _result_type(type: LLVM.Type) -> LLVM.Type =>
@@ -1176,6 +1522,10 @@ namespace X86 is
                 if _storage.try_get_value(local.name, slot ref) then
                     return Address.FRAME(slot, 0)
                 fi
+
+                if let address = _addresses[?local.name] then
+                    return address
+                fi
             fi
 
             return Address.BASED(_read(pointer), 0)
@@ -1184,8 +1534,23 @@ namespace X86 is
         _displace(address: Address, distance: int) -> Address =>
             case address
             when based: Address.BASED then Address.BASED(based.base, based.displacement + distance)
+            when indexed: Address.INDEXED then
+                Address.INDEXED(indexed.base, indexed.index, indexed.scale, indexed.displacement + distance)
             when frame: Address.FRAME then Address.FRAME(frame.slot, frame.displacement + distance)
             esac
+
+        // The same address as a distance from what a single register holds.
+        _unindexed(address: Address) -> Address.BASED is
+            if let based: Address.BASED = address then
+                return based
+            fi
+
+            let result = _machine.new_register()
+
+            _add(Instruction.ADDRESS(result, address))
+
+            return Address.BASED(result, 0)
+        si
 
         // An integer constant's value, read as signed, or absent for
         // anything else.
