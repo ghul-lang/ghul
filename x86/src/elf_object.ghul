@@ -1,0 +1,375 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+
+    use Ghul.Pipes
+
+    /// A relocatable ELF object for x86-64 Linux, holding functions and the
+    /// tables that let an exception unwind through them.
+    ///
+    /// Every function must open with `push rbp; mov rbp, rsp` and keep `rbp`
+    /// until it returns, which is all the unwind tables describe.
+    class ELF_OBJECT is
+        _text: BYTE_BUFFER
+        _functions: LIST[COMPILED_FUNCTION]
+        _defined: SET[string]
+        _relocations: LIST[RELOCATION]
+
+        init() is
+            _text = BYTE_BUFFER()
+            _functions = LIST[COMPILED_FUNCTION]()
+            _defined = SET[string]()
+            _relocations = LIST[RELOCATION]()
+        si
+
+        /// How many functions the object holds.
+        function_count: int => _functions.count
+
+        /// The size of the functions' instructions in bytes.
+        text_size: int => _text.length
+
+        /// The symbols the functions refer to and the object doesn't
+        /// define, each once.
+        undefined: Collections.Iterable[string] =>
+            _relocations |> map(r => r.symbol) |> cat(_personalities) |> filter(s => !_defined.contains(s)) |> SET()
+
+        _personalities: Collections.Iterable[string] =>
+            _functions |> filter(f => f.personality?) |> map(f => f.personality!) |> SET()
+
+        /// Adds a function. Throws if the object already has one of that
+        /// name.
+        /// - name: the function's symbol
+        /// - is_local: whether only this object can refer to it
+        /// - assembler: its instructions, with their labels resolved
+        /// - personality: the function that finds its exception handlers, or absent if it has none
+        add_function(name: string, is_local: bool, assembler: ASSEMBLER, personality: string?) is
+            if !_defined.add(name) then
+                throw Ghul.ArgumentException("{name} is already defined")
+            fi
+
+            _text.align(16, 0xCC)
+
+            let start = _text.length
+
+            for r in assembler.relocations do
+                _relocations.add(RELOCATION(start + r.offset, r.kind, r.symbol))
+            od
+
+            _text.write(assembler.code)
+            _functions.add(COMPILED_FUNCTION(name, is_local, start, assembler.code.length, personality, assembler.handlers |> LIST()))
+        si
+
+        /// The object file's contents.
+        to_array() -> ARRAY[ubyte] is
+            let strings = BYTE_BUFFER()
+            let symbols = BYTE_BUFFER()
+            let indices = MAP[string, int]()
+
+            strings.write_8(0)
+
+            // The null symbol, then one for each section the unwind tables
+            // refer to. Local symbols come first.
+            _symbol(symbols, 0, 0, 0, 0, 0)
+            _symbol(symbols, 0, SECTION_SYMBOL, TEXT, 0, 0)
+            _symbol(symbols, 0, SECTION_SYMBOL, HANDLERS, 0, 0)
+
+            for want_local in [true, false] do
+                for f in _functions |> filter(f => f.is_local == want_local) do
+                    indices[f.name] = symbols.length / SYMBOL_SIZE
+                    _symbol(symbols, strings.length, if want_local then LOCAL_FUNCTION else GLOBAL_FUNCTION fi, TEXT, f.offset, f.size)
+                    strings.write_c_string(f.name)
+                od
+            od
+
+            for name in undefined do
+                indices[name] = symbols.length / SYMBOL_SIZE
+                _symbol(symbols, strings.length, GLOBAL_UNTYPED, 0, 0, 0)
+                strings.write_c_string(name)
+            od
+
+            let text_relocations = BYTE_BUFFER()
+
+            // Each distance is measured from the end of its 4-byte field.
+            for r in _relocations do
+                _relocation(text_relocations, r.offset, indices[r.symbol], cast int(r.kind), -4)
+            od
+
+            let (frames, frame_relocations, handlers) = _unwind_tables(indices)
+
+            let first_global = 3 + (_functions |> count(f => f.is_local))
+
+            let sections = [
+                SECTION("", 0, 0, null, 0, 0, 0, 0),
+                SECTION(".text", PROGRAM_BITS, ALLOCATED | EXECUTABLE, _text, 0, 0, 16, 0),
+                SECTION(".rela.text", RELOCATIONS, LINKED_INFO, text_relocations, SYMBOLS, TEXT, 8, RELOCATION_SIZE),
+                SECTION(".eh_frame", PROGRAM_BITS, ALLOCATED, frames, 0, 0, 8, 0),
+                SECTION(".rela.eh_frame", RELOCATIONS, LINKED_INFO, frame_relocations, SYMBOLS, FRAMES, 8, RELOCATION_SIZE),
+                SECTION(".symtab", SYMBOL_TABLE, 0, symbols, STRINGS, first_global, 8, SYMBOL_SIZE),
+                SECTION(".strtab", STRING_TABLE, 0, strings, 0, 0, 1, 0),
+                SECTION(".gcc_except_table", PROGRAM_BITS, ALLOCATED, handlers, 0, 0, 4, 0),
+                SECTION(".note.GNU-stack", PROGRAM_BITS, 0, BYTE_BUFFER(), 0, 0, 1, 0),
+                SECTION(".shstrtab", STRING_TABLE, 0, null, 0, 0, 1, 0)
+            ]
+
+            return _file(sections)
+        si
+
+        _file(sections: ARRAY[SECTION]) -> ARRAY[ubyte] is
+            let names = BYTE_BUFFER()
+            let name_offsets = LIST[int]()
+
+            for section in sections do
+                name_offsets.add(names.length)
+                names.write_c_string(section.name)
+            od
+
+            let body = BYTE_BUFFER()
+            let headers = BYTE_BUFFER()
+
+            for i in 0..sections.count do
+                let section = sections[i]
+                let is_names = i == sections.count - 1
+                let contents = if is_names then names else section.contents fi
+
+                if section.alignment > 1 then
+                    body.align(section.alignment, 0)
+                fi
+
+                headers.write_32(name_offsets[i])
+                headers.write_32(section.type)
+                headers.write_64(long(section.flags))
+                headers.write_64(0L)
+                headers.write_64(if i == 0 then 0L else long(HEADER_SIZE + body.length) fi)
+                headers.write_64(long(contents?.length ?? 0))
+                headers.write_32(section.link)
+                headers.write_32(section.info)
+                headers.write_64(long(section.alignment))
+                headers.write_64(long(section.entry_size))
+
+                if let c = contents then
+                    body.write(c)
+                fi
+            od
+
+            body.align(8, 0)
+
+            let file = BYTE_BUFFER()
+
+            for byte in [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0] do
+                file.write_8(byte)
+            od
+
+            file.write_64(0L)
+            file.write_16(1)        // relocatable
+            file.write_16(62)       // x86-64
+            file.write_32(1)
+            file.write_64(0L)       // entry point
+            file.write_64(0L)       // program headers
+            file.write_64(long(HEADER_SIZE + body.length))
+            file.write_32(0)
+            file.write_16(HEADER_SIZE)
+            file.write_16(0)
+            file.write_16(0)
+            file.write_16(64)
+            file.write_16(sections.count)
+            file.write_16(sections.count - 1)
+            file.write(body)
+            file.write(headers)
+
+            return file.to_array()
+        si
+
+        // The unwind tables, in the format of the Linux Standard Base's
+        // .eh_frame: an entry describing the state on entry to a function,
+        // shared by the functions with the same personality, and one per
+        // function giving where it is and what its first two instructions
+        // change. With them, the tables of calls that have handlers.
+        _unwind_tables(symbols: MAP[string, int]) -> (BYTE_BUFFER, BYTE_BUFFER, BYTE_BUFFER) is
+            let frames = BYTE_BUFFER()
+            let relocations = BYTE_BUFFER()
+            let handlers = BYTE_BUFFER()
+            let shared = MAP[string, int]()
+
+            for f in _functions do
+                let key = f.personality ?? ""
+
+                if !shared.contains_key(key) then
+                    shared[key] = frames.length
+
+                    if f.personality? then
+                        _relocation(relocations, frames.length + 19, symbols[key], cast int(RelocationKind.PC_RELATIVE), 0)
+                    fi
+
+                    _shared_entry(frames, f.personality?)
+                fi
+
+                let common = shared[key]
+
+                let start = frames.length
+
+                _relocation(relocations, start + 8, TEXT_SYMBOL, cast int(RelocationKind.PC_RELATIVE), f.offset)
+
+                if f.personality? then
+                    handlers.align(4, 0)
+                    _relocation(relocations, start + 17, HANDLERS_SYMBOL, cast int(RelocationKind.PC_RELATIVE), handlers.length)
+                    _handler_table(handlers, f.handlers)
+                fi
+
+                _record(frames, (entry: BYTE_BUFFER) is
+                    entry.write_32(start + 4 - common)
+                    entry.write_32(0)
+                    entry.write_32(f.size)
+
+                    if f.personality? then
+                        entry.write_8(4)
+                        entry.write_32(0)
+                    else
+                        entry.write_8(0)
+                    fi
+
+                    entry.write_8(0x41)     // after push rbp
+                    entry.write_8(0x0E)     // the base is rsp + 16
+                    entry.write_8(16)
+                    entry.write_8(0x86)     // the caller's rbp is at base - 16
+                    entry.write_8(2)
+                    entry.write_8(0x43)     // after mov rbp, rsp
+                    entry.write_8(0x0D)     // the base is measured from rbp
+                    entry.write_8(6)
+                si)
+            od
+
+            return (frames, relocations, handlers)
+        si
+
+        _shared_entry(frames: BYTE_BUFFER, has_personality: bool) is
+            _record(frames, (common: BYTE_BUFFER) is
+                common.write_32(0)
+                common.write_8(1)
+                common.write_c_string(if has_personality then "zPLR" else "zR" fi)
+                common.write_8(1)       // instruction alignment
+                common.write_8(0x78)    // data alignment, -8
+                common.write_8(16)      // the return address's column
+
+                if has_personality then
+                    common.write_8(7)
+                    common.write_8(DISTANCE)
+                    common.write_32(0)
+                    common.write_8(DISTANCE)
+                else
+                    common.write_8(1)
+                fi
+
+                common.write_8(DISTANCE)
+                common.write_8(0x0C)    // the frame's base is rsp + 8
+                common.write_8(7)
+                common.write_8(8)
+                common.write_8(0x90)    // the return address is at base - 8
+                common.write_8(1)
+            si)
+        si
+
+        // A language-specific data area that lists only call sites: each
+        // call, its handler, and no action, which means any exception.
+        _handler_table(table: BYTE_BUFFER, handlers: Collections.List[(start: int, length: int, handler: int)]) is
+            table.write_8(OMITTED)      // handlers are measured from the function
+            table.write_8(OMITTED)      // no table of types
+            table.write_8(0x03)         // 32-bit fields
+            table.write_unsigned(handlers.count * 13)
+
+            for (start, length, handler) in handlers do
+                table.write_32(start)
+                table.write_32(length)
+                table.write_32(handler)
+                table.write_8(0)
+            od
+        si
+
+        // Pointer encodings: a 32-bit distance from the field, and nothing.
+        DISTANCE: int static => 0x1B
+        OMITTED: int static => 0xFF
+
+        // Writes one length-prefixed record, padded to 8 bytes.
+        _record(frames: BYTE_BUFFER, fill: (BYTE_BUFFER) -> void) is
+            let contents = BYTE_BUFFER()
+
+            fill(contents)
+
+            while (contents.length + 4) % 8 != 0 do
+                contents.write_8(0)
+            od
+
+            frames.write_32(contents.length)
+            frames.write(contents)
+        si
+
+        _symbol(symbols: BYTE_BUFFER, name: int, info: int, section: int, value: int, size: int) is
+            symbols.write_32(name)
+            symbols.write_8(info)
+            symbols.write_8(0)
+            symbols.write_16(section)
+            symbols.write_64(long(value))
+            symbols.write_64(long(size))
+        si
+
+        _relocation(relocations: BYTE_BUFFER, offset: int, symbol: int, kind: int, addend: int) is
+            relocations.write_64(long(offset))
+            relocations.write_32(kind)
+            relocations.write_32(symbol)
+            relocations.write_64(long(addend))
+        si
+
+        HEADER_SIZE: int static => 64
+        SYMBOL_SIZE: int static => 24
+        RELOCATION_SIZE: int static => 24
+
+        // The indices of the sections others refer to.
+        TEXT: int static => 1
+        FRAMES: int static => 3
+        SYMBOLS: int static => 5
+        STRINGS: int static => 6
+        HANDLERS: int static => 7
+
+        // The indices of the symbols that stand for sections.
+        TEXT_SYMBOL: int static => 1
+        HANDLERS_SYMBOL: int static => 2
+
+        PROGRAM_BITS: int static => 1
+        SYMBOL_TABLE: int static => 2
+        STRING_TABLE: int static => 3
+        RELOCATIONS: int static => 4
+
+        ALLOCATED: int static => 2
+        EXECUTABLE: int static => 4
+        LINKED_INFO: int static => 0x40
+
+        SECTION_SYMBOL: int static => 0x03
+        LOCAL_FUNCTION: int static => 0x02
+        GLOBAL_FUNCTION: int static => 0x12
+        GLOBAL_UNTYPED: int static => 0x10
+    si
+
+    // Where a function is in the object, and which of its calls have
+    // handlers.
+    class COMPILED_FUNCTION(
+        name: string public,
+        is_local: bool public,
+        offset: int public,
+        size: int public,
+        personality: string? public,
+        handlers: Collections.List[(start: int, length: int, handler: int)] public
+    )
+
+    // One section's header fields and contents. The section holding the
+    // sections' names has its contents made as the file is written.
+    class SECTION(
+        name: string public,
+        type: int public,
+        flags: int public,
+        contents: BYTE_BUFFER? public,
+        link: int public,
+        info: int public,
+        alignment: int public,
+        entry_size: int public
+    )
+si
