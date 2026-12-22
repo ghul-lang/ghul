@@ -1,0 +1,348 @@
+namespace X86 is
+    use Collections.LIST
+
+    /// How the linker fills in a reference to a symbol, numbered as the
+    /// x86-64 ELF ABI numbers it.
+    enum RelocationKind is
+        /// `R_X86_64_PC32`: the distance to a symbol.
+        PC_RELATIVE = 2,
+
+        /// `R_X86_64_PLT32`: the distance to a function, or to a stub that
+        /// jumps to it.
+        CALL = 4
+    si
+
+    /// A 32-bit field the linker fills in with the distance to a symbol.
+    struct RELOCATION(offset: int public, kind: RelocationKind public, symbol: string public)
+
+    /// Encodes x86-64 instructions for one function. Register operands are
+    /// written destination first. A 32-bit operation clears the upper half
+    /// of the register it writes.
+    class ASSEMBLER is
+        _labels: LIST[int]
+        _fixups: LIST[(offset: int, label: int)]
+
+        /// The instructions encoded so far.
+        code: BYTE_BUFFER
+
+        /// The references to symbols the linker has to fill in, in order.
+        relocations: LIST[RELOCATION]
+
+        init() is
+            code = BYTE_BUFFER()
+            relocations = LIST[RELOCATION]()
+            _labels = LIST[int]()
+            _fixups = LIST[(offset: int, label: int)]()
+        si
+
+        /// Makes a label that `bind` later gives a position.
+        new_label() -> int is
+            _labels.add(-1)
+
+            return _labels.count - 1
+        si
+
+        /// Places `label` at the next instruction.
+        bind(label: int) is
+            assert _labels[label] < 0 else "label {label} is already bound"
+
+            _labels[label] = code.length
+        si
+
+        /// Fills in every jump. Called once, after the last instruction.
+        resolve_labels() is
+            for (offset, label) in _fixups do
+                let target = _labels[label]
+
+                assert target >= 0 else "label {label} was never bound"
+
+                code.patch_32(offset, target - (offset + 4))
+            od
+        si
+
+        /// `mov to, from`, 64 bits wide.
+        move(to: Register, from: Register) is
+            _registers(true, 0x89, from, to)
+        si
+
+        /// Loads a constant into a register, in the shortest form that
+        /// holds it.
+        move(to: Register, value: long) is
+            let low = cast int(to) & 7
+
+            if value == 0L then
+                _registers(false, 0x31, to, to)
+            elif value > 0L /\ value <= 0xFFFF_FFFFL then
+                _prefix(false, 0, to, false)
+                code.write_8(0xB8 + low)
+                code.write_32(cast int(value))
+            elif value < 0L /\ value >= -0x8000_0000L then
+                _prefix(true, 0, to, false)
+                code.write_8(0xC7)
+                code.write_8(0xC0 + low)
+                code.write_32(cast int(value))
+            else
+                _prefix(true, 0, to, false)
+                code.write_8(0xB8 + low)
+                code.write_64(value)
+            fi
+        si
+
+        /// Reads `size` bytes at `base + displacement`, clearing the rest of
+        /// the register.
+        load(size: int, to: Register, base: Register, displacement: int) is
+            _prefix(size == 8, cast int(to), base, false)
+
+            case size
+            when 1 then
+                code.write_8(0x0F)
+                code.write_8(0xB6)
+            when 2 then
+                code.write_8(0x0F)
+                code.write_8(0xB7)
+            else
+                code.write_8(0x8B)
+            esac
+
+            _memory(cast int(to), base, displacement)
+        si
+
+        /// Writes the low `size` bytes of a register at `base +
+        /// displacement`.
+        store(size: int, base: Register, displacement: int, from: Register) is
+            if size == 2 then
+                code.write_8(0x66)
+            fi
+
+            _prefix(size == 8, cast int(from), base, size == 1 /\ cast int(from) >= 4)
+            code.write_8(if size == 1 then 0x88 else 0x89 fi)
+            _memory(cast int(from), base, displacement)
+        si
+
+        /// `lea to, [base + displacement]`.
+        load_address(to: Register, base: Register, displacement: int) is
+            _prefix(true, cast int(to), base, false)
+            code.write_8(0x8D)
+            _memory(cast int(to), base, displacement)
+        si
+
+        /// Loads the address of a symbol in the same executable.
+        load_address(to: Register, symbol: string) is
+            _prefix(true, cast int(to), Register.RAX, false)
+            code.write_8(0x8D)
+            code.write_8(((cast int(to) & 7) << 3) | 5)
+            _reference(RelocationKind.PC_RELATIVE, symbol)
+        si
+
+        /// Applies `operator` to two registers, leaving the result in `to`,
+        /// or only setting the flags for `CMP`.
+        arithmetic(operator: Arithmetic, wide: bool, to: Register, from: Register) is
+            _registers(wide, cast int(operator), from, to)
+        si
+
+        /// `sub rsp, amount`.
+        reserve_stack(amount: int) is
+            code.write_8(0x48)
+            code.write_8(0x81)
+            code.write_8(0xEC)
+            code.write_32(amount)
+        si
+
+        /// `or qword [rsp], 0`, which touches the page the stack pointer is
+        /// in and changes nothing.
+        probe_stack() is
+            for byte in [0x48, 0x83, 0x0C, 0x24, 0x00] do
+                code.write_8(byte)
+            od
+        si
+
+        /// `imul to, from`.
+        multiply(wide: bool, to: Register, from: Register) is
+            _extended(wide, 0xAF, to, from, false)
+        si
+
+        /// Divides `rdx:rax` by `divisor`, after extending `rax` into `rdx`.
+        /// The quotient is left in `rax` and the remainder in `rdx`.
+        divide(signed: bool, wide: bool, divisor: Register) is
+            if signed then
+                _prefix(wide, 0, Register.RAX, false)
+                code.write_8(0x99)
+            else
+                move(Register.RDX, 0L)
+            fi
+
+            _single(wide, 0xF7, if signed then 7 else 6 fi, divisor)
+        si
+
+        /// Shifts `value` by `cl`.
+        shift(operator: Shift, wide: bool, value: Register) is
+            _single(wide, 0xD3, cast int(operator), value)
+        si
+
+        /// `neg value`.
+        negate(wide: bool, value: Register) is
+            _single(wide, 0xF7, 3, value)
+        si
+
+        /// Copies the low `size` bytes of a register, clearing the rest.
+        zero_extend(size: int, to: Register, from: Register) is
+            case size
+            when 1 then _extended(false, 0xB6, to, from, true)
+            when 2 then _extended(false, 0xB7, to, from, false)
+            else _registers(false, 0x89, from, to)
+            esac
+        si
+
+        /// Copies the low `size` bytes of a register, 1, 2 or 4, filling the
+        /// rest with copies of their sign bit.
+        sign_extend(size: int, to: Register, from: Register) is
+            case size
+            when 1 then _extended(true, 0xBE, to, from, true)
+            when 2 then _extended(true, 0xBF, to, from, false)
+            else _registers(true, 0x63, to, from)
+            esac
+        si
+
+        /// `and value, 1`.
+        keep_lowest_bit(value: Register) is
+            _single(false, 0x83, 4, value)
+            code.write_8(1)
+        si
+
+        /// `test value, value`, 32 bits wide.
+        test(value: Register) is
+            _registers(false, 0x85, value, value)
+        si
+
+        /// Sets `to` to 1 if `condition` holds and to 0 otherwise.
+        set(condition: Condition, to: Register) is
+            _prefix(false, 0, to, cast int(to) >= 4)
+            code.write_8(0x0F)
+            code.write_8(0x90 + cast int(condition))
+            code.write_8(0xC0 | (cast int(to) & 7))
+            zero_extend(1, to, to)
+        si
+
+        /// Copies `from` to `to`, 64 bits wide, if `condition` holds.
+        move_if(condition: Condition, to: Register, from: Register) is
+            _extended(true, 0x40 + cast int(condition), to, from, false)
+        si
+
+        /// Jumps to a label.
+        jump(label: int) is
+            code.write_8(0xE9)
+            _fixup(label)
+        si
+
+        /// Jumps to a label if `condition` holds.
+        jump_if(condition: Condition, label: int) is
+            code.write_8(0x0F)
+            code.write_8(0x80 + cast int(condition))
+            _fixup(label)
+        si
+
+        /// Calls a function by name.
+        call(symbol: string) is
+            code.write_8(0xE8)
+            _reference(RelocationKind.CALL, symbol)
+        si
+
+        /// Calls the function whose address a register holds.
+        call(address: Register) is
+            _single(false, 0xFF, 2, address)
+        si
+
+        /// `push value`.
+        push(value: Register) is
+            _prefix(false, 0, value, false)
+            code.write_8(0x50 + (cast int(value) & 7))
+        si
+
+        /// `leave`: frees the frame `rbp` marks and restores `rbp`.
+        leave() is
+            code.write_8(0xC9)
+        si
+
+        /// `ret`.
+        return_() is
+            code.write_8(0xC3)
+        si
+
+        /// `mfence`: orders every earlier access before every later one.
+        fence() is
+            code.write_8(0x0F)
+            code.write_8(0xAE)
+            code.write_8(0xF0)
+        si
+
+        /// `ud2`, which stops the program.
+        trap() is
+            code.write_8(0x0F)
+            code.write_8(0x0B)
+        si
+
+        _fixup(label: int) is
+            _fixups.add((offset = code.length, label = label))
+            code.write_32(0)
+        si
+
+        _reference(kind: RelocationKind, symbol: string) is
+            relocations.add(RELOCATION(code.length, kind, symbol))
+            code.write_32(0)
+        si
+
+        // The REX prefix, where one is needed: for a 64-bit operation, for
+        // r8 to r15, and to name the low byte of rsp, rbp, rsi or rdi, which
+        // without a prefix means ah, ch, dh or bh.
+        _prefix(wide: bool, reg: int, other: Register, names_low_byte: bool) is
+            let rm = cast int(other)
+
+            let bits =
+                (if wide then 8 else 0 fi) |
+                (if reg >= 8 then 4 else 0 fi) |
+                (if rm >= 8 then 1 else 0 fi)
+
+            if bits != 0 \/ names_low_byte then
+                code.write_8(0x40 | bits)
+            fi
+        si
+
+        _registers(wide: bool, opcode: int, reg: Register, other: Register) is
+            _prefix(wide, cast int(reg), other, false)
+            code.write_8(opcode)
+            code.write_8(0xC0 | ((cast int(reg) & 7) << 3) | (cast int(other) & 7))
+        si
+
+        _extended(wide: bool, opcode: int, reg: Register, other: Register, is_byte: bool) is
+            _prefix(wide, cast int(reg), other, is_byte /\ cast int(other) >= 4)
+            code.write_8(0x0F)
+            code.write_8(opcode)
+            code.write_8(0xC0 | ((cast int(reg) & 7) << 3) | (cast int(other) & 7))
+        si
+
+        _single(wide: bool, opcode: int, extension: int, value: Register) is
+            _prefix(wide, 0, value, false)
+            code.write_8(opcode)
+            code.write_8(0xC0 | (extension << 3) | (cast int(value) & 7))
+        si
+
+        // The operand `[base + displacement]`. A base of rsp or r12 needs a
+        // scale byte, since its number in the first byte means one follows.
+        _memory(reg: int, base: Register, displacement: int) is
+            let low = cast int(base) & 7
+            let is_short = displacement >= -128 /\ displacement <= 127
+
+            code.write_8((if is_short then 0x40 else 0x80 fi) | ((reg & 7) << 3) | low)
+
+            if low == 4 then
+                code.write_8(0x24)
+            fi
+
+            if is_short then
+                code.write_8(displacement)
+            else
+                code.write_32(displacement)
+            fi
+        si
+    si
+si
