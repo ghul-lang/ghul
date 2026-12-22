@@ -31,16 +31,24 @@ allocator needs to know nothing else about instructions.
 loads operands into r10 and r11 before each instruction and stores the result
 after it.
 
-Pointers are therefore always on the stack across a call, where the
+A struct is one virtual register for each scalar in it. Arguments and results
+are passed as LLVM passes them, since either side of a call may be compiled by
+it: each scalar on its own, and a result of more than three scalars through
+memory.
+
+A call whose exceptions the function handles names its handler's block, and
+`ELF_OBJECT` writes those calls to a table for ghūl's personality function to
+search.
+
+Pointers are always on the stack across a call, where the
 conservative collector finds them. Every function keeps a frame pointer, so one
 fixed description per function is enough for an exception to unwind through it.
 
 ## What it leaves to LLVM
 
 `CODE_GENERATOR.compile` throws `UnsupportedException`, naming the reason, for
-a function that uses floating point, struct or vector values, exception
-handlers, `cmpxchg` or `atomicrmw`. With `--x86-codegen` the llvm back end
-gives those functions to LLVM and links the two together. It lists them in
+a function that uses floating point or vector values. With `--x86-codegen` the
+llvm back end gives those functions to LLVM and links the two together. It lists them in
 `<output>.x86.log`.
 
 ## Tests

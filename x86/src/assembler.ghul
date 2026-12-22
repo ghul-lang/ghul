@@ -1,6 +1,8 @@
 namespace X86 is
     use Collections.LIST
 
+    use Ghul.Pipes
+
     /// How the linker fills in a reference to a symbol, numbered as the
     /// x86-64 ELF ABI numbers it.
     enum RelocationKind is
@@ -25,6 +27,14 @@ namespace X86 is
         /// The instructions encoded so far.
         code: BYTE_BUFFER
 
+        _handlers: LIST[(start: int, length: int, label: int)]
+
+        /// The calls whose exceptions this function handles, in order: where
+        /// each call is, and where its handler is. Read after the labels are
+        /// resolved.
+        handlers: Collections.Iterable[(start: int, length: int, handler: int)] =>
+            _handlers |> map(h => (start = h.start, length = h.length, handler = _labels[h.label]))
+
         /// The references to symbols the linker has to fill in, in order.
         relocations: LIST[RELOCATION]
 
@@ -32,6 +42,7 @@ namespace X86 is
             code = BYTE_BUFFER()
             relocations = LIST[RELOCATION]()
             _labels = LIST[int]()
+            _handlers = LIST[(start: int, length: int, label: int)]()
             _fixups = LIST[(offset: int, label: int)]()
         si
 
@@ -250,6 +261,47 @@ namespace X86 is
         /// Calls the function whose address a register holds.
         call(address: Register) is
             _single(false, 0xFF, 2, address)
+        si
+
+        /// Sends exceptions thrown by the call that starts at `start` and
+        /// ends here to a label.
+        handle(start: int, label: int) is
+            _handlers.add((start = start, length = code.length - start, label = label))
+        si
+
+        /// `xchg [base + displacement], value`, which is always atomic.
+        exchange(size: int, value: Register, base: Register, displacement: int) is
+            _locked(false, size, false, 0x87, value, base, displacement)
+        si
+
+        /// `lock xadd [base + displacement], value`.
+        exchange_add(size: int, value: Register, base: Register, displacement: int) is
+            _locked(true, size, true, 0xC1, value, base, displacement)
+        si
+
+        /// `lock cmpxchg [base + displacement], replacement`.
+        compare_exchange(size: int, base: Register, displacement: int, replacement: Register) is
+            _locked(true, size, true, 0xB1, replacement, base, displacement)
+        si
+
+        // The opcode for a single byte is one less than for a wider operand.
+        _locked(is_locked: bool, size: int, is_extended: bool, opcode: int, reg: Register, base: Register, displacement: int) is
+            if size == 2 then
+                code.write_8(0x66)
+            fi
+
+            if is_locked then
+                code.write_8(0xF0)
+            fi
+
+            _prefix(size == 8, cast int(reg), base, size == 1 /\ cast int(reg) >= 4)
+
+            if is_extended then
+                code.write_8(0x0F)
+            fi
+
+            code.write_8(if size == 1 then opcode - 1 else opcode fi)
+            _memory(cast int(reg), base, displacement)
         si
 
         /// `push value`.

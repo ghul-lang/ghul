@@ -21,7 +21,7 @@ namespace X86 is
     /// one. As on the processor, an operand called `value` is both read and
     /// written.
     ///
-    /// `COMPARE` and `TEST` set the flags that `SET`, `MOVE_IF` and
+    /// `COMPARE`, `TEST` and `COMPARE_EXCHANGE` set the flags that `SET`, `MOVE_IF` and
     /// `JUMP_IF` read. Only `MOVE`, `LOAD`, `STORE` and `ADDRESS` can go
     /// between the two; anything else may change the flags.
     union Instruction is
@@ -81,11 +81,28 @@ namespace X86 is
         MOVE_IF(condition: Condition, value: int, from: int)
 
         /// Calls a function by name. `arguments` are the registers that
-        /// hold its arguments.
-        CALL(name: string, arguments: Collections.List[int])
+        /// hold its arguments. An exception it throws goes to the block
+        /// `handler`, or out of this function where that is absent.
+        CALL(name: string, arguments: Collections.List[int], handler: string?)
 
         /// Calls the function whose address a register holds.
-        CALL_INDIRECT(address: int, arguments: Collections.List[int])
+        CALL_INDIRECT(address: int, arguments: Collections.List[int], handler: string?)
+
+        /// The first instruction of a handler. The unwinder has left the
+        /// exception's header in rax and a selector in rdx.
+        CAUGHT
+
+        /// Atomically swaps the low `size` bytes of a register with memory.
+        EXCHANGE(size: int, value: int, address: Address)
+
+        /// Atomically adds the low `size` bytes of a register to memory, and
+        /// leaves what was there in the register.
+        EXCHANGE_ADD(size: int, value: int, address: Address)
+
+        /// Atomically replaces `size` bytes of memory with `replacement` if
+        /// they equal rax. Leaves what was there in rax, and sets the flags
+        /// so that `EQUAL` tells whether it was replaced.
+        COMPARE_EXCHANGE(size: int, address: Address, replacement: int)
 
         /// Orders every earlier memory access before every later one.
         FENCE
@@ -99,8 +116,9 @@ namespace X86 is
 
         JUMP(target: string)
 
-        /// Returns from the function, with what rax holds if `has_value`.
-        RETURN(has_value: bool)
+        /// Returns from the function. `results` are the registers that hold
+        /// what it returns.
+        RETURN(results: Collections.List[int])
     si
 
     /// Register numbers and the sets of registers the calling convention
@@ -120,11 +138,16 @@ namespace X86 is
         /// order.
         arguments: ARRAY[int] static
 
+        /// The registers that hold what a function returns, in order.
+        results: ARRAY[int] static
+
         /// The registers a call may change.
         caller_saved: ARRAY[int] static
 
         init() static is
             arguments = _numbers([Register.RDI, Register.RSI, Register.RDX, Register.RCX, Register.R8, Register.R9])
+
+            results = _numbers([Register.RAX, Register.RDX, Register.RCX])
 
             caller_saved = _numbers([
                 Register.RAX, Register.RCX, Register.RDX, Register.RSI, Register.RDI,
@@ -184,10 +207,18 @@ namespace X86 is
             when i: Instruction.TRAP then
             when i: Instruction.JUMP_IF then
             when i: Instruction.JUMP then
-            when i: Instruction.RETURN then
-                if i.has_value then
-                    result.add(Registers.number(Register.RAX))
-                fi
+            when i: Instruction.RETURN then result.add_range(i.results)
+            when i: Instruction.CAUGHT then
+            when i: Instruction.EXCHANGE then
+                result.add(i.value)
+                _add_base(result, i.address)
+            when i: Instruction.EXCHANGE_ADD then
+                result.add(i.value)
+                _add_base(result, i.address)
+            when i: Instruction.COMPARE_EXCHANGE then
+                result.add(Registers.number(Register.RAX))
+                _add_base(result, i.address)
+                result.add(i.replacement)
             esac
 
             return result
@@ -226,6 +257,12 @@ namespace X86 is
             when i: Instruction.JUMP_IF then
             when i: Instruction.JUMP then
             when i: Instruction.RETURN then
+            when i: Instruction.CAUGHT then
+                result.add(Registers.number(Register.RAX))
+                result.add(Registers.number(Register.RDX))
+            when i: Instruction.EXCHANGE then result.add(i.value)
+            when i: Instruction.EXCHANGE_ADD then result.add(i.value)
+            when i: Instruction.COMPARE_EXCHANGE then result.add(Registers.number(Register.RAX))
             esac
 
             return result
@@ -255,12 +292,17 @@ namespace X86 is
             when i: Instruction.SET then Instruction.SET(i.condition, map(i.to))
             when i: Instruction.MOVE_IF then Instruction.MOVE_IF(i.condition, map(i.value), map(i.from))
             when i: Instruction.CALL then i
-            when i: Instruction.CALL_INDIRECT then Instruction.CALL_INDIRECT(map(i.address), i.arguments)
+            when i: Instruction.CALL_INDIRECT then Instruction.CALL_INDIRECT(map(i.address), i.arguments, i.handler)
             when i: Instruction.FENCE then i
             when i: Instruction.TRAP then i
             when i: Instruction.JUMP_IF then i
             when i: Instruction.JUMP then i
             when i: Instruction.RETURN then i
+            when i: Instruction.CAUGHT then i
+            when i: Instruction.EXCHANGE then Instruction.EXCHANGE(i.size, map(i.value), _rename_base(i.address, map))
+            when i: Instruction.EXCHANGE_ADD then Instruction.EXCHANGE_ADD(i.size, map(i.value), _rename_base(i.address, map))
+            when i: Instruction.COMPARE_EXCHANGE then
+                Instruction.COMPARE_EXCHANGE(i.size, _rename_base(i.address, map), map(i.replacement))
             esac
 
         _add_base(registers: LIST[int], address: Address) static is

@@ -12,13 +12,13 @@ namespace X86 is
     /// until it returns, which is all the unwind tables describe.
     class ELF_OBJECT is
         _text: BYTE_BUFFER
-        _functions: LIST[(name: string, is_local: bool, offset: int, size: int)]
+        _functions: LIST[COMPILED_FUNCTION]
         _defined: SET[string]
         _relocations: LIST[RELOCATION]
 
         init() is
             _text = BYTE_BUFFER()
-            _functions = LIST[(name: string, is_local: bool, offset: int, size: int)]()
+            _functions = LIST[COMPILED_FUNCTION]()
             _defined = SET[string]()
             _relocations = LIST[RELOCATION]()
         si
@@ -32,14 +32,18 @@ namespace X86 is
         /// The symbols the functions refer to and the object doesn't
         /// define, each once.
         undefined: Collections.Iterable[string] =>
-            _relocations |> map(r => r.symbol) |> filter(s => !_defined.contains(s)) |> SET()
+            _relocations |> map(r => r.symbol) |> cat(_personalities) |> filter(s => !_defined.contains(s)) |> SET()
+
+        _personalities: Collections.Iterable[string] =>
+            _functions |> filter(f => f.personality?) |> map(f => f.personality!) |> SET()
 
         /// Adds a function. Throws if the object already has one of that
         /// name.
         /// - name: the function's symbol
         /// - is_local: whether only this object can refer to it
         /// - assembler: its instructions, with their labels resolved
-        add_function(name: string, is_local: bool, assembler: ASSEMBLER) is
+        /// - personality: the function that finds its exception handlers, or absent if it has none
+        add_function(name: string, is_local: bool, assembler: ASSEMBLER, personality: string?) is
             if !_defined.add(name) then
                 throw Ghul.ArgumentException("{name} is already defined")
             fi
@@ -53,7 +57,7 @@ namespace X86 is
             od
 
             _text.write(assembler.code)
-            _functions.add((name = name, is_local = is_local, offset = start, size = assembler.code.length))
+            _functions.add(COMPILED_FUNCTION(name, is_local, start, assembler.code.length, personality, assembler.handlers |> LIST()))
         si
 
         /// The object file's contents.
@@ -64,10 +68,11 @@ namespace X86 is
 
             strings.write_8(0)
 
-            // The null symbol, then one for the text section itself, which
-            // the unwind tables refer to. Local symbols come first.
+            // The null symbol, then one for each section the unwind tables
+            // refer to. Local symbols come first.
             _symbol(symbols, 0, 0, 0, 0, 0)
             _symbol(symbols, 0, SECTION_SYMBOL, TEXT, 0, 0)
+            _symbol(symbols, 0, SECTION_SYMBOL, HANDLERS, 0, 0)
 
             for want_local in [true, false] do
                 for f in _functions |> filter(f => f.is_local == want_local) do
@@ -90,9 +95,9 @@ namespace X86 is
                 _relocation(text_relocations, r.offset, indices[r.symbol], cast int(r.kind), -4)
             od
 
-            let (frames, frame_relocations) = _unwind_tables()
+            let (frames, frame_relocations, handlers) = _unwind_tables(indices)
 
-            let first_global = 2 + (_functions |> count(f => f.is_local))
+            let first_global = 3 + (_functions |> count(f => f.is_local))
 
             let sections = [
                 SECTION("", 0, 0, null, 0, 0, 0, 0),
@@ -102,6 +107,7 @@ namespace X86 is
                 SECTION(".rela.eh_frame", RELOCATIONS, LINKED_INFO, frame_relocations, SYMBOLS, FRAMES, 8, RELOCATION_SIZE),
                 SECTION(".symtab", SYMBOL_TABLE, 0, symbols, STRINGS, first_global, 8, SYMBOL_SIZE),
                 SECTION(".strtab", STRING_TABLE, 0, strings, 0, 0, 1, 0),
+                SECTION(".gcc_except_table", PROGRAM_BITS, ALLOCATED, handlers, 0, 0, 4, 0),
                 SECTION(".note.GNU-stack", PROGRAM_BITS, 0, BYTE_BUFFER(), 0, 0, 1, 0),
                 SECTION(".shstrtab", STRING_TABLE, 0, null, 0, 0, 1, 0)
             ]
@@ -174,40 +180,54 @@ namespace X86 is
             return file.to_array()
         si
 
-        // One shared entry describing the state on entry to a function, and
-        // one per function giving where it is and what its first two
-        // instructions change, in the format of the Linux Standard Base's
-        // .eh_frame.
-        _unwind_tables() -> (BYTE_BUFFER, BYTE_BUFFER) is
+        // The unwind tables, in the format of the Linux Standard Base's
+        // .eh_frame: an entry describing the state on entry to a function,
+        // shared by the functions with the same personality, and one per
+        // function giving where it is and what its first two instructions
+        // change. With them, the tables of calls that have handlers.
+        _unwind_tables(symbols: MAP[string, int]) -> (BYTE_BUFFER, BYTE_BUFFER, BYTE_BUFFER) is
             let frames = BYTE_BUFFER()
             let relocations = BYTE_BUFFER()
-
-            _record(frames, (common: BYTE_BUFFER) is
-                common.write_32(0)
-                common.write_8(1)
-                common.write_c_string("zR")
-                common.write_8(1)       // instruction alignment
-                common.write_8(0x78)    // data alignment, -8
-                common.write_8(16)      // the return address's column
-                common.write_8(1)
-                common.write_8(0x1B)    // addresses as 32-bit distances
-                common.write_8(0x0C)    // the frame's base is rsp + 8
-                common.write_8(7)
-                common.write_8(8)
-                common.write_8(0x90)    // the return address is at base - 8
-                common.write_8(1)
-            si)
+            let handlers = BYTE_BUFFER()
+            let shared = MAP[string, int]()
 
             for f in _functions do
+                let key = f.personality ?? ""
+                let common: int mut
+
+                if !shared.try_get_value(key, common ref) then
+                    common = frames.length
+                    shared[key] = common
+
+                    if f.personality? then
+                        _relocation(relocations, common + 19, symbols[key], cast int(RelocationKind.PC_RELATIVE), 0)
+                    fi
+
+                    _shared_entry(frames, f.personality?)
+                fi
+
                 let start = frames.length
 
-                _relocation(relocations, start + 8, 1, cast int(RelocationKind.PC_RELATIVE), f.offset)
+                _relocation(relocations, start + 8, TEXT_SYMBOL, cast int(RelocationKind.PC_RELATIVE), f.offset)
+
+                if f.personality? then
+                    handlers.align(4, 0)
+                    _relocation(relocations, start + 17, HANDLERS_SYMBOL, cast int(RelocationKind.PC_RELATIVE), handlers.length)
+                    _handler_table(handlers, f.handlers)
+                fi
 
                 _record(frames, (entry: BYTE_BUFFER) is
-                    entry.write_32(start + 4)
+                    entry.write_32(start + 4 - common)
                     entry.write_32(0)
                     entry.write_32(f.size)
-                    entry.write_8(0)
+
+                    if f.personality? then
+                        entry.write_8(4)
+                        entry.write_32(0)
+                    else
+                        entry.write_8(0)
+                    fi
+
                     entry.write_8(0x41)     // after push rbp
                     entry.write_8(0x0E)     // the base is rsp + 16
                     entry.write_8(16)
@@ -219,8 +239,55 @@ namespace X86 is
                 si)
             od
 
-            return (frames, relocations)
+            return (frames, relocations, handlers)
         si
+
+        _shared_entry(frames: BYTE_BUFFER, has_personality: bool) is
+            _record(frames, (common: BYTE_BUFFER) is
+                common.write_32(0)
+                common.write_8(1)
+                common.write_c_string(if has_personality then "zPLR" else "zR" fi)
+                common.write_8(1)       // instruction alignment
+                common.write_8(0x78)    // data alignment, -8
+                common.write_8(16)      // the return address's column
+
+                if has_personality then
+                    common.write_8(7)
+                    common.write_8(DISTANCE)
+                    common.write_32(0)
+                    common.write_8(DISTANCE)
+                else
+                    common.write_8(1)
+                fi
+
+                common.write_8(DISTANCE)
+                common.write_8(0x0C)    // the frame's base is rsp + 8
+                common.write_8(7)
+                common.write_8(8)
+                common.write_8(0x90)    // the return address is at base - 8
+                common.write_8(1)
+            si)
+        si
+
+        // A language-specific data area that lists only call sites: each
+        // call, its handler, and no action, which means any exception.
+        _handler_table(table: BYTE_BUFFER, handlers: Collections.List[(start: int, length: int, handler: int)]) is
+            table.write_8(OMITTED)      // handlers are measured from the function
+            table.write_8(OMITTED)      // no table of types
+            table.write_8(0x03)         // 32-bit fields
+            table.write_unsigned(handlers.count * 13)
+
+            for (start, length, handler) in handlers do
+                table.write_32(start)
+                table.write_32(length)
+                table.write_32(handler)
+                table.write_8(0)
+            od
+        si
+
+        // Pointer encodings: a 32-bit distance from the field, and nothing.
+        DISTANCE: int static => 0x1B
+        OMITTED: int static => 0xFF
 
         // Writes one length-prefixed record, padded to 8 bytes.
         _record(frames: BYTE_BUFFER, fill: (BYTE_BUFFER) -> void) is
@@ -261,6 +328,11 @@ namespace X86 is
         FRAMES: int static => 3
         SYMBOLS: int static => 5
         STRINGS: int static => 6
+        HANDLERS: int static => 7
+
+        // The indices of the symbols that stand for sections.
+        TEXT_SYMBOL: int static => 1
+        HANDLERS_SYMBOL: int static => 2
 
         PROGRAM_BITS: int static => 1
         SYMBOL_TABLE: int static => 2
@@ -276,6 +348,17 @@ namespace X86 is
         GLOBAL_FUNCTION: int static => 0x12
         GLOBAL_UNTYPED: int static => 0x10
     si
+
+    // Where a function is in the object, and which of its calls have
+    // handlers.
+    class COMPILED_FUNCTION(
+        name: string public,
+        is_local: bool public,
+        offset: int public,
+        size: int public,
+        personality: string? public,
+        handlers: Collections.List[(start: int, length: int, handler: int)] public
+    )
 
     // One section's header fields and contents. The section holding the
     // sections' names has its contents made as the file is written.

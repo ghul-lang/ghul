@@ -5,6 +5,7 @@ namespace X86 is
     use Ghul.Pipes
 
     use LLVM.Operation
+    use LLVM.Types
     use LLVM.Value
 
     use Argument = (value: Value, attributes: ARRAY[LLVM.Attribute])
@@ -12,8 +13,9 @@ namespace X86 is
     /// Turns an LLVM function into machine instructions over virtual
     /// registers.
     ///
-    /// Each value has its own virtual register, which nothing writes after
-    /// the instruction that defines the value. A register holding an integer
+    /// Each value has its own virtual register, or for a struct or an array
+    /// one for each scalar in it, which nothing writes after the instruction
+    /// that defines the value. A register holding an integer
     /// narrower than 64 bits has the bits above it clear.
     ///
     /// Throws `UnsupportedException` for a function it can't handle yet.
@@ -24,8 +26,12 @@ namespace X86 is
         _machine: MACHINE_FUNCTION
         _block: MACHINE_BLOCK
 
-        // The virtual register of each value.
-        _registers: MAP[string, int]
+        // The virtual registers of each value.
+        _registers: MAP[string, ARRAY[int]]
+
+        // The address this function was given to return its result through,
+        // where that doesn't fit in registers.
+        _result_address: int
 
         // The frame slot of each alloca's storage.
         _storage: MAP[string, int]
@@ -36,7 +42,7 @@ namespace X86 is
             _layout = LAYOUT(module)
             _machine = MACHINE_FUNCTION(function.name)
             _block = MACHINE_BLOCK("")
-            _registers = MAP[string, int]()
+            _registers = MAP[string, ARRAY[int]]()
             _storage = MAP[string, int]()
         si
 
@@ -46,6 +52,10 @@ namespace X86 is
 
             if _function.is_variadic then
                 throw UnsupportedException("a definition with variable arguments")
+            fi
+
+            if let personality: Value.GLOBAL = _function.personality then
+                _machine.personality = personality.name
             fi
 
             for i in 0.._function.blocks.count do
@@ -60,7 +70,7 @@ namespace X86 is
 
                 for instruction in block.instructions do
                     if let result: Value.LOCAL = instruction.result then
-                        _width_of(result.type)
+                        _registers_of(result)
                     fi
 
                     _select(instruction.operation)
@@ -96,24 +106,31 @@ namespace X86 is
         si
 
         _parameters() is
-            let parameters = _function.parameters
+            let incoming = LIST[int]()
+
+            if _returns_through_memory(_function.result) then
+                _result_address = _machine.new_register()
+                incoming.add(_result_address)
+            fi
+
+            for parameter in _function.parameters do
+                incoming.add_range(_registers_of(parameter.value))
+            od
 
             // Every argument register is copied before anything else runs.
-            for i in 0..parameters.count do
-                let to = _register_of(parameters[i].name)
-
+            for i in 0..incoming.count do
                 if i < Registers.arguments.count then
-                    _add(Instruction.MOVE(to, Registers.arguments[i]))
+                    _add(Instruction.MOVE(incoming[i], Registers.arguments[i]))
                 else
                     let offset = 16 + (i - Registers.arguments.count) * 8
 
-                    _add(Instruction.LOAD(8, to, Address.BASED(Registers.number(Register.RBP), offset)))
+                    _add(Instruction.LOAD(8, incoming[i], Address.BASED(Registers.number(Register.RBP), offset)))
                 fi
             od
 
             // The ABI leaves the bits above a narrow argument undefined.
-            for parameter in parameters do
-                _normalize(_register_of(parameter.name), _width_of(parameter.type))
+            for parameter in _function.parameters do
+                _normalize_all(_registers_of(parameter.value), parameter.type)
             od
         si
 
@@ -126,13 +143,11 @@ namespace X86 is
             when load: Operation.LOAD then
                 // An ordinary load is already ordered as strongly as an
                 // atomic one on x86-64.
-                let address = _address_of(load.pointer)
-
-                _add(Instruction.LOAD(_bytes_of(load.type), _register_of(load.result), address))
+                _load(_registers_of(load.result, load.type), load.type, _address_of(load.pointer))
             when store: Operation.STORE then
-                let value = _read(store.value)
+                let values = _read_all(store.value)
 
-                _add(Instruction.STORE(_bytes_of(store.value.type), _address_of(store.pointer), value))
+                _store(_address_of(store.pointer), store.value.type, values)
 
                 if store.ordering == LLVM.AtomicOrdering.SEQUENTIALLY_CONSISTENT then
                     _add(Instruction.FENCE)
@@ -150,27 +165,33 @@ namespace X86 is
             when convert: Operation.CONVERT then
                 _convert(convert)
             when select: Operation.SELECT then
-                let result = _register_of(select.result)
-                let if_false = _read(select.if_false)
+                let results = _registers_of(select.result, select.if_true.type)
+                let if_true = _read_all(select.if_true)
+                let if_false = _read_all(select.if_false)
                 let condition = _read(select.condition)
 
-                _read_into(result, select.if_true)
-                _add(Instruction.TEST(condition))
-                _add(Instruction.MOVE_IF(Condition.EQUAL, result, if_false))
+                for i in 0..results.count do
+                    _add(Instruction.MOVE(results[i], if_true[i]))
+                    _add(Instruction.TEST(condition))
+                    _add(Instruction.MOVE_IF(Condition.EQUAL, results[i], if_false[i]))
+                od
             when call: Operation.CALL then
-                _call(call)
-            when return_: Operation.RETURN then
-                if let value = return_.value then
-                    let to = Registers.number(Register.RAX)
-
-                    _read_into(to, value)
-
-                    if _is_sign_extended(_function.result_attributes) then
-                        _sign_extend(to, _width_of(value.type))
-                    fi
+                if call.tail == LLVM.TailCall.MUST_TAIL then
+                    throw UnsupportedException("musttail")
                 fi
 
-                _add(Instruction.RETURN(return_.value?))
+                _call(call.result, call.calling_convention, call.function_type, call.callee, call.arguments, null)
+            when invoke: Operation.INVOKE then
+                _call(invoke.result, invoke.calling_convention, invoke.function_type, invoke.callee, invoke.arguments, invoke.unwind)
+                _add(Instruction.JUMP(invoke.normal))
+            when landed: Operation.LANDING_PAD then
+                let results = _registers_of(landed.result, landed.type)
+
+                _add(Instruction.CAUGHT)
+                _add(Instruction.MOVE(results[0], Registers.number(Register.RAX)))
+                _add(Instruction.MOVE(results[1], Registers.number(Register.RDX)))
+            when return_: Operation.RETURN then
+                _return(return_.value)
             when branch: Operation.BRANCH then
                 _add(Instruction.JUMP(branch.target))
             when branch: Operation.CONDITIONAL_BRANCH then
@@ -190,22 +211,33 @@ namespace X86 is
                 _add(Instruction.JUMP(switch.otherwise))
             when _: Operation.UNREACHABLE then
                 _add(Instruction.TRAP)
-            when _: Operation.COMPARE_EXCHANGE then
-                throw UnsupportedException("cmpxchg")
-            when _: Operation.READ_MODIFY_WRITE then
-                throw UnsupportedException("atomicrmw")
+            when exchange: Operation.COMPARE_EXCHANGE then
+                _compare_exchange(exchange)
+            when update: Operation.READ_MODIFY_WRITE then
+                _read_modify_write(update)
             when _: Operation.NEGATE then
                 throw UnsupportedException("fneg")
             when _: Operation.FLOAT_COMPARE then
                 throw UnsupportedException("fcmp")
-            when _: Operation.EXTRACT_VALUE then
-                throw UnsupportedException("extractvalue")
-            when _: Operation.INSERT_VALUE then
-                throw UnsupportedException("insertvalue")
-            when _: Operation.INVOKE then
-                throw UnsupportedException("invoke")
-            when _: Operation.LANDING_PAD then
-                throw UnsupportedException("landingpad")
+            when extract: Operation.EXTRACT_VALUE then
+                let (first, type) = _part_of(extract.aggregate.type, extract.indices)
+                let from = _read_all(extract.aggregate)
+                let results = _registers_of(extract.result, type)
+
+                for i in 0..results.count do
+                    _add(Instruction.MOVE(results[i], from[first + i]))
+                od
+            when insert: Operation.INSERT_VALUE then
+                let (first, type) = _part_of(insert.aggregate.type, insert.indices)
+                let from = _read_all(insert.aggregate)
+                let element = _read_all(insert.element)
+                let results = _registers_of(insert.result, insert.aggregate.type)
+
+                for i in 0..results.count do
+                    let is_replaced = i >= first /\ i < first + element.count
+
+                    _add(Instruction.MOVE(results[i], if is_replaced then element[i - first] else from[i] fi))
+                od
             when _: Operation.RESUME then
                 throw UnsupportedException("resume")
             esac
@@ -382,99 +414,222 @@ namespace X86 is
             esac
         si
 
-        _call(call: Operation.CALL) is
-            _require_c_convention(call.calling_convention)
+        _compare_exchange(exchange: Operation.COMPARE_EXCHANGE) is
+            let type = exchange.expected.type
+            let results = _registers_of(exchange.result, Types.structure([type, Types.i1]))
+            let replacement = _read(exchange.replacement)
+            let address = _address_of(exchange.pointer)
+            let accumulator = Registers.number(Register.RAX)
 
-            if call.tail == LLVM.TailCall.MUST_TAIL then
-                throw UnsupportedException("musttail")
-            fi
+            _read_into(accumulator, exchange.expected)
+            _add(Instruction.COMPARE_EXCHANGE(_bytes_of(type), address, replacement))
+            _add(Instruction.MOVE(results[0], accumulator))
+            _add(Instruction.SET(Condition.EQUAL, results[1]))
+        si
 
-            let callee: string? =
-                if let global: Value.GLOBAL = call.callee then
-                    _symbol_of(global.name)
+        _read_modify_write(update: Operation.READ_MODIFY_WRITE) is
+            let result = _register_of(update.result)
+            let size = _bytes_of(update.value.type)
+            let address = _address_of(update.pointer)
+
+            _read_into(result, update.value)
+
+            case update.operator
+            when LLVM.AtomicOperator.EXCHANGE then
+                _add(Instruction.EXCHANGE(size, result, address))
+            when LLVM.AtomicOperator.ADD then
+                _add(Instruction.EXCHANGE_ADD(size, result, address))
+            else
+                throw UnsupportedException("atomicrmw {update.operator}")
+            esac
+        si
+
+        // Results and arguments are passed as LLVM passes them, since either
+        // side of a call may be compiled by it: each scalar of a struct on
+        // its own, in the next register or 8 bytes of the stack. A result of
+        // more scalars than there are registers for is written through an
+        // address the caller passes before the first argument.
+        _call(
+            result: string?,
+            convention: LLVM.CallingConvention,
+            type: LLVM.Type,
+            callee: Value,
+            arguments: ARRAY[Argument],
+            handler: string?
+        ) is
+            _require_c_convention(convention)
+
+            let function_type =
+                if let function: LLVM.Type.FUNCTION = type then
+                    function
                 else
-                    null
+                    throw UnsupportedException("a call to something that isn't a function")
                 fi
+
+            let name: string? =
+                if let global: Value.GLOBAL = callee then _symbol_of(global.name) else null fi
+
+            let declared =
+                if let global: Value.GLOBAL = callee then _module.function_named(global.name) else null fi
 
             // The memory intrinsics take a last argument that only the
             // compiler reads.
             let count =
-                if let global: Value.GLOBAL = call.callee /\ global.name.starts_with("llvm.") then
-                    call.arguments.count - 1
+                if let global: Value.GLOBAL = callee /\ global.name.starts_with("llvm.") then
+                    arguments.count - 1
                 else
-                    call.arguments.count
+                    arguments.count
                 fi
 
-            let declared =
-                if let global: Value.GLOBAL = call.callee then _module.function_named(global.name) else null fi
+            // Everything is read before any argument register is written.
+            let address = if name? then -1 else _read(callee) fi
+            let outgoing = LIST[int]()
+            let result_slot mut = -1
 
-            // The callee and the arguments on the stack are read first, while
-            // no argument register is in use.
-            let address = if callee? then -1 else _read(call.callee) fi
+            if _returns_through_memory(function_type.result) then
+                let place = _machine.new_register()
 
-            for i in Registers.arguments.count..count do
-                let argument = _machine.new_register()
-                let offset = (i - Registers.arguments.count) * 8
+                result_slot = _machine.new_slot(_layout.size_of(function_type.result), _layout.alignment_of(function_type.result))
+                _add(Instruction.ADDRESS(place, Address.FRAME(result_slot, 0)))
+                outgoing.add(place)
+            fi
 
-                _argument(argument, call.arguments[i], _attributes_of(declared, i))
-                _add(Instruction.STORE(8, Address.BASED(Registers.number(Register.RSP), offset), argument))
-
-                if offset + 8 > _machine.outgoing then
-                    _machine.outgoing = offset + 8
-                fi
+            for i in 0..count do
+                outgoing.add_range(_argument(arguments[i], _attributes_of(declared, i)))
             od
 
             let used = LIST[int]()
 
-            for i in 0..count do
+            for i in 0..outgoing.count do
                 if i < Registers.arguments.count then
-                    let register = Registers.arguments[i]
+                    _add(Instruction.MOVE(Registers.arguments[i], outgoing[i]))
+                    used.add(Registers.arguments[i])
+                else
+                    let offset = (i - Registers.arguments.count) * 8
 
-                    _argument(register, call.arguments[i], _attributes_of(declared, i))
-                    used.add(register)
+                    _add(Instruction.STORE(8, Address.BASED(Registers.number(Register.RSP), offset), outgoing[i]))
+
+                    if offset + 8 > _machine.outgoing then
+                        _machine.outgoing = offset + 8
+                    fi
                 fi
             od
 
-            let result_register = Registers.number(Register.RAX)
-
-            if let type: LLVM.Type.FUNCTION = call.function_type then
-                if type.variadic then
-                    // A function with variable arguments reads from al how
-                    // many vector registers hold arguments.
-                    _add(Instruction.CONSTANT(result_register, 0L))
-                    used.add(result_register)
-                fi
+            if function_type.variadic then
+                // A function with variable arguments reads from al how many
+                // vector registers hold arguments.
+                _add(Instruction.CONSTANT(Registers.number(Register.RAX), 0L))
+                used.add(Registers.number(Register.RAX))
             fi
 
-            if let name = callee then
-                _add(Instruction.CALL(name, used))
+            if name? then
+                _add(Instruction.CALL(name, used, handler))
             else
-                _add(Instruction.CALL_INDIRECT(address, used))
+                _add(Instruction.CALL_INDIRECT(address, used, handler))
             fi
 
-            if let result = call.result then
-                let to = _register_of(result)
+            if result? then
+                let results = _registers_of(result, function_type.result)
 
-                _add(Instruction.MOVE(to, result_register))
+                if result_slot >= 0 then
+                    _load(results, function_type.result, Address.FRAME(result_slot, 0))
+                else
+                    for i in 0..results.count do
+                        _add(Instruction.MOVE(results[i], Registers.results[i]))
+                    od
 
-                if let type: LLVM.Type.FUNCTION = call.function_type then
-                    _normalize(to, _width_of(type.result))
+                    _normalize_all(results, function_type.result)
                 fi
             fi
         si
 
-        _argument(to: int, argument: Argument, declared: Collections.Iterable[LLVM.Attribute]) is
+        // The registers holding an argument's scalars.
+        _argument(argument: Argument, declared: Collections.Iterable[LLVM.Attribute]) -> ARRAY[int] is
             for attribute in argument.attributes do
                 if isa LLVM.Attribute.TYPED(attribute) then
                     throw UnsupportedException("an argument passed by value")
                 fi
             od
 
-            _read_into(to, argument.value)
-
             if _is_sign_extended(argument.attributes) \/ _is_sign_extended(declared) then
-                _sign_extend(to, _width_of(argument.value.type))
+                let extended = _machine.new_register()
+
+                _read_into(extended, argument.value)
+                _sign_extend(extended, _width_of(argument.value.type))
+
+                return [extended]
             fi
+
+            return _read_all(argument.value)
+        si
+
+        _return(value: Value?) is
+            let used = LIST[int]()
+
+            if value? then
+                let values = _read_all(value)
+
+                if _returns_through_memory(value.type) then
+                    _store(Address.BASED(_result_address, 0), value.type, values)
+                    _add(Instruction.MOVE(Registers.results[0], _result_address))
+                    used.add(Registers.results[0])
+                else
+                    for i in 0..values.count do
+                        _add(Instruction.MOVE(Registers.results[i], values[i]))
+                        used.add(Registers.results[i])
+                    od
+
+                    if _is_sign_extended(_function.result_attributes) then
+                        _sign_extend(Registers.results[0], _width_of(value.type))
+                    fi
+                fi
+            fi
+
+            _add(Instruction.RETURN(used))
+        si
+
+        _returns_through_memory(type: LLVM.Type) -> bool =>
+            if let _: LLVM.Type.VOID = type then false else _layout.scalars_of(type).count > Registers.results.count fi
+
+        // Where the part of a struct or array that `indices` lead to is
+        // among its scalars, and its type.
+        _part_of(type: LLVM.Type, indices: ARRAY[int]) -> (int, LLVM.Type) is
+            let first mut = 0
+            let part mut = type
+
+            for index in indices do
+                case _layout.resolve(part)
+                when structure: LLVM.Type.STRUCT then
+                    for i in 0..index do
+                        first = first + _layout.scalars_of(structure.fields[i]).count
+                    od
+
+                    part = structure.fields[index]
+                when array: LLVM.Type.ARRAY then
+                    first = first + index * _layout.scalars_of(array.element).count
+                    part = array.element
+                else
+                    throw UnsupportedException("an index into a value with no elements")
+                esac
+            od
+
+            return (first, part)
+        si
+
+        _load(to: ARRAY[int], type: LLVM.Type, address: Address) is
+            let scalars = _layout.scalars_of(type)
+
+            for i in 0..scalars.count do
+                _add(Instruction.LOAD(_bytes_of(scalars[i].type), to[i], _displace(address, scalars[i].offset)))
+            od
+        si
+
+        _store(address: Address, type: LLVM.Type, from: ARRAY[int]) is
+            let scalars = _layout.scalars_of(type)
+
+            for i in 0..scalars.count do
+                _add(Instruction.STORE(_bytes_of(scalars[i].type), _displace(address, scalars[i].offset), from[i]))
+            od
         si
 
         _attributes_of(function: LLVM.FUNCTION?, index: int) -> Collections.Iterable[LLVM.Attribute] =>
@@ -504,15 +659,81 @@ namespace X86 is
             _block.instructions.add(instruction)
         si
 
-        _register_of(name: string) -> int is
-            let register: int mut
+        // The register of a value that is a single scalar.
+        _register_of(name: string) -> int => _registers_named(name, 1)[0]
 
-            if !_registers.try_get_value(name, register ref) then
-                register = _machine.new_register()
-                _registers[name] = register
+        // The registers of a value of `type`.
+        _registers_of(name: string, type: LLVM.Type) -> ARRAY[int] is
+            let scalars = _layout.scalars_of(type)
+
+            for scalar in scalars do
+                _width_of(scalar.type)
+            od
+
+            return _registers_named(name, scalars.count)
+        si
+
+        _registers_of(value: Value) -> ARRAY[int] =>
+            if let local: Value.LOCAL = value then
+                _registers_of(local.name, local.type)
+            else
+                throw UnsupportedException("a result that isn't a local value")
             fi
 
-            return register
+        _registers_named(name: string, count: int) -> ARRAY[int] is
+            let registers: ARRAY[int] mut
+
+            if !_registers.try_get_value(name, registers ref) then
+                let made = LIST[int]()
+
+                for i in 0..count do
+                    made.add(_machine.new_register())
+                od
+
+                registers = made.to_array()
+                _registers[name] = registers
+            fi
+
+            return registers
+        si
+
+        // The registers holding a value's scalars, which must not be written.
+        _read_all(value: Value) -> ARRAY[int] is
+            if let aggregate: Value.AGGREGATE = value then
+                let result = LIST[int]()
+
+                for element in aggregate.elements do
+                    result.add_range(_read_all(element))
+                od
+
+                return result.to_array()
+            fi
+
+            case _layout.resolve(value.type)
+            when _: LLVM.Type.STRUCT then
+            when _: LLVM.Type.ARRAY then
+            else
+                return [_read(value)]
+            esac
+
+            if isa Value.LOCAL(value) then
+                return _registers_of(value)
+            fi
+
+            if !isa Value.ZERO(value) /\ !isa Value.UNDEF(value) /\ !isa Value.POISON(value) then
+                throw UnsupportedException("a struct or array constant")
+            fi
+
+            let zeros = LIST[int]()
+
+            for scalar in _layout.scalars_of(value.type) do
+                let zero = _machine.new_register()
+
+                _zero(zero, scalar.type)
+                zeros.add(zero)
+            od
+
+            return zeros.to_array()
         si
 
         // A register holding a value, which must not be written: it may be
@@ -640,6 +861,14 @@ namespace X86 is
             fi
 
             return long(reduced)
+        si
+
+        _normalize_all(registers: ARRAY[int], type: LLVM.Type) is
+            let scalars = _layout.scalars_of(type)
+
+            for i in 0..scalars.count do
+                _normalize(registers[i], _width_of(scalars[i].type))
+            od
         si
 
         // Clears the bits of a register above `width`.
