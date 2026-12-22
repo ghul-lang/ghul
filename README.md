@@ -17,7 +17,7 @@ This is the compiler for the [ghūl programming language](https://ghul.dev). It 
 
 The compiler builds native executables, WebAssembly modules and .NET assemblies.
 
-- **Native** builds an executable for Linux on x64 or arm64. It is statically linked by default, with `ghul-llvm`, so it runs on any Linux machine of the same architecture; to link it against the system's glibc and shared libraries instead, set `"link-mode": "dynamic"` in the manifest's `llvm` section. You build it with the `ghul` command from a `ghul-project.json` manifest.
+- **Native** builds an executable for Linux on x64 or arm64. It is statically linked by default, with `ghul-llvm`, so it runs on any Linux machine of the same architecture; to link it against the system's glibc and shared libraries instead, set `"link-mode": "dynamic"` in the manifest's `native` section. You build it with the `ghul` command from a `ghul-project.json` manifest.
 - **WebAssembly** builds a WasmGC module and a JavaScript loader, which run under Node.js or in a browser that supports WasmGC. You build it with `ghul` from the same manifest, and one project can list both targets.
 - **.NET** builds standard .NET 10 assemblies and NuGet packages. You build it with the .NET SDK from a `.ghulproj` project file, and a ghūl program built for .NET can use any .NET library.
 
@@ -64,10 +64,10 @@ A `ghul` project is a directory holding a `ghul-project.json` manifest, which na
 {
     "name": "hello",
     "kind": "program",
-    "targets": ["llvm", "wasm"],
+    "targets": ["native", "wasm"],
     "sources": ["src/**/*.ghul"],
     "requires": { "compiler": ">=89.3.0" },
-    "llvm": { "requires": { "ghul-llvm": ">=1.14.0" } },
+    "native": { "requires": { "ghul-llvm": ">=1.14.0" } },
     "dependencies": { "ghul-runtime": { "version": ">=56.2.0" } },
     "test": {
         "sources": ["tests/**/*.ghul"],
@@ -79,13 +79,13 @@ A `ghul` project is a directory holding a `ghul-project.json` manifest, which na
 It also writes the program as `src/main.ghul`, a first test in `tests/example_tests.ghul`, and a `.gitignore` for the build output in `out/`. From the project directory:
 
 ```sh
-ghul build          # build into out/llvm/hello
+ghul build          # build into out/native/hello
 ghul run            # build, then run; arguments after -- go to the program
 ghul test           # build the tests and run every @test() method
-ghul build --debug  # build with debug information into out/llvm-debug/
+ghul build --debug  # build with debug information into out/native-debug/
 ```
 
-`ghul` builds for the first target in the manifest that the machine can build, and `--target llvm` or `--target wasm` picks one. `ghul build` leaves an ordinary executable that you can copy to another Linux machine of the same architecture and run there. A WebAssembly build goes into `out/wasm/`. To run it, you need Node.js 22.19 or later on the 22 line, 24.15 or later on the 24 line, or 25 or later, or a browser that supports WasmGC.
+`ghul` builds for the first target in the manifest that the machine can build, and `--target native` or `--target wasm` picks one. `ghul build` leaves an ordinary executable that you can copy to another Linux machine of the same architecture and run there. A WebAssembly build goes into `out/wasm/`. To run it, you need Node.js 22.19 or later on the 22 line, 24.15 or later on the 24 line, or 25 or later, or a browser that supports WasmGC.
 
 `ghul` also runs a single `.ghul` file without a project, as `ghul hello.ghul`, and `ghul repl` starts an interactive session. See [the ghul command](https://ghul.dev/ghul-command.html) for the manifest and the rest of the commands.
 
