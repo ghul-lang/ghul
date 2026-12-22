@@ -1299,7 +1299,7 @@ class COUNTER is
 si
 ```
 
-An indexer is a property reached with `[` and `]`. It takes one or more arguments, declared between the brackets, and is read as `x[i]` or `x[i, j]` and assigned as `x[i, j] = v`. The compiler chooses among the overloads of an indexer using all its arguments:
+An indexer is a property reached with `[` and `]`. It takes one or more arguments, declared between the brackets, and is read as `x[i]` or `x[i, j]` and assigned as `x[i, j] = v`. To read one that may not have a value at the index, write [`x[?i]`](#collections-and-pipes). The compiler chooses among the overloads of an indexer using all its arguments:
 
 ```ghul
 class GRID is
@@ -2300,6 +2300,30 @@ ghūl doesn't have a map literal syntax. To write a map with fixed contents, wri
 let scores = [("alice", 1), ("bob", 2)] |> MAP();
 let total = scores["alice"];
 ```
+
+`m[key]` throws if the map doesn't have the key. To read a key that may be missing, write `m[?key]`. Its type is the optional of the map's value type, and it is absent if the map doesn't have the key:
+
+```ghul
+let carol = scores[?"carol"] ?? 0;      // 0
+
+if let bob = scores[?"bob"] then
+    write_line("bob scored {bob}");
+fi
+
+scores["carol"] = (scores[?"carol"] ?? 0) + 1;
+```
+
+`[?` reads any type with an indexer and a matching `try_get_value`, including the map types in .NET libraries, and calls `try_get_value` once. If the map's values are themselves optional, a stored `null` is present and a missing key is absent. `m[?key]` only reads: `m[?key] = v` is an error.
+
+`xs[?i]` reads a list, an array, a `VECTOR` or a string in the same way, and is absent if `i` is negative or not less than the length:
+
+```ghul
+let primes = [2, 3, 5];
+let third = primes[?2];                 // 5
+let tenth = primes[?9];                 // absent
+```
+
+It works on any type with an `int` indexer and a `count` or `length`. `m[key]?` is different: it reads the key, throws if the key is missing, and tests whether the value is present.
 
 To compute a map from a sequence, give `collect_map` a key function and a value function: `words |> collect_map(w => w, w => w.length)`. To create a map that starts empty and is filled later, construct it without arguments: `MAP()`. The compiler takes its types from how the map is used.
 
