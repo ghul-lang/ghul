@@ -17,6 +17,8 @@ It is experimental, and the compiler only uses it if you pass `--x86-codegen`.
   their bodies, throughout an LLVM module.
 - `simplifier.ghul` - `SIMPLIFIER`, which removes locals whose value is
   known, folds constants and copies short tests to where they are reached from.
+- `if_converter.ghul` - `IF_CONVERTER`, which the simplifier uses to replace a
+  branch around a little arithmetic with conditional moves.
 - `promotion.ghul` - `PROMOTION`, which finds the `alloca`s that can be
   registers.
 - `instruction_selector.ghul` - `INSTRUCTION_SELECTOR`, an LLVM function to

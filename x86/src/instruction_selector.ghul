@@ -126,6 +126,12 @@ namespace X86 is
                 if _promotion.uses_of(name) != 1 then
                     return 0
                 fi
+
+                if _is_choice(block.instructions[next].operation, name) then
+                    _condition = first
+
+                    return 1
+                fi
             fi
 
             while let negation: Operation.BINARY = block.instructions[next].operation /\ _is_negation(negation, name) do
@@ -152,6 +158,20 @@ namespace X86 is
 
             return 0
         si
+
+        // Whether an operation chooses between two values one general register
+        // each can hold, by the `i1` called `name`.
+        _is_choice(operation: Operation, name: string) -> bool =>
+            if let select: Operation.SELECT = operation, condition: Value.LOCAL = select.condition then
+                condition.name =~ name /\
+                case select.if_true.type
+                when _: LLVM.Type.INTEGER then true
+                when _: LLVM.Type.POINTER then true
+                else false
+                esac
+            else
+                false
+            fi
 
         // Whether an operation negates the `i1` called `name`, or any `i1` if
         // that is empty.
@@ -411,6 +431,17 @@ namespace X86 is
                 let results = _registers_of(select.result, select.if_true.type)
                 let if_true = _read_all(select.if_true)
                 let if_false = _read_all(select.if_false)
+
+                if let compare: Operation.INTEGER_COMPARE = _condition then
+                    // Moves leave the flags as they are.
+                    let holds = _set_flags(compare)
+
+                    _condition = null
+                    _add(Instruction.MOVE(results[0], if_true[0]))
+                    _add(Instruction.MOVE_IF(_opposite(holds), results[0], if_false[0]))
+                    return
+                fi
+
                 let condition = _read(select.condition)
 
                 for i in 0..results.count do
@@ -786,6 +817,11 @@ namespace X86 is
 
         // The quotient is left in rax and the remainder in rdx.
         _divide(signed: bool, answer: Register, binary: Operation.BINARY, result: int, width: int) is
+            if let divisor = _constant(binary.right) /\ divisor >= 2L then
+                _divide_by_constant(signed, answer == Register.RDX, binary.left, divisor, result, width)
+                return
+            fi
+
             let dividend = Registers.number(Register.RAX)
             let divisor = if signed then _read_signed(binary.right, width) else _read(binary.right) fi
 
@@ -798,6 +834,150 @@ namespace X86 is
             _add(Instruction.DIVIDE(signed, width == 64, divisor))
             _add(Instruction.MOVE(result, Registers.number(answer)))
         si
+
+        // Divides by a constant of 2 or more without a divide instruction,
+        // which takes several times as long as a multiplication.
+        _divide_by_constant(signed: bool, wants_remainder: bool, left: Value, divisor: long, result: int, width: int) is
+            let dividend = _machine.new_register()
+
+            _read_into(dividend, left)
+
+            // As a 64-bit number whichever width it is.
+            if signed then
+                _sign_extend(dividend, width)
+            fi
+
+            let is_power = (divisor & (divisor - 1L)) == 0L
+
+            if is_power /\ !signed /\ wants_remainder then
+                _add(Instruction.MOVE(result, dividend))
+                _add(Instruction.ARITHMETIC(Arithmetic.AND, true, result, _load_constant(divisor - 1L)))
+                return
+            fi
+
+            let quotient =
+                if is_power then
+                    _quotient_of_power(signed, dividend, Bits.lowest(divisor))
+                elif signed then
+                    _signed_quotient(dividend, divisor, width)
+                else
+                    _unsigned_quotient(dividend, divisor, width)
+                fi
+
+            if wants_remainder then
+                _multiply(quotient, divisor, true)
+                _add(Instruction.MOVE(result, dividend))
+                _add(Instruction.ARITHMETIC(Arithmetic.SUB, true, result, quotient))
+            else
+                _add(Instruction.MOVE(result, quotient))
+            fi
+
+            _normalize(result, width)
+        si
+
+        // A shift rounds down and division rounds towards zero, so one less
+        // than the divisor is added to a negative dividend first.
+        _quotient_of_power(signed: bool, dividend: int, exponent: int) -> int is
+            let quotient = _copy(dividend)
+
+            if signed then
+                _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_ARITHMETIC, true, quotient, 63))
+                _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_LOGICAL, true, quotient, 64 - exponent))
+                _add(Instruction.ARITHMETIC(Arithmetic.ADD, true, quotient, dividend))
+                _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_ARITHMETIC, true, quotient, exponent))
+            else
+                _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_LOGICAL, true, quotient, exponent))
+            fi
+
+            return quotient
+        si
+
+        // The multipliers are those Granlund and Montgomery give in "Division
+        // by Invariant Integers using Multiplication" (1994). `size` is the
+        // least number of bits that can count up to the divisor.
+        _signed_quotient(dividend: int, divisor: long, width: int) -> int is
+            let size = _size_of(divisor)
+            let sign = _copy(dividend)
+            let quotient mut = _copy(dividend)
+
+            _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_ARITHMETIC, true, sign, 63))
+
+            if width <= 32 then
+                // The multiplier is less than 2^32, so the product fits.
+                let factor = (bigint.one << (31 + size)) / bigint(divisor) + bigint.one
+
+                _add(Instruction.MULTIPLY(true, quotient, _load_constant(long(factor))))
+                _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_ARITHMETIC, true, quotient, 31 + size))
+            else
+                // The multiplier is 2^64 more than the one used, which adding
+                // the dividend makes up for.
+                let factor = (bigint.one << (63 + size)) / bigint(divisor) + bigint.one - (bigint.one << 64)
+
+                quotient = _multiply_high(true, dividend, long(factor))
+                _add(Instruction.ARITHMETIC(Arithmetic.ADD, true, quotient, dividend))
+                _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_ARITHMETIC, true, quotient, size - 1))
+            fi
+
+            // Rounds the quotient of a negative number up.
+            _add(Instruction.ARITHMETIC(Arithmetic.SUB, true, quotient, sign))
+
+            return quotient
+        si
+
+        _unsigned_quotient(dividend: int, divisor: long, width: int) -> int is
+            if width <= 32 then
+                // Close enough for any dividend and divisor of up to 32 bits.
+                return _multiply_high(false, dividend, _bits_of((bigint.one << 64) / bigint(divisor) + bigint.one))
+            fi
+
+            let size = _size_of(divisor)
+            let factor = (((bigint.one << size) - bigint(divisor)) << 64) / bigint(divisor) + bigint.one
+            let high = _multiply_high(false, dividend, _bits_of(factor))
+            let quotient = _copy(dividend)
+
+            // Half the difference is added so that the sum can't overflow.
+            _add(Instruction.ARITHMETIC(Arithmetic.SUB, true, quotient, high))
+            _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_LOGICAL, true, quotient, 1))
+            _add(Instruction.ARITHMETIC(Arithmetic.ADD, true, quotient, high))
+            _add(Instruction.SHIFT_CONSTANT(Shift.RIGHT_LOGICAL, true, quotient, size - 1))
+
+            return quotient
+        si
+
+        // The higher 64 bits of a register multiplied by a constant.
+        _multiply_high(signed: bool, value: int, factor: long) -> int is
+            let result = _machine.new_register()
+            let multiplier = _load_constant(factor)
+
+            _add(Instruction.MOVE(Registers.number(Register.RAX), value))
+            _add(Instruction.MULTIPLY_HIGH(signed, multiplier))
+            _add(Instruction.MOVE(result, Registers.number(Register.RDX)))
+
+            return result
+        si
+
+        _copy(register: int) -> int is
+            let result = _machine.new_register()
+
+            _add(Instruction.MOVE(result, register))
+
+            return result
+        si
+
+        // The least number of bits with as many values as `number`.
+        _size_of(number: long) -> int is
+            let size mut = 0
+
+            while bigint.one << size < bigint(number) do
+                size = size + 1
+            od
+
+            return size
+        si
+
+        // A number below 2^64 as the signed one with the same bits.
+        _bits_of(number: bigint) -> long =>
+            long(if number >= bigint.one << 63 then number - (bigint.one << 64) else number fi)
 
         _compare(compare: Operation.INTEGER_COMPARE) is
             let condition = _set_flags(compare)
