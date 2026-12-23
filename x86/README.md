@@ -13,6 +13,8 @@ The compiler uses LLVM unless you pass `--x86-codegen`.
 - `layout.ghul` - `LAYOUT`, sizes, alignments and field offsets.
 - `machine_instruction.ghul`, `machine_function.ghul` - the machine IR:
   instructions, blocks and the parts of the stack frame.
+- `reachability.ghul` - `REACHABILITY`, which removes the functions and globals
+  nothing in the program can reach from an LLVM module.
 - `inliner.ghul` - `INLINER`, which replaces calls to small functions with
   their bodies, throughout an LLVM module.
 - `simplifier.ghul` - `SIMPLIFIER`, which removes locals whose value is
@@ -39,6 +41,9 @@ Each LLVM value becomes a virtual register, and an integer narrower than 64
 bits is kept with the bits above it clear. `Operands` lists the registers each
 machine instruction reads and writes, those it uses implicitly included, so an
 allocator only has to understand registers, not instructions.
+
+`REACHABILITY` runs before anything else, and again after inlining, when the
+module no longer calls some of its functions.
 
 With `--optimise 1` or more, `INLINER` and `SIMPLIFIER` first rework the LLVM
 functions. They run before any function is compiled, so with `--x86-alternate`
