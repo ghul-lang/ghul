@@ -141,7 +141,9 @@ A test belongs in one of three places:
   same in every run. One `run.expected` serves every
   target; where a target's result legitimately differs, a
   `run.wasm.expected`, `err.llvm.expected` or `fail.wasm.expected` stands in
-  for the plain file in that target's run alone. A test that does not yet
+  for the plain file in that target's run alone. A wasm run with no `wasm`
+  file of its own takes the `llvm` one, except for `run.exit` and `fail`. A
+  test that does not yet
   pass on a target records the difference that way rather than leaving the
   target out, so the gap stays visible.
 - **A test whose subject is .NET itself** - an IL snapshot, a .NET API the
@@ -202,7 +204,12 @@ name `dotnet`: the front end reports its diagnostic for every target, and
 `ci-native-all` already checks it. A pull request builds the `conformance/`
 tests for llvm, and for .NET only where their `build_targets` name `dotnet`;
 the daily scheduled run builds the rest for .NET as well, by `ci`, under the
-same `fail.expected` rule.
+same `fail.expected` rule. The tests whose `build_targets` name `wasm` are the
+only ones a pull request builds for it. The nightly workflow
+(`nightly-wasm.yml`) builds every test for wasm that doesn't leave it out, by
+`host-wasm-all`, with the latest released compiler. Both scheduled runs are
+skipped when nothing they use has changed since the last one, if that one
+passed.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target

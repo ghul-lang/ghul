@@ -146,7 +146,8 @@ cp -r "$work/pass2/analysis-protocol/." analysis-protocol/
 
 if [ -n "${GHUL_COMPILER:-}" ]; then
     build/llvm-self-sources.sh "$work/build" "$runtime"
-    build/llvm-build-pass.sh "$work/build" formatted $GHUL_COMPILER
+    # What matters is that it builds, so it isn't optimised.
+    build/llvm-build-pass.sh "$work/build" formatted $GHUL_COMPILER --optimise 0
 else
     dotnet build -verbosity:quiet -nologo
 fi

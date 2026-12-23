@@ -46,7 +46,7 @@ done | awk '
     END { if (option != "") print option }
 ' | grep -v -e '^--llvm-output' -e '^-o' -e '^--version' | sort > "$work/build-options.txt"
 
-grep -e '^--target' -e '^--rtti' -e '^--llvm-parallel-gc' -e '^--underscore-access' -e '^--global-namespace' -e '^--define' -e '^--default-use' \
+grep -e '^--target' -e '^--rtti' -e '^--llvm-parallel-gc' -e '^--no-line-tables' -e '^--underscore-access' -e '^--global-namespace' -e '^--define' -e '^--default-use' \
     "$work/manifest.rsp" | sort > "$work/manifest-options.txt"
 
 if ! diff -u --label 'build/llvm-build-pass.sh' --label "ghul-project.json, through $(dotnet ghul --version | head -n 1)" "$work/build-options.txt" "$work/manifest-options.txt"; then
