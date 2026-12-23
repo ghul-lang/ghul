@@ -1,0 +1,331 @@
+namespace Compiler is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+
+    use Semantic.BODY_USES
+    use Semantic.Symbols.Classy
+    use Semantic.Symbols.Function
+    use Semantic.Symbols.Property
+    use Semantic.Symbols.Symbol
+
+    use Definitions = Syntax.Trees.Definitions
+
+    // The library bodies a program reaches, worked out while they are
+    // compiled: each body's uses name more bodies, until none is new.
+    //
+    // A function is reached when a compiled body names it, or when a call
+    // can dispatch to it and its type is live. A type is live when something
+    // constructs it, and so are the types it extends. Where the compiler
+    // itself calls a function on a body's behalf, IMPLICIT_USES names it.
+    class REACHED_BODIES is
+        // The types with a body among those left out.
+        unmade: SET[Classy]
+
+        _definitions: MAP[Function, Definitions.FUNCTION]
+        _files: MAP[Definitions.FUNCTION, SOURCE_FILE]
+
+        _reached: SET[Function]
+        _dispatched: SET[Function]
+        _touched: SET[Classy]
+        _held: SET[Classy]
+        _live: SET[Classy]
+
+        _new: LIST[Definitions.FUNCTION]
+
+        _implicit: IMPLICIT_USES
+
+        init() is
+            unmade = SET[Classy]()
+            _definitions = MAP[Function, Definitions.FUNCTION]()
+            _files = MAP[Definitions.FUNCTION, SOURCE_FILE]()
+            _reached = SET[Function]()
+            _dispatched = SET[Function]()
+            _touched = SET[Classy]()
+            _held = SET[Classy]()
+            _live = SET[Classy]()
+            _new = LIST[Definitions.FUNCTION]()
+            _implicit = IMPLICIT_USES()
+        si
+
+        // How many bodies were left out so far, and how many there are.
+        total: int => _definitions.count
+        compiled: int
+
+        // Leaves out every body the library files declare.
+        leave_out(files: Collections.Iterable[SOURCE_FILE]) is
+            let container = IoC.CONTAINER.instance
+
+            let names = SET[string]()
+
+            for file in files do
+                names.add(file.definition.location.file_name)
+
+                let marker = Syntax.Process.UNREACHED_BODY_MARKER(
+                    container.logger,
+                    container.symbol_table,
+                    container.namespaces,
+                    (function: Function, definition: Definitions.FUNCTION) -> void is
+                        _definitions[function] = definition
+                        _files[definition] = file
+
+                        if let owner: Classy = function.owner /\ !owner.is_trait then
+                            unmade.add(owner)
+                        fi
+                    si)
+
+                let mark = container.symbol_table.mark_scope_stack()
+
+                try
+                    file.definition.walk(marker)
+                finally
+                    container.symbol_table.release_scope_stack(mark)
+                    container.namespaces.pop_all_namespaces()
+                yrt
+            od
+
+            Semantic.LIBRARY_VIEW.start(names)
+        si
+
+        // Follows the uses noted since the last call to every body they
+        // reach, and returns the bodies to compile, by file. Empty when
+        // nothing new is reached.
+        take_reached() -> Collections.Iterable[(file: SOURCE_FILE, functions: SET[Definitions.FUNCTION])] is
+            if _implicit.start() then
+                let innates = IoC.CONTAINER.instance.innate_symbol_lookup
+
+                if let object = _root(innates.get_object_type().symbol) then
+                    for method in _methods_of(object) do
+                        _dispatch(method)
+                    od
+                fi
+
+                // A literal is a value with no constructor called.
+                _make_live(_root(innates.get_string_type().symbol))
+                _make_live(_root(innates.get_array_type(innates.get_object_type()).symbol))
+
+                // A backend lays out every class that is not generic, whether
+                // or not anything names it, and so the types its members have.
+                for type in LIST[Classy](unmade) do
+                    if !type.is_generic then
+                        _hold(type)
+                    fi
+                od
+            fi
+
+            do
+                let pending = BODY_USES.take_pending()
+                let constructed = BODY_USES.take_constructed()
+                let held = BODY_USES.take_held()
+
+                for type in constructed do
+                    _make_live(_root(type))
+                od
+
+                for type in held do
+                    _hold(type)
+                od
+
+                if pending.count == 0 /\ constructed.count == 0 /\ held.count == 0 then
+                    break
+                fi
+
+                for symbol in pending do
+                    _use(symbol)
+                od
+            od
+
+            let result = MAP[SOURCE_FILE, SET[Definitions.FUNCTION]]()
+
+            for definition in _new do
+                let file = _files[definition]
+                let functions: SET[Definitions.FUNCTION] mut
+
+                if !result.try_get_value(file, functions ref) then
+                    functions = SET[Definitions.FUNCTION]()
+                    result[file] = functions
+                fi
+
+                functions.add(definition)
+            od
+
+            compiled = compiled + _new.count
+            _new.clear()
+
+            return LIST[(file: SOURCE_FILE, functions: SET[Definitions.FUNCTION])](
+                result |> Ghul.Pipes.map(entry => (file = entry.key, functions = entry.value)))
+        si
+
+        _use(symbol: Symbol) is
+            if let function: Function = symbol then
+                _reach(function)
+            elif let type: Classy = symbol then
+                // A struct needs no constructor to have a value.
+                if type.is_value_type then
+                    _make_live(type)
+                else
+                    _touch(type)
+                fi
+            else
+                _touch(_owner_of(symbol))
+            fi
+        si
+
+        // The class or struct `symbol` comes from, or null where it is
+        // something else.
+        _root(symbol: Symbol?) -> Classy? =>
+            if symbol? then cast Classy?(BODY_USES.root_of(symbol)) else null fi
+
+        _owner_of(symbol: Symbol) -> Classy? => _root(cast Symbol?(symbol.owner))
+
+        _reach(function: Function) is
+            if !_reached.add(function) then
+                return
+            fi
+
+            if function.is_unreached then
+                function.set_unreached(false)
+
+                let definition: Definitions.FUNCTION mut
+
+                assert _definitions.try_get_value(function, definition ref) else "no definition for {function} at {function.location}"
+
+                definition.is_unreached = false
+                _new.add(definition)
+            fi
+
+            if let type = _owner_of(function) then
+                if function.is_constructor \/ type.is_value_type then
+                    _make_live(type)
+                else
+                    _touch(type)
+                fi
+            fi
+
+            // A backend builds the Result a foreign function's answer and errno
+            // make.
+            if let foreign = function.extern_import then
+                BODY_USES.note(foreign.ok_constructor)
+                BODY_USES.note(foreign.error_constructor)
+            fi
+
+            _implicit.note_reached(function)
+
+            _dispatch(function)
+        si
+
+        // A type something names runs its static initializer, and its layout
+        // is built.
+        _touch(type: Classy?) is
+            if !type? \/ !_touched.add(type) then
+                return
+            fi
+
+            for method in _methods_of(type) do
+                if method.is_static_constructor then
+                    BODY_USES.note(method)
+                fi
+            od
+
+            _hold(type)
+        si
+
+        // The layout of a type something names has the types of its members in
+        // it, and theirs: a struct one of them holds has a value with no
+        // constructor called, and with no value of the type itself where the
+        // member is static.
+        _hold(type: Classy) is
+            if !_held.add(type) then
+                return
+            fi
+
+            for member in type.symbols do
+                if let held: Semantic.Types.Typed = member /\ !isa Function(member) then
+                    BODY_USES.note_structs_in(held.type)
+                fi
+            od
+        si
+
+        _make_live(type: Classy?) is
+            if !type? \/ !_live.add(type) then
+                return
+            fi
+
+            BODY_USES.note_made(type)
+            _touch(type)
+
+            for ancestor in type.ancestors do
+                _make_live(_root(ancestor.symbol))
+                BODY_USES.note_structs_in(ancestor)
+            od
+
+            for method in _methods_of(type) do
+                if _dispatched.contains(method) then
+                    BODY_USES.note(method)
+                fi
+            od
+
+            BODY_USES.note(type.finalizer)
+
+            _implicit.note_live(type)
+        si
+
+        // A call that names `function` can run whatever overrides it.
+        _dispatch(function: Function) is
+            if !_dispatched.add(function) then
+                return
+            fi
+
+            if let owner = _owner_of(function) /\ _live.contains(owner) then
+                BODY_USES.note(function)
+            fi
+
+            if let overriders = function.overriders then
+                for overrider in overriders do
+                    if let method: Function = overrider.root_specialized_from then
+                        _dispatch(method)
+                    fi
+                od
+            fi
+
+            if let property = _property_of(function), overriders = property.overriders then
+                for overrider in overriders do
+                    if let other: Property = overrider.root_specialized_from then
+                        if function == property.read_function /\ other.read_function? then
+                            _dispatch(other.read_function!)
+                        elif function == property.assign_function /\ other.assign_function? then
+                            _dispatch(other.assign_function!)
+                        fi
+                    fi
+                od
+            fi
+        si
+
+        // The property `function` is an accessor of, or null.
+        _property_of(function: Function) -> Property? is
+            if let owner = _owner_of(function) then
+                for member in owner.symbols do
+                    if let property: Property = member /\ (property.read_function == function \/ property.assign_function == function) then
+                        return property
+                    fi
+                od
+            fi
+
+            return null
+        si
+
+        _methods_of(type: Classy) -> LIST[Function] is
+            let result = LIST[Function]()
+
+            for member in type.symbols do
+                if let function: Function = member then
+                    result.add(function)
+                elif let group: Semantic.Symbols.FUNCTION_GROUP = member then
+                    result.add_range(group.functions)
+                fi
+            od
+
+            return result
+        si
+    si
+si

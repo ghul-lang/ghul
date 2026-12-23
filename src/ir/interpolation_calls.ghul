@@ -224,6 +224,16 @@ namespace IR is
                 return null
             fi
 
+            if let to_string = _formattable_to_string(formattable, type) then
+                return Values.Call.INSTANCE(value, to_string, LIST[Value]([format, Values.NULL(to_string.arguments[1])]), null)
+            fi
+
+            return null
+        si
+
+        // The `to_string(format, provider)` a value of `type` is formatted
+        // through, where `type` implements `formattable`.
+        _formattable_to_string(formattable: Semantic.Symbols.Classy, type: Type) -> Function? static is
             // The `to_string` the trait itself declares, beside those it
             // inherits from `object`; the type's implementation of it is the
             // one taking exactly its parameters.
@@ -239,11 +249,59 @@ namespace IR is
                 declared = f
             fi
 
-            if let d = declared, to_string = method(type, "to_string", d.arguments) then
-                return Values.Call.INSTANCE(value, to_string, LIST[Value]([format, Values.NULL(to_string.arguments[1])]), null)
+            return if let d = declared then method(type, "to_string", d.arguments) else null fi
+        si
+
+        /// The library functions that turn a value of `type` into text, for
+        /// a build that has to know them before it lowers anything.
+        ///
+        /// - type: the value's type
+        /// - is_formatted: whether the value is written under a format
+        functions_for(type: Type, is_formatted: bool) -> Function?[] static is
+            let result = LIST[Function?]()
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+            result.add(method(type, "to_string", []))
+
+            if isa Semantic.Symbols.ENUM_STRUCT(type.symbol) then
+                result.add(enum_text_function())
             fi
 
-            return null
+            if is_formatted then
+                result.add(method(type, "to_string", [lookup.get_string_type()]))
+
+                if let formattable = cast Semantic.Symbols.Classy?(lookup.get_formattable_symbol()) /\ Semantic.Types.NAMED(formattable).is_assignable_from(type) then
+                    result.add(_formattable_to_string(formattable, type))
+                fi
+            fi
+
+            return result
+        si
+
+        /// The builder's functions an interpolation calls, for a build that
+        /// has to know them before it lowers anything.
+        ///
+        /// - type: the builder's type
+        builder_functions(type: Type) -> Function?[] => LIST[Function?]([
+            method(type, "init", []),
+            method(type, "init", [_int_type]),
+            string_append(type),
+            method(type, "_append_aligned", [_string_type, _int_type]),
+            method(type, "to_string", [])
+        ])
+
+        /// The core library's function that names an enum's value, or null
+        /// where it declares none.
+        enum_text_function() -> Function? static is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let functions = lookup.get_enum_text_functions()
+
+            return
+                if functions? then
+                    Semantic.KNOWN_MEMBERS.in_group(functions, Semantic.KNOWN_SIGNATURE([lookup.get_int_type(), lookup.get_array_type(lookup.get_string_type()), lookup.get_array_type(lookup.get_int_type()), lookup.get_bool_type()]))
+                else
+                    null
+                fi
         si
 
         /// The method of `type` named `name` taking exactly the parameter
@@ -261,13 +319,12 @@ namespace IR is
             let inner = if let box: Values.BOX = value then box.value else value fi
             let `enum = cast Semantic.Symbols.ENUM_STRUCT?((if inner == value then type else inner.type fi)?.symbol)
             let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
-            let functions = lookup.get_enum_text_functions()
 
-            if !`enum? \/ !functions? \/ `enum.is_wider_than_int32(lookup) then
+            if !`enum? \/ `enum.is_wider_than_int32(lookup) then
                 return null
             fi
 
-            let function = Semantic.KNOWN_MEMBERS.in_group(functions, Semantic.KNOWN_SIGNATURE([lookup.get_int_type(), lookup.get_array_type(lookup.get_string_type()), lookup.get_array_type(lookup.get_int_type()), lookup.get_bool_type()]))
+            let function = enum_text_function()
 
             if !function? then
                 return null
@@ -308,8 +365,6 @@ namespace IR is
             let string_type = lookup.get_string_type()
             let optional_string = string_type.as_optional()
             let bool_type = lookup.get_bool_type()
-            let string_array = lookup.get_array_type(string_type)
-            let int_array = lookup.get_array_type(lookup.get_int_type())
             let int_reference = lookup.get_reference_type(lookup.get_int_type())
 
             let parse = lookup.get_system_enum_group("parse")
@@ -331,16 +386,7 @@ namespace IR is
                 return null
             fi
 
-            let helper =
-                if is_try then
-                    Semantic.KNOWN_MEMBERS.in_group(
-                        lookup.get_enum_text_group("try_value_of"),
-                        Semantic.KNOWN_SIGNATURE([optional_string, bool_type, string_array, int_array, int_reference]))
-                else
-                    Semantic.KNOWN_MEMBERS.in_group(
-                        lookup.get_enum_text_group("value_of"),
-                        Semantic.KNOWN_SIGNATURE([string_type, bool_type, string_array, int_array]))
-                fi
+            let helper = _enum_parse_helper(is_try)
 
             if !helper? then
                 return null
@@ -391,6 +437,46 @@ namespace IR is
             expansion.add(found.load())
 
             return expansion.result
+        si
+
+        /// The core library functions a call to `function` can become, where
+        /// it is `System.Enum.parse` or `try_parse`.
+        ///
+        /// - function: the function called
+        enum_parse_helpers(function: Function) -> Function{} static is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+            if lookup.get_system_enum_group("parse")?.functions &|> Ghul.Pipes.any(f => f == function) ?? false then
+                if let helper = _enum_parse_helper(false) then
+                    yield helper
+                fi
+            elif lookup.get_system_enum_group("try_parse")?.functions &|> Ghul.Pipes.any(f => f == function) ?? false then
+                if let helper = _enum_parse_helper(true) then
+                    yield helper
+                fi
+            fi
+        si
+
+        // The core library's function that gives an enum value from its
+        // text: the one answering whether there is one, or the one that
+        // throws.
+        _enum_parse_helper(is_try: bool) -> Function? static is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let string_type = lookup.get_string_type()
+            let bool_type = lookup.get_bool_type()
+            let string_array = lookup.get_array_type(string_type)
+            let int_array = lookup.get_array_type(lookup.get_int_type())
+
+            return
+                if is_try then
+                    Semantic.KNOWN_MEMBERS.in_group(
+                        lookup.get_enum_text_group("try_value_of"),
+                        Semantic.KNOWN_SIGNATURE([string_type.as_optional(), bool_type, string_array, int_array, lookup.get_reference_type(lookup.get_int_type())]))
+                else
+                    Semantic.KNOWN_MEMBERS.in_group(
+                        lookup.get_enum_text_group("value_of"),
+                        Semantic.KNOWN_SIGNATURE([string_type, bool_type, string_array, int_array]))
+                fi
         si
 
         // An enum's member names and values, in ascending order of value, as

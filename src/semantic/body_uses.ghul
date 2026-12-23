@@ -1,0 +1,343 @@
+namespace Semantic is
+    use Symbols.Function
+    use Symbols.Symbol
+
+    /// What the bodies compiled so far use, collected while a build compiles
+    /// only the library bodies its program reaches. A build that compiles
+    /// every body never starts it, and noting a use then does nothing.
+    class BODY_USES is
+        _seen: Collections.SET[Symbol] static
+        _pending: Collections.LIST[Symbol] static
+        _refused: Collections.SET[Function] static
+        _constructed: Collections.LIST[Symbols.Classy] static
+
+        // Each symbol as it was noted, with the type arguments it was used
+        // at, and those whose types are still to be read.
+        _given: Collections.SET[Symbol] static
+        _pending_given: Collections.LIST[Symbol] static
+
+        // The classes named by the type of something noted, and those not yet
+        // taken.
+        _held_seen: Collections.SET[Symbols.Classy] static
+        _held: Collections.LIST[Symbols.Classy] static
+
+        // The library classes and structs nothing is known to make a value
+        // of.
+        _unmade: Collections.SET[Symbols.Classy] static
+
+        init() is si
+
+        /// Whether this build leaves library bodies out.
+        is_active: bool static
+
+        /// Whether bodies are being compiled, so a use still adds the body
+        /// it names to those the build compiles.
+        is_collecting: bool static
+
+        /// Starts collecting for a build that leaves library bodies out.
+        ///
+        /// - unmade: the types whose bodies are left out until something
+        ///   makes a value of them
+        start(unmade: Collections.SET[Symbols.Classy]) static is
+            _unmade = unmade
+            _seen = Collections.SET[Symbol]()
+            _pending = Collections.LIST[Symbol]()
+            _refused = Collections.SET[Function]()
+            _constructed = Collections.LIST[Symbols.Classy]()
+            _given = Collections.SET[Symbol]()
+            _pending_given = Collections.LIST[Symbol]()
+            _held_seen = Collections.SET[Symbols.Classy]()
+            _held = Collections.LIST[Symbols.Classy]()
+            is_active = true
+            is_collecting = true
+        si
+
+        /// Forgets the last build's uses, for a build that compiles every
+        /// body.
+        stop() static is
+            is_active = false
+            is_collecting = false
+        si
+
+        /// Lets uses add bodies again, for a body walked a second time.
+        resume() static is
+            is_collecting = is_active
+        si
+
+        /// Ends collecting: from here on a body left out can't be added.
+        pause() static is
+            is_collecting = false
+        si
+
+        /// Notes that a body being compiled uses `symbol`.
+        ///
+        /// - symbol: the function, type or member used
+        note(symbol: Symbol?) static is
+            if is_collecting /\ symbol? then
+                if _given.add(symbol) then
+                    _pending_given.add(symbol)
+                fi
+
+                _note(symbol)
+            fi
+        si
+
+        /// Notes every method and accessor `type` declares: what a construct
+        /// the compiler drives through that type can call.
+        ///
+        /// - type: the class or struct
+        note_methods_of(type: Symbol) static is
+            note(type)
+
+            let declaration = cast Symbols.Classy?(root_of(type))
+
+            if !declaration? then
+                return
+            fi
+
+            for member in declaration.symbols do
+                if let property: Symbols.Property = member then
+                    note(property.read_function)
+                    note(property.assign_function)
+                elif let group: Symbols.FUNCTION_GROUP = member then
+                    for function in group.functions do
+                        note(function)
+                    od
+                elif isa Function(member) then
+                    note(member)
+                fi
+            od
+        si
+
+        /// The declaration `symbol` comes from, with no type arguments given
+        /// to it or to the type that declares it.
+        ///
+        /// - symbol: the function, type or member
+        root_of(symbol: Symbol) -> Symbol static =>
+            symbol.root_specialized_from.root_unspecialized_symbol.root_specialized_from
+
+        _note(symbol: Symbol) static is
+            let root = root_of(symbol)
+
+            if _seen.add(root) then
+                _pending.add(root)
+            fi
+        si
+
+        /// Notes that a body being compiled makes instances of `type`
+        /// without calling a constructor it declares in source.
+        ///
+        /// - type: the class made
+        note_constructed(type: Symbols.Classy) static is
+            if is_collecting then
+                _constructed.add(type)
+            fi
+        si
+
+        /// The classes `note_constructed` was given since the last call.
+        take_constructed() -> Collections.LIST[Symbols.Classy] static is
+            let result = _constructed
+
+            _constructed = Collections.LIST[Symbols.Classy]()
+
+            return result
+        si
+
+        /// The classes found since the last call to be named by the type of
+        /// something noted.
+        take_held() -> Collections.LIST[Symbols.Classy] static is
+            let result = _held
+
+            _held = Collections.LIST[Symbols.Classy]()
+
+            return result
+        si
+
+        /// Records that the program can make a value of `type`.
+        ///
+        /// - type: the class or struct, before any type argument is given
+        note_made(type: Symbols.Classy) static is
+            _unmade.remove(type)
+        si
+
+        /// Whether no value of the library type `type` can exist, because no
+        /// compiled body makes one. A backend leaves such a type's methods
+        /// out of its dispatch tables.
+        ///
+        /// - type: the class or struct
+        is_unmade(type: Symbols.Classy) -> bool static =>
+            is_active /\ _unmade.contains(cast Symbols.Classy?(root_of(type)) ?? type)
+
+        /// Called where a backend makes a value of `type`: a type `is_unmade`
+        /// says has none is an error in the compiler, and is reported.
+        ///
+        /// - type: the class or struct
+        require_made(type: Symbols.Classy) static is
+            if is_unmade(type) then
+                note_made(type)
+
+                IoC.CONTAINER.instance.logger.error(
+                    type.location,
+                    "unreached-body-needed",
+                    "internal error: the build makes a value of {type}, but left its methods out as unreached")
+            fi
+        si
+
+        // A struct has a value wherever a type names it, as a type argument
+        // too: a generic body holds, defaults and boxes it. The types are
+        // read once the bodies that use them are compiled, since an inferred
+        // one is not known before.
+        _note_structs() static is
+            let noted = _pending_given
+
+            _pending_given = Collections.LIST[Symbol]()
+
+            for symbol in noted do
+                if let function: Function = symbol then
+                    note_structs_in(function.return_type)
+
+                    if function.are_arguments_declared then
+                        for argument in function.arguments do
+                            note_structs_in(argument.type)
+                        od
+                    fi
+
+                    for argument in function.generic_arguments do
+                        note_structs_in(argument)
+                    od
+                elif let generic: Symbols.GENERIC = symbol then
+                    for argument in generic.arguments do
+                        note_structs_in(argument)
+                    od
+                elif isa Symbols.Classy(symbol) then
+                    continue
+                elif let typed: Types.Typed = symbol then
+                    note_structs_in(typed.type)
+                fi
+            od
+        si
+
+        /// Notes each struct `type` names, as itself or as a type argument, and
+        /// each that the members of a class it names hold.
+        ///
+        /// - type: a type of which the program can have a value
+        note_structs_in(type: Types.Type?) static is
+            if !is_collecting \/ !type? then
+                return
+            fi
+
+            if !type.is_type_variable then
+                if type.is_value_type then
+                    _note(type.symbol)
+                elif let held: Symbols.Classy = root_of(type.symbol) /\ _held_seen.add(held) then
+                    _held.add(held)
+                fi
+            fi
+
+            for argument in type.arguments do
+                note_structs_in(argument)
+            od
+        si
+
+        /// The symbols noted since the last call, and the structs their types
+        /// name.
+        take_pending() -> Collections.LIST[Symbol] static is
+            _note_structs()
+
+            let result = _pending
+
+            _pending = Collections.LIST[Symbol]()
+
+            return result
+        si
+
+        /// Called where a decision needs what `function`'s body does. While
+        /// bodies are being compiled that adds the body to them; after that a
+        /// body left out is an error in the compiler, and is reported.
+        ///
+        /// - function: the function asked about
+        require(function: Function) static is
+            if !is_active \/ !function.is_unreached then
+                return
+            fi
+
+            if is_collecting then
+                _note(function)
+            elif _refused.add(function) then
+                IoC.CONTAINER.instance.logger.error(
+                    function.location,
+                    "unreached-body-needed",
+                    "internal error: the build needs the body of {function}, but left it out as unreached")
+            fi
+        si
+    si
+
+    /// What a library body sees when it is compiled after the program's
+    /// declarations exist: the names it would have seen before them.
+    class LIBRARY_VIEW is
+        _library_files: Collections.SET[string] static
+
+        init() is si
+
+        /// Whether names are being looked up for a library body.
+        is_active: bool static public
+
+        /// Sets which files are the libraries'.
+        ///
+        /// - library_files: the files' names
+        start(library_files: Collections.SET[string]) static is
+            _library_files = library_files
+        si
+
+        /// `symbol` as a library body sees it: null where the program
+        /// declares it, and a function group without the functions the
+        /// program adds to it.
+        ///
+        /// - symbol: what a namespace holds under a name
+        of(symbol: Symbol?) -> Symbol? static is
+            if !is_active \/ !symbol? then
+                return symbol
+            fi
+
+            if let group: Symbols.FUNCTION_GROUP = symbol then
+                return _of_group(group)
+            fi
+
+            return if _is_visible(symbol) then symbol else null fi
+        si
+
+        _of_group(group: Symbols.FUNCTION_GROUP) -> Symbol? static is
+            let hidden mut = 0
+
+            for function in group.functions do
+                if !_is_visible(function) then
+                    hidden = hidden + 1
+                fi
+            od
+
+            if hidden == 0 then
+                return group
+            elif hidden == group.count then
+                return null
+            fi
+
+            let result = Symbols.FUNCTION_GROUP(group.location, group.owner!, group.name)
+
+            for function in group.functions do
+                if _is_visible(function) then
+                    result.add(function)
+                fi
+            od
+
+            return result
+        si
+
+        _is_visible(symbol: Symbol) -> bool static is
+            let location = symbol.location
+
+            return
+                location.is_internal \/ location.is_reflected \/ location.is_unknown \/
+                _library_files.contains(location.file_name)
+        si
+    si
+si

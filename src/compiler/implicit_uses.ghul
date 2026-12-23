@@ -1,0 +1,137 @@
+namespace Compiler is
+    use IR.Program.CORE_LIBRARY
+
+    use Semantic.BODY_USES
+    use Semantic.Symbols.Classy
+
+    // The library functions the compiler calls without a body naming them:
+    // the ones every program needs, and the ones a construct needs once a
+    // body that uses it, or a type it works on, is reached. Each is found
+    // the way the code that calls it finds it.
+    class IMPLICIT_USES is
+        _is_started: bool
+
+        _display_state: Classy?
+        _displays: bool
+
+        // The types made live before the program was found to display any.
+        _live: Collections.LIST[Classy]
+
+        init() is
+            _live = Collections.LIST[Classy]()
+        si
+
+        // Notes what every program needs. Returns false after the first
+        // call, having done nothing.
+        start() -> bool is
+            if _is_started then
+                return false
+            fi
+
+            _is_started = true
+
+            BODY_USES.note(CORE_LIBRARY.exit_sweep_function())
+
+            if let exception = CORE_LIBRARY.root_exception_class() then
+                BODY_USES.note(CORE_LIBRARY.find_getter(exception, "message"))
+            fi
+
+            for constructor in CORE_LIBRARY.exception_constructors() do
+                BODY_USES.note(constructor)
+            od
+
+            BODY_USES.note(CORE_LIBRARY.constructor(CORE_LIBRARY.type_class(), [CORE_LIBRARY.string_type]))
+
+            if let environment = CORE_LIBRARY.environment_class() then
+                BODY_USES.note(CORE_LIBRARY.find_getter(environment, "arguments"))
+            fi
+
+            // The end of a `use`, and of a loop over an iterator.
+            BODY_USES.note(
+                Semantic.KNOWN_MEMBERS.find(
+                    IoC.CONTAINER.instance.innate_symbol_lookup.get_idisposable_type(),
+                    "dispose",
+                    Collections.LIST[Semantic.Types.Type?]()))
+
+            _note_wrappers()
+
+            _display_state = CORE_LIBRARY.display_state_class()
+
+            return true
+        si
+
+        // The members of the types a value is wrapped in where no type in
+        // the source names the wrapper: an optional of a type parameter given
+        // a value type, and a variable a closure shares.
+        _note_wrappers() is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let object_type = lookup.get_object_type()
+
+            if let maybe = lookup.get_maybe_type(lookup.get_int_type()) then
+                BODY_USES.note(IR.Values.CONSTRUCT_MAYBE.constructor_of(maybe))
+
+                if let type: Classy = BODY_USES.root_of(maybe.symbol) then
+                    BODY_USES.note(CORE_LIBRARY.find_getter(type, "has_value"))
+                    BODY_USES.note(CORE_LIBRARY.find_getter(type, "value"))
+                fi
+            fi
+
+            let box = lookup.get_box_type(object_type)
+
+            BODY_USES.note(Semantic.KNOWN_MEMBERS.find(box, "init", Collections.LIST[Semantic.Types.Type?]()))
+            BODY_USES.note(Semantic.KNOWN_MEMBERS.find(box, "init", [object_type]))
+        si
+
+        // Notes what a call to `function` is lowered to, where that is
+        // another library function.
+        note_reached(function: Semantic.Symbols.Function) is
+            for helper in IR.INTERPOLATION_CALLS.enum_parse_helpers(function) do
+                BODY_USES.note(helper)
+            od
+        si
+
+        // Notes what a type with values needs beside its own methods: once
+        // the program writes values for display, any of them can be.
+        note_live(type: Classy) is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+            // What a backend calls to make a bigint from the runtime's
+            // integer, and from a literal's digits.
+            if type == lookup.get_bigint_type().symbol then
+                BODY_USES.note(Semantic.KNOWN_MEMBERS.find(lookup.get_bigint_type(), "_canonical", [lookup.get_bigint_type()]))
+                BODY_USES.note(Semantic.KNOWN_MEMBERS.find(lookup.get_bigint_type(), "parse", [lookup.get_string_type()]))
+            fi
+
+            // An equality test in a generic body calls the operator of the
+            // type it is given.
+            BODY_USES.note(IR.EQUALITY_OPERATOR.declared(type.own_instantiation))
+
+            // The text of a boxed enum value.
+            if isa Semantic.Symbols.ENUM_STRUCT(type) then
+                BODY_USES.note(IR.INTERPOLATION_CALLS.enum_text_function())
+            fi
+
+            if _displays then
+                _note_shown(type)
+            else
+                _live.add(type)
+            fi
+
+            if type == _display_state then
+                _displays = true
+
+                BODY_USES.note_methods_of(type)
+
+                for earlier in _live do
+                    _note_shown(earlier)
+                od
+            fi
+        si
+
+        _note_shown(type: Classy) is
+            for getter in IR.Program.DISPLAY_PLAN.shown_getters(type) do
+                BODY_USES.note(getter)
+            od
+        si
+    si
+si
