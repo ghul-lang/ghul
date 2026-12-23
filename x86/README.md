@@ -68,12 +68,13 @@ keeps, and the conservative collector scans both. Every function keeps a
 frame pointer and saves registers straight after setting it, so one fixed
 description per function is enough for an exception to unwind through it.
 
-## What it leaves to LLVM
+## What it can't compile
 
 `CODE_GENERATOR.compile` throws `UnsupportedException`, naming the reason, for
 a function that uses vector or half precision values. With `--x86-codegen` the
-llvm back end gives those functions to LLVM and links the two together. It
-lists them in `<output>.x86.log`.
+llvm back end reports those functions as an error. With `--x86-allow-llvm`,
+which is for debugging the generator, it gives them to LLVM, links the two
+together and lists them in `<output>.x86.log`.
 
 ## Tests
 
