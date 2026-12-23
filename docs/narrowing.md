@@ -97,7 +97,7 @@ fi
 
 A heap fact lasts from the test that establishes it until the first call that the compiler cannot prove leaves it unchanged, or the first store that could change it. From that point the value has its declared type again. The compiler decides this after the whole program has compiled. So the narrowed type after a call is the type that the compiler can prove from what each call can write, and the compiler checks every later use against that type. Passing the value where only the non-optional or narrower type is valid is the ordinary type error. Reading a member through it is the ordinary error for a dereference through an optional. To fix the error, test the value again, or copy it into a local variable before the call. A local that no closure assigns cannot be reached by any callee, so its facts last across every call.
 
-In a loop, the body also runs after the end of the pass before it. So a call or a store anywhere in the body that can change the value ends its fact at the start of the body, and after the loop, even when it comes after the use:
+In a loop, the body also runs after the end of the pass before it. So if the body has a call or a store that can change the value, the fact ends at the start of the body and after the loop, even when the call or store comes after the use:
 
 ```ghul
 if x? then
@@ -108,7 +108,7 @@ if x? then
 fi
 ```
 
-To fix the error, test the value inside the loop, or copy it into a local variable before the loop. The functions in a pipe that the loop reads directly, such as `xs |> map(f)`, count as part of the body.
+To fix the error, test the value inside the loop, or copy it into a local variable before the loop. If the loop's source is a pipe, such as `xs |> map(f)`, the functions in the pipe are part of the body.
 
 Testing the value again re-establishes the fact, whatever calls came before. A presence test, an unwrap `!`, a coalescing `?.`, an `isa` test and an `if let` all check the value at run time. So in `if _f? /\ mutate() then`, when the compiler cannot prove that `mutate` leaves `_f` unchanged, `_f` has its declared type `string?` in the branch. Passing `_f` where a `string` is required is an error there, `_f.length` is an error, and `_f!.length` is valid. The editor marks the call that ended the fact with a `◄` hint, which names what the call can change.
 
