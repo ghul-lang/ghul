@@ -151,9 +151,10 @@ namespace X86.UnitTests is
         si
 
         @test()
-        run__of_a_field_read_twice__reads_it_once_only_if_it_never_changes() is
+        run__of_a_field_read_either_side_of_a_call__reads_it_once_only_if_it_never_changes() is
             for is_invariant in [true, false] do
                 let module = MODULE()
+                let change = module.add_function(FUNCTION("g", LLVM.Type.VOID, []))
                 let function = module.add_function(FUNCTION("f", Types.i32, [PARAMETER(Types.pointer, "p")]))
                 let entry = function.add_block("entry")
 
@@ -171,6 +172,9 @@ namespace X86.UnitTests is
                 si
 
                 let first = read()
+
+                entry.call(change, [])
+
                 let second = read()
 
                 entry.return_value(entry.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, first, second))
@@ -199,6 +203,35 @@ namespace X86.UnitTests is
             SIMPLIFIER(function).run()
 
             are_equal(3, _count(function, o => isa LLVM.Operation.BINARY(o)))
+        si
+
+        @test()
+        run__of_a_local_cleared_at_the_start_and_set_later__reads_it_only_where_it_may_still_be_clear() is
+            for (is_set_on_every_path, expected) in [(true, 0), (false, 1)] do
+                let function = _function([_i32("a"), _i32("b")])
+                let entry = function.add_block("entry")
+                let yes = function.add_block("yes")
+                let after = function.add_block("after")
+                let local = entry.alloca(Types.i32, 4)
+                let other = entry.binary(LLVM.BinaryOperator.MUL, LLVM.IntegerFlags.NONE, function.parameter(0), function.parameter(0))
+
+                entry.store(Values.i32(0), local, 4)
+
+                if is_set_on_every_path then
+                    entry.branch(yes)
+                else
+                    entry.branch(entry.compare(LLVM.IntegerPredicate.EQ, function.parameter(1), Values.i32(0)), yes, after)
+                fi
+
+                // A division keeps this from being done whichever way is taken.
+                yes.store(yes.binary(LLVM.BinaryOperator.SDIV, LLVM.IntegerFlags.NONE, other, function.parameter(1)), local, 4)
+                yes.branch(after)
+                after.return_value(after.load(Types.i32, local, 4))
+
+                SIMPLIFIER(function).run()
+
+                are_equal(expected, _loads(function))
+            od
         si
 
         @test()
@@ -326,6 +359,89 @@ namespace X86.UnitTests is
 
             are_equal(1, _branches(function))
         si
+
+        _field(block: LLVM.BLOCK, object: LLVM.Value, offset: int) -> LLVM.Value =>
+            block.element_pointer(Types.i8, object, [Values.i32(offset)], true)
+
+        // Reads the field 8 bytes into p, stores through a pointer, and
+        // reads the field again.
+        _loads_around_store(pointer: (LLVM.BLOCK, FUNCTION) -> LLVM.Value) -> int is
+            let function = _function([PARAMETER(Types.pointer, "p"), PARAMETER(Types.pointer, "q")])
+            let entry = function.add_block("entry")
+            let p = function.parameter(0)
+            let first = entry.load(Types.i32, _field(entry, p, 8), 4)
+
+            entry.store(Values.i32(5), pointer(entry, function), 4)
+
+            let second = entry.load(Types.i32, _field(entry, p, 8), 4)
+
+            entry.return_value(entry.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, first, second))
+
+            SIMPLIFIER(function).run()
+
+            return _loads(function)
+        si
+
+        @test()
+        run__of_a_field_read_either_side_of_a_store__reads_it_again_only_if_the_store_could_change_it() is
+            // Another field of the object, and the field itself, whose new
+            // value is known.
+            are_equal(1, _loads_around_store((b, f) => _field(b, f.parameter(0), 12)))
+            are_equal(1, _loads_around_store((b, f) => _field(b, f.parameter(0), 8)))
+
+            // Part of the field, and an object that may be the same one.
+            are_equal(2, _loads_around_store((b, f) => _field(b, f.parameter(0), 6)))
+            are_equal(2, _loads_around_store((b, f) => _field(b, f.parameter(1), 12)))
+        si
+
+        // `do p.count = p.count + 1; if p.count >= n then break fi od`, and
+        // how many of the loads left are in the loop.
+        _loads_in_loop(is_read_first: bool) -> int is
+            let function = _function([PARAMETER(Types.pointer, "p"), _i32("n")])
+            let entry = function.add_block("entry")
+            let loop = function.add_block("loop")
+            let after = function.add_block("after")
+            let p = function.parameter(0)
+
+            if is_read_first then
+                entry.store(Values.i32(0), _field(entry, p, 12), 4)
+            fi
+
+            entry.branch(loop)
+
+            loop.store(
+                loop.binary(
+                    LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE,
+                    loop.load(Types.i32, _field(loop, p, 8), 4), Values.i32(1)),
+                _field(loop, p, 8), 4)
+
+            loop.branch(
+                loop.compare(
+                    LLVM.IntegerPredicate.SGE, loop.load(Types.i32, _field(loop, p, 8), 4), function.parameter(1)),
+                after, loop)
+
+            after.return_value(after.load(Types.i32, _field(after, p, 8), 4))
+
+            SIMPLIFIER(function).run()
+
+            return
+                function.blocks |> find(b => b.name =~ "loop")! |> _loads_from_memory()
+        si
+
+        // Loads through anything but an alloca.
+        _loads_from_memory(block: LLVM.BLOCK) -> int =>
+            block.instructions |> count(i =>
+                if let load: LLVM.Operation.LOAD = i.operation, from: LLVM.Value.LOCAL = load.pointer then
+                    !from.name.starts_with("f0.") /\ !from.name.starts_with("f1.")
+                else
+                    false
+                fi)
+
+        @test()
+        run__of_a_loop_that_updates_a_field__reads_it_before_the_loop_only_if_that_cannot_fail() is
+            are_equal(0, _loads_in_loop(true))
+            are_equal(1, _loads_in_loop(false))
+        si
     si
 
     class INLINER_TESTS is
@@ -350,6 +466,24 @@ namespace X86.UnitTests is
             INLINER(module).run()
 
             are_equal(0, _calls(caller))
+        si
+
+        @test()
+        run__of_a_call_to_a_function_that_only_throws__drops_what_follows_it() is
+            let module = MODULE()
+            let fail = module.add_function(FUNCTION("fail", LLVM.Type.VOID, []))
+            let caller = module.add_function(FUNCTION("f", Types.i32, []))
+
+            fail.add_block("entry").unreachable()
+
+            let entry = caller.add_block("entry")
+
+            entry.call(fail, [])
+            entry.return_value(Values.i32(1))
+
+            INLINER(module).run()
+
+            assert isa LLVM.Operation.UNREACHABLE(caller.blocks[0].last_instruction.operation)
         si
 
         @test()

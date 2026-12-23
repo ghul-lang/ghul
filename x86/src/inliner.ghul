@@ -23,7 +23,14 @@ namespace X86 is
         // it can't be inlined.
         _costs: MAP[string, int]
 
+        // The finished functions that always throw or never end.
+        _endless: Collections.SET[string]
+
+        _layout: LAYOUT
+
         init(module: LLVM.MODULE) is
+            _endless = Collections.SET[string]()
+            _layout = LAYOUT(module)
             _module = module
             _states = MAP[string, InlineState]()
             _costs = MAP[string, int]()
@@ -56,6 +63,10 @@ namespace X86 is
 
             // An inlined instruction would need the place it was called from
             // in its debug information.
+            if function.attachments.count == 0 then
+                _end_after_endless_calls(function)
+            fi
+
             if has_calls /\ function.attachments.count == 0 then
                 BODY_INLINER(function, (operation: Operation) -> LLVM.FUNCTION? is
                     if let callee = _callee_of(operation) /\ _is_worthwhile(callee) then
@@ -66,10 +77,45 @@ namespace X86 is
                 si).run()
             fi
 
-            SIMPLIFIER(function).run()
+            SIMPLIFIER(function, _layout).run()
 
             _costs[function.name] = _cost_of(function)
+
+            if !(function.blocks |> any(b => isa Operation.RETURN(b.last_instruction.operation))) then
+                _endless.add(function.name)
+            fi
+
             _states[function.name] = InlineState.FINISHED
+        si
+
+        // Ends each block at a call that doesn't return, so that nothing
+        // after it seems to be reached that way.
+        _end_after_endless_calls(function: LLVM.FUNCTION) is
+            let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+            let is_changed mut = false
+
+            for block in function.blocks do
+                let output = LIST[LLVM.INSTRUCTION]()
+
+                for instruction in block.instructions do
+                    output.add(instruction)
+
+                    if
+                        let call: Operation.CALL = instruction.operation,
+                            callee = _callee_of(call) /\ _endless.contains(callee.name)
+                    then
+                        output.add(LLVM.INSTRUCTION(Operation.UNREACHABLE, null))
+                        is_changed = true
+                        break
+                    fi
+                od
+
+                blocks.add((block.name, output))
+            od
+
+            if is_changed then
+                BLOCK_LIST.replace(function, blocks)
+            fi
         si
 
         // The function a call goes to, if the module defines it.
