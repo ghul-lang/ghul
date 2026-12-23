@@ -8,6 +8,11 @@
 # own garbage collector: once as they are, and once collecting at every
 # allocation.
 #
+# And it builds every test, and every Rosetta Code task that runs on llvm, with
+# --reached-library-bodies, which compiles only the library functions a program
+# reaches. A test fails if that leaves out a function it needs: the compiler
+# then builds it again with them all, and gives a warning.
+#
 # The compiler is the latest release's native compiler, with the runtime that
 # release's users get. A night on which none of what the run uses has changed since the
 # previous run is skipped, if that run passed. Start the workflow by hand with
@@ -50,6 +55,7 @@ jobs:
       compiler: ${{ steps.choose.outputs.compiler }}
       runtime: ${{ steps.choose.outputs.runtime }}
       ghul_llvm: ${{ steps.choose.outputs.ghul_llvm }}
+      rosetta: ${{ steps.choose.outputs.rosetta }}
       run: ${{ steps.choose.outputs.run }}
 
     steps:
@@ -70,7 +76,8 @@ jobs:
         runtime=$(build/library-tag.sh ghul-runtime)
         ghul_llvm=$(gh release view --repo ghul-lang/ghul-llvm --json tagName --jq .tagName)
         ghul_test=$(jq -r '.tools["ghul.test"].version' .config/dotnet-tools.json)
-        [ -n "$compiler" ] && [ -n "$runtime" ] && [ -n "$ghul_llvm" ] && [ -n "$ghul_test" ]
+        rosetta=$(git ls-remote https://github.com/ghul-lang/ghul-rosetta-code refs/heads/main | cut -f1)
+        [ -n "$compiler" ] && [ -n "$runtime" ] && [ -n "$ghul_llvm" ] && [ -n "$ghul_test" ] && [ -n "$rosetta" ]
 
         cat > tested-inputs.txt <<EOF
         ghul $GITHUB_SHA
@@ -78,6 +85,7 @@ jobs:
         ghul-runtime $runtime
         ghul-llvm $ghul_llvm
         ghul-test $ghul_test
+        ghul-rosetta-code $rosetta
         node $NODE_MAJOR
         EOF
 
@@ -90,6 +98,7 @@ jobs:
           echo "compiler=$compiler"
           echo "runtime=$runtime"
           echo "ghul_llvm=$ghul_llvm"
+          echo "rosetta=$rosetta"
           echo "run=$run"
         } >> "$GITHUB_OUTPUT"
 
@@ -134,6 +143,22 @@ jobs:
           config: collector
           paths: collector-tests
           shard: 1/1
+        - name: Only the library functions reached, llvm (1/2)
+          config: reached-llvm
+          paths: integration-tests
+          shard: 1/2
+        - name: Only the library functions reached, llvm (2/2)
+          config: reached-llvm
+          paths: integration-tests
+          shard: 2/2
+        - name: Only the library functions reached, wasm (1/2)
+          config: reached-wasm
+          paths: integration-tests
+          shard: 1/2
+        - name: Only the library functions reached, wasm (2/2)
+          config: reached-wasm
+          paths: integration-tests
+          shard: 2/2
 
     steps:
     - uses: actions/checkout@v7
@@ -156,7 +181,7 @@ jobs:
         runner="$(build/fetch-ghul-test.sh)"
         echo "GHUL_TEST=$runner" >> "$GITHUB_ENV"
 
-    # Both configurations look for the compiler in hosts/llvm/.
+    # Every configuration looks for the compiler in hosts/llvm/.
     - name: Fetch the native compiler
       shell: bash
       run: |
@@ -188,3 +213,94 @@ jobs:
       run: |
         set -o pipefail
         "$GHUL_TEST" --config collector collector-tests | tee stress-results.txt
+
+  # The Rosetta Code tasks, built for llvm with only the library functions each
+  # reaches.
+  rosetta:
+    needs: inputs
+    if: needs.inputs.outputs.run == 'true'
+    name: Only the library functions reached, Rosetta Code (${{ matrix.shard }})
+
+    runs-on: ubuntu-latest
+
+    container: buildpack-deps:noble-scm
+
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+
+    steps:
+    # Only for the scripts in build/
+    - uses: actions/checkout@v7
+      with:
+        sparse-checkout: build
+
+    - name: Checkout ghul-rosetta-code
+      uses: actions/checkout@v7
+      with:
+        repository: ghul-lang/ghul-rosetta-code
+        path: ghul-rosetta-code
+        ref: ${{ needs.inputs.outputs.rosetta }}
+
+    - name: Checkout ghul-runtime
+      uses: actions/checkout@v7
+      with:
+        repository: ghul-lang/ghul-runtime
+        path: ghul-rosetta-code/libraries/ghul-runtime
+        ref: ${{ needs.inputs.outputs.runtime }}
+
+    - name: Find the library versions the tasks pin
+      id: libraries
+      working-directory: ghul-rosetta-code
+      run: |
+        for library in raster testing; do
+          echo "$library=$(sed -n "s/.*Include=\"ghul.$library\" Version=\"\([^\"]*\)\".*/\1/p" Directory.Packages.props)" >> "$GITHUB_OUTPUT"
+        done
+
+    - name: Checkout ghul-raster
+      uses: actions/checkout@v7
+      with:
+        repository: ghul-lang/ghul-raster
+        path: ghul-rosetta-code/libraries/ghul-raster
+        ref: v${{ steps.libraries.outputs.raster }}
+
+    - name: Checkout ghul-testing
+      uses: actions/checkout@v7
+      with:
+        repository: ghul-lang/ghul-testing
+        path: ghul-rosetta-code/libraries/ghul-testing
+        ref: v${{ steps.libraries.outputs.testing }}
+
+    - name: Fetch ghul-llvm
+      run: |
+        ghul_llvm="$(build/ghul-llvm.sh "$RUNNER_TEMP/ghul-llvm" "${{ needs.inputs.outputs.ghul_llvm }}")"
+        test -x "$ghul_llvm"
+        dirname "$ghul_llvm" >> "$GITHUB_PATH"
+
+    # The version the tasks' own manifest pins
+    - name: Fetch ghul-test
+      working-directory: ghul-rosetta-code
+      run: |
+        runner="$("$GITHUB_WORKSPACE/build/fetch-ghul-test.sh" "$PWD/hosts/ghul-test")"
+        echo "GHUL_TEST=$runner" >> "$GITHUB_ENV"
+
+    - name: Fetch the native compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive=ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz
+        curl -fsSLO --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.inputs.outputs.compiler }}/$archive"
+        mkdir -p ghul-rosetta-code/hosts/llvm
+        tar -xzf "$archive" -O ghul-compiler/ghul-compiler > ghul-rosetta-code/hosts/llvm/ghul
+        chmod +x ghul-rosetta-code/hosts/llvm/ghul
+        ghul-rosetta-code/hosts/llvm/ghul
+
+    - name: Run the tests
+      working-directory: ghul-rosetta-code
+      shell: bash
+      run: |
+        set -o pipefail
+        "$GHUL_TEST" --config reached-native --shard ${{ matrix.shard }} $(scripts/llvm-tasks.sh) | tee test-results.txt
