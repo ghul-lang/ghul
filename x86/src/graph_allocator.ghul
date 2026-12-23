@@ -26,7 +26,7 @@ namespace X86 is
         // What follows is made anew for each graph, indexed by register.
         _states: VECTOR[NodeState]
         _neighbors: VECTOR[LIST[int]]
-        _edges: SET[long]
+        _edges: REGISTER_PAIRS
         _forbidden: VECTOR[long]
         _degrees: VECTOR[int]
         _aliases: VECTOR[int]
@@ -45,11 +45,17 @@ namespace X86 is
 
         _removed: LIST[int]
 
+        // What the instruction being looked at reads and writes.
+        _read: LIST[int]
+        _written: LIST[int]
+
         // The registers a call preserves that this function uses so far.
         _used: long
 
         init(function: MACHINE_FUNCTION) is
             _function = function
+            _read = LIST[int]()
+            _written = LIST[int]()
             _first_temporary = function.register_count
             _reset()
         si
@@ -57,7 +63,10 @@ namespace X86 is
         /// Rewrites the function to use only real registers.
         allocate() is
             for round in 0..40 do
-                _reset()
+                if round > 0 then
+                    _reset()
+                fi
+
                 _build()
                 _color()
 
@@ -76,7 +85,7 @@ namespace X86 is
 
             _states = repeat(NodeState.UNUSED) |> VECTOR(count)
             _neighbors = repeat(none) |> VECTOR(count)
-            _edges = SET[long]()
+            _edges = REGISTER_PAIRS(count)
             _forbidden = repeat(0L) |> VECTOR(count)
             _degrees = repeat(0) |> VECTOR(count)
             _aliases = 0..count |> VECTOR()
@@ -138,7 +147,9 @@ namespace X86 is
                 return false
             fi
 
-            for register in Operands.writes(instruction) do
+            Operands.writes(instruction, _written)
+
+            for register in _written do
                 if !Registers.is_virtual(register) \/ live[register] then
                     return false
                 fi
@@ -150,8 +161,11 @@ namespace X86 is
         // Joins what an instruction writes to what is live after it, then
         // makes `live` what is live before it.
         _scan(instruction: Instruction, live: REGISTER_SET, weight: double, across: LIST[int]) is
-            let written = Operands.writes(instruction)
-            let read = Operands.reads(instruction)
+            let written = _written
+            let read = _read
+
+            Operands.writes(instruction, written)
+            Operands.reads(instruction, read)
 
             // A copy and what it was copied from hold the same value.
             if let move: Instruction.MOVE = instruction then
@@ -258,12 +272,15 @@ namespace X86 is
             _move_states.add(MoveState.WAITING)
             _to_coalesce.add(index)
 
-            for register in [to, from] do
-                if Registers.is_virtual(register) then
-                    _use(register, 0.0)
-                    _moves_of[register].add(index)
-                fi
-            od
+            _note_move(index, to)
+            _note_move(index, from)
+        si
+
+        _note_move(move: int, register: int) is
+            if Registers.is_virtual(register) then
+                _use(register, 0.0)
+                _moves_of[register].add(move)
+            fi
         si
 
         _can_share(a: int, b: int) -> bool =>
@@ -276,7 +293,7 @@ namespace X86 is
         // Joins two registers unless they are joined already, are the same or
         // are of different kinds. Returns whether it did.
         _join(a: int, b: int) -> bool is
-            if a == b \/ _function.is_vector(a) != _function.is_vector(b) \/ !_edges.add(_edge(a, b)) then
+            if a == b \/ _function.is_vector(a) != _function.is_vector(b) \/ !_edges.add(a, b) then
                 return false
             fi
 
@@ -288,9 +305,6 @@ namespace X86 is
 
             return true
         si
-
-        _edge(a: int, b: int) -> long =>
-            if a < b then (long(a) << 32) | long(b) else (long(b) << 32) | long(a) fi
 
         // The real registers of a register's kind.
         _allocatable(register: int) -> long =>
@@ -449,7 +463,7 @@ namespace X86 is
 
         _interferes(kept: int, merged: int) -> bool =>
             if Registers.is_virtual(kept) then
-                _edges.contains(_edge(kept, merged))
+                _edges.contains(kept, merged)
             else
                 ((_forbidden[merged] >> kept) & 1L) != 0L
             fi
@@ -687,7 +701,9 @@ namespace X86 is
 
             let temporaries = MAP[int, int]()
 
-            for register in Operands.reads(instruction) do
+            Operands.reads(instruction, _read)
+
+            for register in _read do
                 let slot = _slot_of(register, slots)
 
                 if slot >= 0 /\ !temporaries.contains_key(register) then
@@ -700,7 +716,9 @@ namespace X86 is
 
             let stores = LIST[Instruction]()
 
-            for register in Operands.writes(instruction) do
+            Operands.writes(instruction, _written)
+
+            for register in _written do
                 let slot = _slot_of(register, slots)
 
                 if slot >= 0 then
