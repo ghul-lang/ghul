@@ -4,6 +4,10 @@
 # and runs the rest for wasm as well: every test whose build_targets don't
 # leave wasm out. It isn't a pull-request gate: the tests take too long for one.
 #
+# It also runs collector-tests/, which build for llvm with the core library's
+# own garbage collector: once as they are, and once collecting at every
+# allocation.
+#
 # The compiler is the latest release's native compiler, with the runtime that
 # release's users get. A night on which none of what the run uses has changed since the
 # previous run is skipped, if that run passed. Start the workflow by hand with
@@ -101,11 +105,12 @@ jobs:
         name: tested-inputs
         path: tested-inputs.txt
 
-  # Each entry of `suite` is a list of test directories.
+  # Each entry of `suite` is a list of test directories and the configuration
+  # in ghul-test.json that runs them.
   tests:
     needs: inputs
     if: needs.inputs.outputs.run == 'true'
-    name: ${{ matrix.suite.name }} (${{ matrix.shard }}/2)
+    name: ${{ matrix.suite.name }}
 
     runs-on: ubuntu-latest
 
@@ -116,10 +121,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
         suite:
-        - name: Tests not marked for wasm
+        - name: Tests not marked for wasm (1/2)
+          config: host-wasm-all
           paths: integration-tests
+          shard: 1/2
+        - name: Tests not marked for wasm (2/2)
+          config: host-wasm-all
+          paths: integration-tests
+          shard: 2/2
+        - name: Collector tests
+          config: collector
+          paths: collector-tests
+          shard: 1/1
 
     steps:
     - uses: actions/checkout@v7
@@ -142,7 +156,7 @@ jobs:
         runner="$(build/fetch-ghul-test.sh)"
         echo "GHUL_TEST=$runner" >> "$GITHUB_ENV"
 
-    # The host-wasm-all configuration looks for the compiler in hosts/llvm/.
+    # Both configurations look for the compiler in hosts/llvm/.
     - name: Fetch the native compiler
       shell: bash
       run: |
@@ -163,4 +177,14 @@ jobs:
       shell: bash
       run: |
         set -o pipefail
-        "$GHUL_TEST" --config host-wasm-all --shard ${{ matrix.shard }}/2 ${{ matrix.suite.paths }} | tee test-results.txt
+        "$GHUL_TEST" --config ${{ matrix.suite.config }} --shard ${{ matrix.suite.shard }} ${{ matrix.suite.paths }} | tee test-results.txt
+
+    # Run even when the first pass failed, since each finds different faults
+    - name: Run the collector tests, collecting at every allocation
+      if: ${{ !cancelled() && matrix.suite.config == 'collector' && env.GHUL_TEST != '' }}
+      shell: bash
+      env:
+        COLLECT_EVERY: 1
+      run: |
+        set -o pipefail
+        "$GHUL_TEST" --config collector collector-tests | tee stress-results.txt
