@@ -833,11 +833,17 @@ namespace IR.WasmGC is
         _lower_arguments(function: Function, arguments: Value[]) is
             let parameters = function.arguments
 
+            // A member added to an imported type is called with its receiver
+            // as the first argument, which its parameters leave out.
+            let receivers = if function.injection_home? /\ function.is_instance then 1 else 0 fi
+
             for i in 0..arguments.count do
                 gen(arguments[i])
 
-                if i < parameters.count then
-                    _normalise_for(parameters[i])
+                let parameter = i - receivers
+
+                if parameter >= 0 /\ parameter < parameters.count then
+                    _normalise_for(parameters[parameter])
                 fi
             od
         si
@@ -1444,7 +1450,7 @@ namespace IR.WasmGC is
                     let instance = _instance_of(set_exception)
 
                     if let index = _numbering.index_of(instance) then
-                        gen(builder)
+                        _reading_receiver(builder)
                         _coerce_top(_local_type_of_receiver(instance))
                         _emit(INDEX_INSTRUCTION(Opcode.LOCAL_GET, local))
                         _coerce_top(_value_type(instance.specialize(set_exception.arguments[0])))
@@ -1462,7 +1468,7 @@ namespace IR.WasmGC is
                     fi
 
                 if let set_result = _builder_member(builder_type, "set_result", arguments.count, completion.result_field?.type) then
-                    gen(Values.Call.INSTANCE(builder, set_result, arguments, null))
+                    _call_on_builder(builder, set_result, arguments)
                 fi
             fi
         si
@@ -1486,7 +1492,7 @@ namespace IR.WasmGC is
             gen(Values.Call.STATIC(create, LIST[Value](), builder_type, null))
             gen(Values.STORE_TEMP(local))
 
-            gen(Values.Call.INSTANCE(builder, set_result, LIST[Value](), null))
+            _call_on_builder(builder, set_result, LIST[Value]())
 
             _builder_task(builder, builder_type)
         si
@@ -1594,9 +1600,20 @@ namespace IR.WasmGC is
             return null
         si
 
+        // Calls a member of the builder where the builder is held: a struct
+        // builder keeps what the member stores in it, which a call on a copy
+        // would lose.
+        _call_on_builder(builder: Value, function: Semantic.Symbols.Function, arguments: Value[]) is
+            if _struct_of(builder.type)? then
+                gen(Values.Call.STRUCT(builder, function, arguments, null))
+            else
+                gen(Values.Call.INSTANCE(builder, function, arguments, null))
+            fi
+        si
+
         _builder_task(builder: Value, builder_type: Type) is
             if let property: Semantic.Symbols.Property = builder_type.find_member("task") /\ property.read_function? then
-                gen(Values.Call.INSTANCE(builder, property.read_function, LIST[Value](), null))
+                _call_on_builder(builder, property.read_function, LIST[Value]())
             else
                 _report("a builder with no task")
             fi
@@ -1615,7 +1632,7 @@ namespace IR.WasmGC is
                 return
             fi
 
-            gen(from)
+            _reading_receiver(from)
             _coerce_top(_local_type_of_receiver(instance))
 
             for i in 0..arguments.count do
@@ -5512,12 +5529,21 @@ namespace IR.WasmGC is
             _emit(TYPE_FIELD_INSTRUCTION(Opcode.STRUCT_GET, vtable_type, slot.index))
             _emit(TYPE_INSTRUCTION(Opcode.CALL_REF, slot.signature))
 
-            // A slot shared between instantiations of a generic union
-            // answers a reference as the root.
-            if dispatch.is_erased_signature(slot.signature) then
-                if let result = _value_type(_instance_of(function).specialize(function.return_type))?.heap_type() /\ !result.matches(_registry.object_reference.heap_type()!) then
-                    _emit(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST_NULL, result))
-                fi
+            _cast_dispatched_result(slot.signature, function)
+        si
+
+        // Casts what a call through `signature` leaves to the type `function`
+        // returns, where the signature answers a wider one: a slot or selector
+        // has the return type of the method that introduces it, which an
+        // override can narrow, and a slot shared between instantiations of a
+        // generic union answers a reference as the root.
+        _cast_dispatched_result(signature: int, function: Function) is
+            if
+                let held = _registry.dispatch.reference_result(signature)?.heap_type(),
+                expected = _value_type(_instance_of(function).specialize(function.return_type))?.heap_type() /\
+                !_registry.is_held_as(held, expected)
+            then
+                _emit(HEAP_TYPE_INSTRUCTION(Opcode.REF_CAST_NULL, expected))
             fi
         si
 
@@ -5720,6 +5746,8 @@ namespace IR.WasmGC is
             _emit(I32_CONSTANT(selector.offset))
             _emit(Opcode.I32_ADD)
             _emit(CALL_INDIRECT_INSTRUCTION(selector.signature, 0))
+
+            _cast_dispatched_result(selector.signature, function)
         si
 
         _is_trait_method(function: Function) -> bool =>
