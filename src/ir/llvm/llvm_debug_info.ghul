@@ -7,14 +7,17 @@ namespace IR.LLVMTarget is
     use LLVM.MetadataNode
     use LLVM.MODULE
 
-    /// The source-level debug information a module built with `--debug`
-    /// carries: one compile unit, a file for each source file, a subprogram
+    /// The source-level debug information a module carries. Built with
+    /// `--debug`, it has one compile unit, a file for each source file, a subprogram
     /// for each function, against which every instruction's line and column
     /// are recorded, and a variable for each argument and named local, so a
     /// debugger and a crash's backtrace name ghūl files, lines and variables.
     /// A scalar is described by its kind, a reference to an instance of a
     /// class as a pointer to a structure of its fields, and anything else as
-    /// a pointer.
+    /// a pointer. Otherwise it has only what a crash's backtrace needs: the
+    /// same without the variables and their types, each file named by
+    /// `BUILD_FLAGS.embedded_path` rather than by its full path, which a
+    /// debugger finds the source with.
     class LLVM_DEBUG_INFO is
         _module: MODULE
         _files: MAP[string, Metadata]
@@ -32,11 +35,15 @@ namespace IR.LLVMTarget is
         /// identifier for ghūl.
         LANGUAGE: string static => "DW_LANG_C"
 
-        is_lines_only: bool => !IoC.CONTAINER.instance.build_flags.want_debug
+        /// Whether only files, functions and lines are recorded, and no
+        /// variables.
+        is_lines_only: bool
 
         /// - module: where the debug information is added
-        init(module: MODULE) is
+        /// - is_lines_only: whether to record only files, functions and lines
+        init(module: MODULE, is_lines_only: bool) is
             _module = module
+            self.is_lines_only = is_lines_only
             _files = MAP[string, Metadata]()
             _scalar_types = MAP[Scalar, Metadata]()
             _class_types = MAP[CLASS_INSTANCE, Metadata]()
@@ -220,7 +227,10 @@ namespace IR.LLVMTarget is
         si
 
         // The compile unit, recorded against the first file a function is
-        // declared in.
+        // declared in. With lines only it is recorded against no source file:
+        // the unit's own file is written relative to the directory it was
+        // compiled in, which isn't recorded, and a backtrace would show it
+        // under the root of the filesystem.
         _compile_unit(location: Source.LOCATION) -> Metadata is
             if let unit = _unit then
                 return unit
@@ -228,7 +238,13 @@ namespace IR.LLVMTarget is
 
             let unit =
                 _module.add_metadata(
-                    MetadataNode.COMPILE_UNIT(LANGUAGE, _file(location), "ghul", false, if is_lines_only then LLVM.DebugEmission.LINE_TABLES_ONLY else LLVM.DebugEmission.FULL_DEBUG fi),
+                    MetadataNode.COMPILE_UNIT(
+                        LANGUAGE,
+                        if is_lines_only then _module.add_metadata(MetadataNode.FILE("ghul", ""), false) else _file(location) fi,
+                        "ghul",
+                        false,
+                        if is_lines_only then LLVM.DebugEmission.LINE_TABLES_ONLY else LLVM.DebugEmission.FULL_DEBUG fi,
+                        !is_lines_only),
                     true)
 
             _unit = unit
@@ -244,10 +260,16 @@ namespace IR.LLVMTarget is
                 return found
             fi
 
-            let file =
-                _module.add_metadata(
-                    MetadataNode.FILE(IO.Path.get_file_name(path) ?? path, IO.Path.get_directory_name(path) ?? ""),
-                    false)
+            let node =
+                if is_lines_only then
+                    let embedded = IoC.CONTAINER.instance.build_flags.embedded_path(path)
+
+                    MetadataNode.FILE(embedded, if embedded.contains('/') then "" else "." fi)
+                else
+                    MetadataNode.FILE(IO.Path.get_file_name(path) ?? path, IO.Path.get_directory_name(path) ?? "")
+                fi
+
+            let file = _module.add_metadata(node, false)
 
             _files[path] = file
 

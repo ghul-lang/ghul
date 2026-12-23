@@ -36,9 +36,17 @@ if [ -n "${GHUL_NATIVE_VERSION:-}" ]; then
     version=(--version "$GHUL_NATIVE_VERSION")
 fi
 
+# Line tables would make the compiler two thirds larger. A released compiler
+# from before --no-line-tables doesn't accept it, and writes none.
+line_tables=()
+
+if grep -q -e --no-line-tables <<<"$("$@" --help 2>&1)"; then
+    line_tables=(--no-line-tables)
+fi
+
 # Every pass uses the same names, since the module's file name is recorded
 # in the executable.
-if ! "$@" --target llvm --llvm-parallel-gc --rtti-roots --underscore-access legacy "${version[@]}" --llvm-output "$directory/ghul.ll" -o "$directory/ghul" @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/$name.log" 2>&1; then
+if ! "$@" --target llvm --llvm-parallel-gc --rtti-roots --underscore-access legacy "${line_tables[@]}" "${version[@]}" --llvm-output "$directory/ghul.ll" -o "$directory/ghul" @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/$name.log" 2>&1; then
     grep -v ': warn: ' "$work/$name.log" || true
     echo "$name failed"
     exit 1

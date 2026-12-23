@@ -15,7 +15,8 @@ These options control a `native` build:
 - `--llvm-output <path>` also keeps the module's text.
 - `--llvm-no-link`, with `--llvm-output`, makes the module's text the only output.
 - `--llvm-program-only` keeps in that text only the functions compiled from the program's own sources.
-- `--debug` adds line tables and variables, so a debugger and a crash's backtrace show ghūl files, lines and variables.
+- `--debug` adds line tables and variables, so a debugger and a crash's backtrace show ghūl files, lines and variables. It records the full path of each source file on the machine that built the program, because a debugger finds the source with it.
+- `--no-line-tables` leaves out the line tables that a build without `--debug` has. The program is smaller, and its backtraces name only the functions.
 - `--optimise <0-3>` sets the optimisation level. The default is 2, and 0 for a `--debug` build that doesn't set a level.
 - `--llvm-parallel-gc` is accepted and doesn't have any effect: every `native` program links the collector that marks with several threads, as many as there are processors up to four, or `GC_MARKERS` of them if that is set.
 - `--llvm-link-mode static|dynamic` chooses how the executable is linked. `static`, the default, links it against musl, and the program runs on any Linux of the same architecture. `dynamic` links it against the glibc of the machine it is built on, and lets `--native-library` name the system's shared libraries (see [foreign functions](#foreign-functions)). The program then needs glibc 2.34 or later and those libraries where it runs. Linking dynamically doesn't need a C compiler or development packages.
@@ -30,7 +31,7 @@ On the native target, an uncaught exception is reported with the frames it was t
 
 On the native target, a crash is reported in the same way. The program's output is flushed first. A stack that runs out is reported as `Stack overflow.`. Any other fault (a bus error, an arithmetic fault or an illegal instruction) is reported as `Fatal error.` and the signal. The process then ends with the signal.
 
-A frame has the name that the linker gives the function. On the native target, a build with `--debug` adds the frame's file and line. At the default optimisation level, a function inlined into another function doesn't have its own frame. If the LLVM optimiser has turned a recursion into a loop, the recursion doesn't run out of stack, so a stack overflow is never reported for it.
+A frame has the name that the linker gives the function. On the native target, it also has the file and line, unless you build with `--no-line-tables` or `--x86-codegen`. With line tables, a function inlined into another function has its own frame too. A file in your program is named relative to the directory you run the compiler in, and a file in a library is named by the library and its path in it, such as `ghul-runtime/ghul-core/src/map.ghul`. A file outside that directory is named without its directory. The message of a failed `assert` names its file in the same way on every target. A build with `--debug` gives the full path of each frame's file instead. If the LLVM optimiser has turned a recursion into a loop, the recursion doesn't run out of stack, so a stack overflow is never reported for it.
 
 On the native target, `Ghul.MethodImpl` asks for or against inlining, as it does on .NET: a function marked `NO_INLINING` is never inlined, and one marked `AGGRESSIVE_INLINING` is inlined wherever it is called. Its other options don't change anything on the native target, and the wasm target ignores all of its options.
 
