@@ -85,3 +85,7 @@ together and lists them in `<output>.x86.log`.
   inlining and simplification.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
   second function left to LLVM. This tests the calls between the two.
+
+To find a function that is compiled wrongly, give the compiler
+`--x86-functions <first>-<last>` and halve the range. `<output>.x86.log` has
+the number of functions, and lists those in the range.

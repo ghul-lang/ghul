@@ -23,6 +23,7 @@ These options control a `native` build:
 - `--x86-codegen` is experimental. The compiler generates the machine code itself for an executable that runs on x86-64 Linux, instead of using LLVM. If it can't compile a function, it reports an error that names each such function and the reason. Compile the program without `--x86-codegen` to use LLVM instead. You can only use it to build a statically linked executable, so the compiler reports an error if you combine it with `--object` or `--llvm-link-mode dynamic`. LLVM still writes the program's data and links it.
 - `--x86-allow-llvm` is for debugging `--x86-codegen`. It does the same, but leaves the functions it can't compile to LLVM, and lists them in `<output>.x86.log` with the reasons.
 - `--x86-alternate` is for debugging `--x86-codegen`. It does the same as `--x86-allow-llvm`, but also leaves every second function to LLVM, to test calls between code from the two.
+- `--x86-functions <first>-<last>` is for debugging `--x86-codegen`. It does the same as `--x86-allow-llvm`, but compiles only the functions with those numbers, counting from 1, and leaves the rest to LLVM. `<output>.x86.log` gives the number of functions in the program, and lists the functions in the range by number. If a program goes wrong with `--x86-codegen` and not without it, halve the range until you find the function that causes it.
 
 A library build writes the module's text and doesn't link anything.
 
