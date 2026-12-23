@@ -6,19 +6,24 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
-  # Daily, against the head of ghul-runtime rather than the release a user
-  # would get, to catch it drifting from the compiler.
+  # The nightly run: the whole suite on every target, against the files of the
+  # newest release rather than a build of its own, with the libraries a user of
+  # that release gets. It publishes nothing. Its conclusion is the verdict on
+  # that release, and its `tested-inputs` artifact names the versions. Starting
+  # it by hand does the same, but never skips.
   schedule:
     - cron: '17 4 * * *'
+  workflow_dispatch:
 
   push:
     branches: [main]
 
 # Serialize builds: pushes to a given ref run one at a time so concurrent
 # builds can't race over version numbers or the published package. PR builds
-# keep their own per-ref group and cancel superseded runs.
+# keep their own per-ref group and cancel superseded runs. A nightly run
+# publishes nothing, so it has a group of its own and holds up no release.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '-nightly' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Most jobs run on a GitHub-hosted runner, which is free on a public
@@ -32,8 +37,9 @@ concurrency:
 # --shard divides them across jobs.
 #
 # Two events, two shapes that build, plus the release build. A pull request
-# runs the whole suite - nothing is optional, nothing is skipped - on the
-# request merged with `main` as it stood when the run started, and builds the
+# runs every test - a program that means the same on every target is built for
+# one of them, picked by the test's name, and the nightly run builds it for all
+# - on the request merged with `main` as it stood when the run started, and builds the
 # release artefacts at the version the release will carry. Branch protection
 # requires the branch to be up to date with `main` before merging, so the
 # squash commit that lands is the tree the run tested, and the run's `Gate`
@@ -69,8 +75,12 @@ jobs:
     # job being cancelled.
     timeout-minutes: 15
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      package: ${{ steps.version.outputs.package }}
+      # On a nightly run, the newest release's: `ref` is what every job checks
+      # out, and empty on any other run, which gives the run's own commit.
+      nightly: ${{ steps.release.outputs.nightly }}
+      ref: ${{ steps.release.outputs.tag }}
+      tag: ${{ steps.release.outputs.tag || steps.version.outputs.tag }}
+      package: ${{ steps.release.outputs.package || steps.version.outputs.package }}
       compiler: ${{ steps.compiler_version.outputs.compiler }}
       build: ${{ steps.compiler_version.outputs.build }}
       runtime: ${{ steps.libraries.outputs.runtime }}
@@ -87,14 +97,28 @@ jobs:
       with:
         fetch-depth: '0'
 
+    - name: Find the release a nightly run tests
+      id: release
+      if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+        [ -n "$tag" ]
+        echo "nightly=true" >> "$GITHUB_OUTPUT"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "package=${tag#v}" >> "$GITHUB_OUTPUT"
+        echo "Testing release $tag" >> "$GITHUB_STEP_SUMMARY"
+
     # The libraries every job in this run builds against, chosen once here
     # so that a release of either during the run can't give two jobs two
     # different versions: jobs whose outputs are compared, such as the
     # llvm lineage and the native compiler the .NET lineage builds, must have compiled the
     # same runtime and linked with the same ghul-llvm. The runtime is the
     # release a user of this compiler would get, chosen as ghul-cli chooses
-    # it, so a run tests that pairing; a scheduled run takes the head
-    # instead, pinned to its commit, to catch it drifting from the compiler.
+    # it, so a run tests that pairing.
     # ghul-llvm is its latest release, as a user's build fetches it.
     - name: Choose the libraries for the run
       id: libraries
@@ -103,11 +127,7 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
-        if [ "${{ github.event_name }}" = schedule ]; then
-          runtime=$(git ls-remote https://github.com/ghul-lang/ghul-runtime HEAD | cut -f1)
-        else
-          runtime=$(build/library-tag.sh ghul-runtime)
-        fi
+        runtime=$(build/library-tag.sh ghul-runtime)
         ghul_llvm=$(gh release view --repo ghul-lang/ghul-llvm --json tagName --jq .tagName)
         # The unit tests run on ghul-testing's latest release.
         testing=$(build/library-tag.sh ghul-testing)
@@ -154,7 +174,7 @@ jobs:
     # Resolve the ghul.compiler version that bootstraps this build, and
     # decide what this run owes: `build` says whether it bootstraps and runs
     # the whole suite at all. It is false on a release build that carries a
-    # pull request's artefacts, and on a daily run with nothing new to test.
+    # pull request's artefacts, and on a nightly run with nothing new to test.
     #
     # On a pull request: the latest published version that is actually
     # downloadable from NuGet (skipping a release still propagating), and
@@ -246,14 +266,14 @@ jobs:
         pull_request)
           compiler=$(resolve_latest)
           ;;
-        schedule)
-          # The daily run against the libraries' heads: the whole suite,
-          # published nowhere. A day on which nothing it uses has changed
-          # since the previous daily run is skipped, if that run passed.
-          compiler=$(resolve_latest)
+        schedule | workflow_dispatch)
+          # The nightly run: the whole suite against the newest release's
+          # files, published nowhere. A night on which nothing it uses has
+          # changed since the previous nightly is skipped, if that run passed;
+          # one started by hand always tests.
+          compiler="${{ steps.release.outputs.package }}"
           {
-            echo "ghul ${{ github.sha }}"
-            echo "ghul.compiler ${compiler}"
+            echo "ghul ${{ steps.release.outputs.tag }}"
             echo "ghul-runtime ${{ steps.libraries.outputs.runtime }}"
             echo "ghul-llvm ${{ steps.libraries.outputs.ghul_llvm }}"
             echo "ghul-testing ${{ steps.libraries.outputs.testing }}"
@@ -261,7 +281,7 @@ jobs:
               git ls-remote "https://github.com/ghul-lang/${consumer}" refs/heads/main refs/heads/next | sed "s/^/${consumer} /"
             done
           } > tested-inputs.txt
-          if [ "$(build/unchanged-since-pass.sh ci.yml tested-inputs.txt schedule)" = true ]; then
+          if [ "${{ github.event_name }}" = schedule ] && [ "$(build/unchanged-since-pass.sh ci.yml tested-inputs.txt schedule)" = true ]; then
             build=false
           fi
           ;;
@@ -313,7 +333,7 @@ jobs:
           echo "Packages: carried from pull request #${pr}'s run ${run}; nothing built or tested here" >> "$GITHUB_STEP_SUMMARY"
         fi
         if [ "${build}" = false ] && [ "${carried}" = false ]; then
-          echo "Nothing to test: the previous daily run passed with the same inputs" >> "$GITHUB_STEP_SUMMARY"
+          echo "Nothing to test: the previous nightly run passed with the same inputs" >> "$GITHUB_STEP_SUMMARY"
         fi
         mkdir -p artifact
         printf '%s\n' "${compiler}" > artifact/bootstrap-compiler-version.txt
@@ -321,8 +341,8 @@ jobs:
         # with main - for the release build to check against.
         git rev-parse 'HEAD^{tree}' > artifact/tested-tree.txt
 
-    - name: Record what the daily run tests
-      if: github.event_name == 'schedule'
+    - name: Record what a nightly run tests
+      if: steps.release.outputs.nightly == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: tested-inputs
@@ -397,6 +417,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -511,6 +533,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -520,7 +544,15 @@ jobs:
     - name: Restore local .NET tools
       run: dotnet tool restore
 
+    # A nightly run tests the package the release carries.
+    - name: Fetch the released package
+      if: needs.version.outputs.nightly == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release download "${{ needs.version.outputs.tag }}" --repo "${{ github.repository }}" --pattern "ghul.compiler.${{ needs.version.outputs.package }}.nupkg" --dir nupkg
+
     - name: Install the bootstrap compiler
+      if: needs.version.outputs.nightly != 'true'
       run: |
         for attempt in 1 2 3 4 5; do
           if dotnet tool update --local ghul.compiler --allow-downgrade --version ${{ needs.version.outputs.compiler }}; then
@@ -532,6 +564,7 @@ jobs:
         exit 1
 
     - name: Bootstrap
+      if: needs.version.outputs.nightly != 'true'
       env:
         CI: true
         PACKAGE_VERSION: ${{ needs.version.outputs.package }}
@@ -561,24 +594,26 @@ jobs:
     # out-of-repo tools can drive the compiler's analysis mode. Packed with
     # the same version as the compiler built from this commit.
     - name: Pack analysis protocol library
+      if: needs.version.outputs.nightly != 'true'
       run: dotnet pack analysis-protocol/analysis-protocol.ghulproj -nologo -p:CI=true -p:Version=${{ needs.version.outputs.package }}
 
     - uses: actions/upload-artifact@v7
+      if: needs.version.outputs.nightly != 'true'
       with:
         name: ghul-analysis-protocol-package
         path: ./analysis-protocol/nupkg/ghul.analysis.protocol.${{ needs.version.outputs.package }}.nupkg
 
 
-  # The integration tests that need .NET: those whose build_targets name
-  # dotnet. Every other test is built for llvm and wasm by llvm_test_shards
-  # instead.
+  # The integration tests built for .NET: those whose build_targets name
+  # dotnet, and about half of the programs that name no target, or on a
+  # nightly run all of them. llvm_test_shards builds the others.
   #
   # This job is not the required status check - `integration_tests` below
   # is, and its name is what branch protection lists.
   integration_shards:
     needs: [version, bootstrap]
     if: needs.version.outputs.build == 'true'
-    name: Run .NET integration tests (${{ matrix.shard }}/5)
+    name: Run .NET integration tests (${{ matrix.shard }}/3)
 
     runs-on: ubuntu-latest
 
@@ -587,10 +622,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3]
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -628,51 +665,40 @@ jobs:
     # The `ci` configurations in ghul-test.json: the compiler installed above
     # as the local tool and the runtime the bootstrapped compiler ships with.
     #
-    # A test that runs a program is built and run for .NET here unless its
-    # build_targets leave dotnet out, so a difference only the .NET back end
-    # makes fails the run: the execution tests, and the semantic tests that
-    # run their program and give no build_targets. The rest of the suite is
-    # built for .NET where its build_targets name dotnet.
-    #
-    # An execution test with a fail.expected stops at a diagnostic the front
-    # end reports for every target, and the native shards already build it
-    # for llvm, so it is built here only when its build_targets name dotnet.
-    #
-    # The generated conformance grid is built for llvm on a pull request, by
-    # the native shards, and here only where a cell's build_targets name
-    # dotnet. The daily scheduled run builds the rest of it for .NET as well,
-    # in the step after this one, under the same fail.expected rule.
+    # build/test-lists.sh sorts the tests into three lists. The ones that name
+    # their targets are built here if they name dotnet. A program that names
+    # none is built either here or by llvm_test_shards, whichever --spread
+    # picks from its name. The rest, which test the front end or are part of
+    # the generated conformance grid, are built only by llvm_test_shards.
     - name: Run integration tests
+      if: needs.version.outputs.nightly != 'true'
       run: |
         set -o pipefail
-        shard="${{ matrix.shard }}/5"
-        programs=()
-        while IFS= read -r test; do
-          if [ -e "$test/fail.expected" ] && ! grep -q '"build_targets"[^]]*"dotnet"' "$test/test.json"; then
-            continue
-          fi
-          programs+=("$test")
-        done < <(find integration-tests/execution -name test.json -not -path '*/.targets/*' -printf '%h\n' | sort)
-        while IFS= read -r expected; do
-          test="$(dirname "$expected")"
-          grep -q '"build_targets"' "$test/test.json" || programs+=("$test")
-        done < <(find integration-tests/semantic -name run.expected -not -path '*/.targets/*' | sort)
-        mapfile -t others < <(find integration-tests -mindepth 1 -maxdepth 1 -type d -not -name execution | sort)
-        dotnet ghul-test --config ci --shard "$shard" "${programs[@]}" | tee test-results.txt
-        dotnet ghul-test --config ci-dotnet-only --shard "$shard" "${others[@]}" | tee -a test-results.txt
+        shard="${{ matrix.shard }}/3"
+        dotnet ghul-test --config ci --spread dotnet,llvm --shard "$shard" $(build/test-lists.sh programs) | tee test-results.txt
+        dotnet ghul-test --config ci-dotnet-only --shard "$shard" $(build/test-lists.sh named) | tee -a test-results.txt
 
-    - name: Run the conformance grid for .NET
-      if: github.event_name == 'schedule'
+    # Every program is built for .NET, and so is the conformance grid, except
+    # a test with a fail.expected whose build_targets don't name dotnet: it
+    # stops at a diagnostic the llvm shards check.
+    - name: Run every integration test
+      if: needs.version.outputs.nightly == 'true'
       run: |
         set -o pipefail
-        cells=()
+        shard="${{ matrix.shard }}/3"
+        programs=()
         while IFS= read -r test; do
           if [ -e "$test/fail.expected" ] || grep -q '"build_targets"' "$test/test.json"; then
             continue
           fi
-          cells+=("$test")
-        done < <(find integration-tests/conformance -name test.json -not -path '*/.targets/*' -printf '%h\n' | sort)
-        dotnet ghul-test --config ci --shard "${{ matrix.shard }}/5" "${cells[@]}" | tee -a test-results.txt
+          programs+=("$test")
+        done < <(find integration-tests/execution integration-tests/conformance -name test.json -not -path '*/.targets/*' -printf '%h\n' | sort)
+        while IFS= read -r expected; do
+          test="$(dirname "$expected")"
+          grep -q '"build_targets"' "$test/test.json" || programs+=("$test")
+        done < <(find integration-tests/semantic -name run.expected -not -path '*/.targets/*' | sort)
+        dotnet ghul-test --config ci --shard "$shard" "${programs[@]}" | tee test-results.txt
+        dotnet ghul-test --config ci-dotnet-only --shard "$shard" integration-tests | tee -a test-results.txt
 
     - uses: actions/upload-artifact@v7
       with:
@@ -725,6 +751,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -798,6 +826,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     # The runtime the version job chose for the whole run.
     - name: Checkout ghul-runtime
@@ -814,7 +844,8 @@ jobs:
         dirname "$ghul_llvm" >> "$GITHUB_PATH"
 
     # Stage 0: the native compiler released with the .NET compiler the
-    # version job chose, checked against the sha256 published beside it.
+    # version job chose, checked against the sha256 published beside it. On a
+    # nightly run that is the compiler under test, and nothing is built.
     - name: Fetch the released native compiler
       id: stage0
       shell: bash
@@ -835,7 +866,12 @@ jobs:
         echo "stage 0 for ${{ matrix.triple }}: the native compiler released in $release" >> "$GITHUB_STEP_SUMMARY"
         echo "compiler=$RUNNER_TEMP/stage-0/ghul-compiler/ghul-compiler" >> "$GITHUB_OUTPUT"
 
+    - name: Take the released compiler as the one to test
+      if: needs.version.outputs.nightly == 'true'
+      run: cp "$RUNNER_TEMP"/stage-0/ghul-compiler-llvm-${{ matrix.triple }}.tar.gz* .
+
     - name: Build stages 1 and 2
+      if: needs.version.outputs.nightly != 'true'
       env:
         GHUL_NATIVE_VERSION: ${{ needs.version.outputs.package }}
       run: build/llvm-lineage.sh stage-2 "$RUNNER_TEMP/llvm-lineage" "${{ steps.stage0.outputs.compiler }}"
@@ -844,6 +880,7 @@ jobs:
     # `ghul-compiler` directory, which ghul-cli installs. The release build
     # carries this archive from the pull request run that built it.
     - name: Pack stage 2
+      if: needs.version.outputs.nightly != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -866,6 +903,7 @@ jobs:
     # Stage 2's module and executable, hashed, and whether stage 1 was
     # identical to it, for llvm_fixed_point and llvm_cross_check.
     - uses: actions/upload-artifact@v7
+      if: needs.version.outputs.nightly != 'true'
       with:
         name: llvm-lineage-${{ matrix.triple }}
         path: lineage/
@@ -873,10 +911,11 @@ jobs:
   # Stage 2 has to rebuild itself. Where stages 1 and 2 were identical it
   # does, as stage 1 built stage 2 and is the same compiler; otherwise stage
   # 2 builds stage 3, which must be identical to it. Beside the tests, which
-  # start on stage 2 without waiting for this.
+  # start on stage 2 without waiting for this. A nightly run builds no compiler,
+  # so it has none to compare.
   llvm_fixed_point:
     needs: [version, llvm_lineage]
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.nightly != 'true'
     name: llvm lineage - check stage 2 rebuilds itself (${{ matrix.triple }})
 
     runs-on: ${{ matrix.runner }}
@@ -894,6 +933,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Checkout ghul-runtime
       uses: actions/checkout@v7
@@ -948,6 +989,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Checkout ghul-runtime
       uses: actions/checkout@v7
@@ -993,10 +1036,11 @@ jobs:
   # The two lineages advance in lockstep: the .NET compiler this run
   # bootstrapped builds the native compiler from the same source, which has
   # to be byte for byte the llvm lineage's stage 2. A difference means one
-  # lineage miscompiles.
+  # lineage miscompiles. A nightly run builds no compiler,
+  # so it has none to compare.
   llvm_cross_check:
     needs: [version, bootstrap, llvm_lineage]
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.nightly != 'true'
     name: Cross-check - the native compiler .NET builds matches the llvm lineage (${{ matrix.triple }})
 
     runs-on: ${{ matrix.runner }}
@@ -1014,6 +1058,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -1095,6 +1141,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -1176,6 +1224,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Check the image has no .NET and cannot build C
       run: |
@@ -1233,19 +1283,22 @@ jobs:
   # through fork servers, and hands each module to the ghul-llvm release
   # fetched from GitHub, in an image with no .NET and nothing to
   # compile, assemble or link C with, so a program that needs anything from
-  # the machine fails here. Every test is built unoptimised, and every test
-  # built for wasm runs too, under Node; the tests whose build_targets name
-  # llvm are built optimised as well, since a test that passes at one level
+  # the machine fails here. The tests whose build_targets name llvm are built
+  # optimised, as a user's program is, and those that name wasm run under Node.
+  # Of the programs that name no target, a pull request builds here the ones
+  # that --spread doesn't pick .NET for, unoptimised, with every test that
+  # isn't a program. A nightly run builds every test unoptimised, and the ones
+  # that name llvm at both levels, since a test that passes at one level
   # and not the other is a backend bug or a missing check. A test whose
   # build_targets leave llvm out is integration_shards'.
-  # The suite runs in five shards, striped by discovery order, so no shard
+  # The suite runs in shards, striped by discovery order, so no shard
   # collects a whole directory of like-cost tests. llvm_tests below judges
   # the shards and the cell scenarios under one name that does not change
   # with the shard count.
   llvm_test_shards:
     needs: [version, llvm_lineage]
     if: needs.version.outputs.build == 'true'
-    name: Run llvm integration tests (${{ matrix.shard }}/5)
+    name: Run llvm integration tests (${{ matrix.shard }}/4)
 
     runs-on: ubuntu-latest
 
@@ -1256,10 +1309,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4]
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Check the image has no .NET and cannot build C
       run: |
@@ -1324,11 +1379,28 @@ jobs:
       with:
         node-version: '24'
 
-    - name: Run the optimised llvm integration tests
-      run: bash -c "set -o pipefail ; \"$GHUL_TEST\" --config ci-native --shard ${{ matrix.shard }}/5 integration-tests | tee test-results-O2.txt"
-
+    # The tests that name their targets, for llvm and wasm; the programs that
+    # name none and that integration_shards doesn't build for .NET instead;
+    # and the rest.
     - name: Run the integration tests
-      run: bash -c "set -o pipefail ; \"$GHUL_TEST\" --config ci-native-all --shard ${{ matrix.shard }}/5 integration-tests | tee test-results.txt"
+      if: needs.version.outputs.nightly != 'true'
+      shell: bash
+      run: |
+        set -o pipefail
+        shard="${{ matrix.shard }}/4"
+        "$GHUL_TEST" --config ci-native-named --shard "$shard" $(build/test-lists.sh named) | tee test-results.txt
+        "$GHUL_TEST" --config ci-native-all --spread dotnet,llvm --shard "$shard" $(build/test-lists.sh programs) | tee -a test-results.txt
+        "$GHUL_TEST" --config ci-native-all --shard "$shard" $(build/test-lists.sh rest) | tee -a test-results.txt
+
+    # Every test unoptimised, and those that name llvm optimised as well.
+    - name: Run every integration test
+      if: needs.version.outputs.nightly == 'true'
+      shell: bash
+      run: |
+        set -o pipefail
+        shard="${{ matrix.shard }}/4"
+        "$GHUL_TEST" --config ci-native --shard "$shard" integration-tests | tee test-results-O2.txt
+        "$GHUL_TEST" --config ci-native-all --shard "$shard" integration-tests | tee test-results.txt
 
     - name: Validate the llvm test modules
       if: matrix.shard == 1
@@ -1351,6 +1423,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Check the image has no .NET and cannot build C
       run: |
@@ -1412,6 +1486,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Download the native compiler
       uses: actions/download-artifact@v8
@@ -1468,12 +1544,12 @@ jobs:
         done
 
   # The llvm integration tests at -O0 on an arm64 runner, with ghul-llvm's
-  # aarch64 release: what a native compiler for aarch64 would build. Not part
-  # of the Gate, and run by the scheduled build only, so it holds no pull
-  # request: a gap it finds is fixed or filed the next day.
+  # aarch64 release: what a native compiler for aarch64 would build. Only a
+  # nightly run has it, so it holds no pull request; there it is part of the
+  # Gate, since a release carries an arm64 compiler.
   llvm_tests_arm64:
     needs: [version, llvm_lineage]
-    if: needs.version.outputs.build == 'true' && github.event_name == 'schedule'
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.nightly == 'true'
     name: Run llvm tests on arm64 (O0)
 
     runs-on: ubuntu-26.04-arm
@@ -1484,6 +1560,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Check the image has no .NET and cannot build C
       run: |
@@ -1542,8 +1620,63 @@ jobs:
         chmod +x "$RUNNER_TEMP/ghul-llvm-O0"
         echo "GHUL_LLVM=$RUNNER_TEMP/ghul-llvm-O0" >> "$GITHUB_ENV"
 
+    # A test tagged x86-64 is of the compiler's own x86-64 code generator.
     - name: Run the llvm integration tests
-      run: bash -c "set -o pipefail ; \"$GHUL_TEST\" --config host-llvm integration-tests | tee test-results.txt"
+      run: bash -c "set -o pipefail ; \"$GHUL_TEST\" --config host-llvm --not-tag x86-64 integration-tests | tee test-results.txt"
+
+  # The two archives of a release that no other nightly job runs: the
+  # wasm-built compiler and the Native AOT one. The jobs that make them on a
+  # pull request make their own copies on a nightly run.
+  release_archives:
+    needs: [version]
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.nightly == 'true'
+    name: Run the released wasm and Native AOT compilers
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+    - name: Set up .NET 10
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+
+    - name: Fetch the archives
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        gh release download "${{ needs.version.outputs.tag }}" --repo "${{ github.repository }}" \
+          --pattern 'ghul-compiler-wasm.tar.gz*' --pattern 'ghul-compiler-linux-x64.tar.gz*'
+        sha256sum --check ghul-compiler-wasm.tar.gz.sha256 ghul-compiler-linux-x64.tar.gz.sha256
+        mkdir wasm
+        tar -C wasm -xzf ghul-compiler-wasm.tar.gz
+        tar -xzf ghul-compiler-linux-x64.tar.gz
+
+    - name: Check the version each prints
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(node wasm/ghul.mjs)" = "ghūl ${{ needs.version.outputs.package }} wasm"
+        ghul-compiler/ghul-compiler --help > help.txt
+        grep -q "usage: ghul-compiler" help.txt
+
+    - name: Compile and run a program with the Native AOT compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir program
+        cd program
+        printf 'entry() is\n    IO.Std.write_line("hello, world");\nsi\n' > hello.ghul
+        ../ghul-compiler/ghul-compiler hello.ghul
+        test "$(dotnet hello.exe)" = "hello, world"
 
   # The formatter is the AST serializer, so its output has to parse back to
   # the same tree. Nothing else tests that: its unit and analysis-mode tests
@@ -1563,6 +1696,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -1616,6 +1751,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -1694,6 +1831,8 @@ jobs:
     # suite can exercise it.
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -1753,6 +1892,8 @@ jobs:
     # feature tag.
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.ref }}
 
     - name: Set up .NET 10
       uses: actions/setup-dotnet@v6
@@ -2101,7 +2242,7 @@ jobs:
   rosetta_shards:
     needs: [version, llvm_lineage]
     if: needs.version.outputs.build == 'true'
-    name: Rosetta Code shard (wasm ${{ matrix.shard }})
+    name: Rosetta Code shard (wasm and llvm ${{ matrix.shard }})
 
     runs-on: ubuntu-latest
 
@@ -2109,19 +2250,20 @@ jobs:
 
     timeout-minutes: 15
 
-    # Five shards build the tasks for wasm, as the playground runs them, with
-    # the llvm lineage's stage 2 through fork servers, and run them under
-    # Node. rosetta_dotnet builds the tasks that cannot run on wasm.
+    # A pull request builds each task for one of .NET, wasm and llvm, whichever
+    # --spread picks from its name, and a nightly run builds it for all three.
+    # These shards have the wasm and llvm ones, built by the llvm lineage's
+    # stage 2 through fork servers. rosetta_dotnet has the .NET ones, the tasks
+    # that cannot run on wasm, and the ones too slow there.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1/5, 2/5, 3/5, 4/5, 5/5]
+        shard: [1/3, 2/3, 3/3]
 
-    # Build and run every ghul-rosetta-code task (latest main) against the
-    # compiler this run built. The tasks are the largest corpus of top-level
-    # code, function literals and inferred locals outside the compiler,
-    # and each carries an output-asserting test, so a change to inference
-    # or narrowing that alters what a solution does shows up here.
+    # The tasks are ghul-rosetta-code's latest main. They are the largest
+    # corpus of top-level code, function literals and inferred locals outside
+    # the compiler, and each carries an output-asserting test, so a change to
+    # inference or narrowing that alters what a solution does shows up here.
     steps:
     - name: Check the image has no .NET and cannot build C
       run: |
@@ -2140,6 +2282,7 @@ jobs:
     # build/fetch-ghul-test.sh, from this repository.
     - uses: actions/checkout@v7
       with:
+        ref: ${{ needs.version.outputs.ref }}
         sparse-checkout: build
 
     # Pick `next` over `main` when it exists and is strictly ahead, as
@@ -2232,7 +2375,7 @@ jobs:
       with:
         name: ghul-compiler-llvm-x86_64-unknown-linux-musl
 
-    # The ci-wasm configuration looks for the compiler in hosts/llvm/.
+    # The configurations look for the compiler in hosts/llvm/.
     - name: Install the native compiler
       run: |
         mkdir -p ghul-rosetta-code/hosts/llvm
@@ -2245,22 +2388,40 @@ jobs:
       with:
         node-version: '24'
 
-    - name: Run Rosetta Code integration tests for wasm
-      working-directory: ghul-rosetta-code
-      run: '"$GHUL_TEST" --config ci-wasm --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)'
+    - name: Fetch ghul-llvm
+      run: |
+        ghul_llvm="$(build/ghul-llvm.sh "$RUNNER_TEMP/ghul-llvm" "${{ needs.version.outputs.ghul_llvm }}")"
+        test -x "$ghul_llvm"
+        dirname "$ghul_llvm" >> "$GITHUB_PATH"
 
-  # The tasks scripts/wasm-tasks.sh leaves out, which cannot run on wasm,
-  # built for .NET with the bootstrapped compiler; and the ones too slow
+    - name: Run Rosetta Code integration tests for wasm and llvm
+      working-directory: ghul-rosetta-code
+      shell: bash
+      env:
+        SPREAD: ${{ needs.version.outputs.nightly != 'true' && '--spread dotnet,wasm,llvm' || '' }}
+      run: |
+        "$GHUL_TEST" --config ci-wasm $SPREAD --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
+        "$GHUL_TEST" --config ci-native $SPREAD --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
+
+  # The tasks --spread picks .NET for, and the ones scripts/wasm-tasks.sh
+  # leaves out, which cannot run on wasm, built for .NET with the
+  # bootstrapped compiler; and the ones too slow
   # on wasm for the shards above, built for llvm at -O2 with the llvm
   # lineage's stage 2, which runs each in a fraction of the time.
   rosetta_dotnet:
     needs: [version, bootstrap, llvm_lineage]
     if: needs.version.outputs.build == 'true'
-    name: Rosetta Code shard (dotnet and llvm)
+    name: Rosetta Code shard (dotnet ${{ matrix.shard }})
 
     runs-on: ubuntu-latest
 
     timeout-minutes: 15
+
+    # A nightly run builds every task for .NET, three times as many.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.version.outputs.nightly == 'true' && '["1/3", "2/3", "3/3"]' || '["1/1"]') }}
 
     steps:
     # Pick `next` over `main` when it exists and is strictly ahead, as
@@ -2342,7 +2503,12 @@ jobs:
     # for the reason given on the cross-assembly tests.
     - name: Run Rosetta Code integration tests for .NET
       working-directory: ghul-rosetta-code
-      run: dotnet ghul-test --compiler "dotnet ${GITHUB_WORKSPACE}/bootstrap-tool/ghul.dll" $(scripts/wasm-tasks.sh --others)
+      env:
+        SPREAD: ${{ needs.version.outputs.nightly != 'true' && '--spread dotnet,wasm,llvm' || '' }}
+      run: |
+        compiler="dotnet ${GITHUB_WORKSPACE}/bootstrap-tool/ghul.dll"
+        dotnet ghul-test --compiler "$compiler" $SPREAD --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
+        dotnet ghul-test --compiler "$compiler" --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --others)
 
     - name: Checkout ghul-runtime
       uses: actions/checkout@v7
@@ -2395,6 +2561,7 @@ jobs:
       uses: actions/checkout@v7
       with:
         path: ghul
+        ref: ${{ needs.version.outputs.ref }}
         sparse-checkout: build
 
     - name: Fetch ghul-llvm
@@ -2405,7 +2572,7 @@ jobs:
 
     - name: Run the Rosetta Code tasks too slow on wasm for llvm
       working-directory: ghul-rosetta-code
-      run: dotnet ghul-test --config ci-llvm $(scripts/wasm-tasks.sh --slow)
+      run: dotnet ghul-test --config ci-llvm --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --slow)
 
 
   # The required status check; see the note on `integration_tests`.
@@ -2438,9 +2605,12 @@ jobs:
   # A `needs` list cannot say that: a
   # skipped job in it skips the dependent too unless the dependent runs `always()`, and
   # then a skipped job satisfies it. This job runs regardless and checks
-  # that nothing was skipped that should have run.
+  # that nothing was skipped that should have run: on a nightly run the jobs
+  # that compare compilers it doesn't build are, and on any other the jobs
+  # only a nightly run has. On a nightly run this is the verdict on the
+  # release.
   gate:
-    needs: [version, bootstrap, unit_tests, analysis_tests, llvm_lineage, llvm_fixed_point, llvm_lineage_tests, llvm_cross_check, wasm_bootstrap, integration_tests, wasm_validation, llvm_tests, cross_assembly_tests, bare_invocation_test, native_aot_test, runtime_tests, examples_tests, format_round_trip, rosetta_tests]
+    needs: [version, bootstrap, unit_tests, analysis_tests, llvm_lineage, llvm_fixed_point, llvm_lineage_tests, llvm_cross_check, wasm_bootstrap, integration_tests, wasm_validation, llvm_tests, cross_assembly_tests, bare_invocation_test, native_aot_test, runtime_tests, examples_tests, format_round_trip, rosetta_tests, llvm_tests_arm64, release_archives]
     name: Gate
 
     if: always()
@@ -2453,6 +2623,7 @@ jobs:
     - name: Check every required job passed
       env:
         BUILD: ${{ needs.version.outputs.build }}
+        NIGHTLY: ${{ needs.version.outputs.nightly }}
         RESULTS: ${{ toJSON(needs) }}
       run: |
         set -euo pipefail
@@ -2465,6 +2636,12 @@ jobs:
           echo "${job}: ${result}"
           case "${job}:${result}" in
             *:success) continue ;;
+            llvm_fixed_point:skipped | llvm_cross_check:skipped)
+              [ "${NIGHTLY}" = true ] && continue ;;
+            llvm_tests_arm64:skipped | release_archives:skipped)
+              [ "${NIGHTLY}" != true ] && continue ;;
+          esac
+          case "${job}:${result}" in
             *:skipped)
               [ "${BUILD}" != true ] && continue ;;
           esac
@@ -2593,12 +2770,14 @@ jobs:
         name: ghul-compiler-wasm
         path: wasm
 
-    # A push to main is normally one squashed pull request; the range covers
-    # a direct push of several commits too, and the notes list each.
+    # The notes list every commit since the last release. That is normally one
+    # squashed pull request. It is more when a merge replaced a release run
+    # that was still waiting, or when the release before this one failed.
     - name: Create changelog
       run: |
-        range="${{ github.event.before }}..${{ github.sha }}"
-        git rev-parse -q --verify "${{ github.event.before }}^{commit}" >/dev/null || range="-1"
+        last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${{ github.sha }}" 2>/dev/null || true)
+        range=${last:+${last}..${{ github.sha }}}
+        range=${range:--1}
         git log --format="%s%n%n%b%n%n" ${range} >changelog.txt
 
     - name: Create a release

@@ -90,7 +90,7 @@ A `test.json` may also override the keys of the run's configuration, such as `co
 A test directory can carry a `tags` file naming zero or more of the tags below,
 space- or newline-separated. `ghul-test --tag <name>` (repeatable, matched as a
 union) restricts a run to tests carrying at least one of the requested tags —
-see `ghul-test`'s own README for the flag. Three uses this serves:
+see `ghul-test`'s own README for the flag. Uses this serves:
 
 - **Cross-cutting feature tags** — run everything that touches a language
   feature regardless of which of `execution`/`il`/`parse`/`semantic` it lives
@@ -102,6 +102,9 @@ see `ghul-test`'s own README for the flag. Three uses this serves:
   substitute for the full suite, which CI always runs regardless — see
   'Local CI' in the workspace `CLAUDE.md`. Run it with
   `dotnet ghul-test --tag smoke integration-tests`.
+- **`x86-64`** — a test only an x86-64 machine can run, such as one of the
+  compiler's own x86-64 code generator. The arm64 job leaves these out with
+  `--not-tag`.
 
 Current feature tags: `parser`, `narrowing`, `optionals`, `unions`, `generics`,
 `traits`, `classes`, `structs`, `enums`, `tuples`, `lambdas`, `async`,
@@ -194,22 +197,30 @@ linker or C library.
 
 In CI the suite is built mainly for `llvm`, by the native compiler the run's
 llvm lineage builds from the released native compiler (its stage 2), placed in `hosts/llvm/`, through fork
-servers. `ci-native-all` builds every test for `llvm` unoptimised, together
-with every `wasm` run, and `ci-native` builds the tests whose `build_targets`
-name `llvm` optimised as well. A test whose `build_targets` leave `llvm` out
-is built for .NET by `ci-dotnet-only`. The execution tests, and the semantic
-tests that run their program, are built and run for .NET as well, by `ci`,
-except an execution test with a `fail.expected` whose `build_targets` don't
-name `dotnet`: the front end reports its diagnostic for every target, and
-`ci-native-all` already checks it. A pull request builds the `conformance/`
-tests for llvm, and for .NET only where their `build_targets` name `dotnet`;
-the daily scheduled run builds the rest for .NET as well, by `ci`, under the
-same `fail.expected` rule. The tests whose `build_targets` name `wasm` are the
-only ones a pull request builds for it. The nightly workflow
-(`nightly-wasm.yml`) builds every test for wasm that doesn't leave it out, by
-`host-wasm-all`, with the latest released compiler. Both scheduled runs are
-skipped when nothing they use has changed since the last one, if that one
-passed.
+servers. `build/test-lists.sh` sorts the tests into three lists, and a pull request
+builds each list differently:
+
+- `named`: the tests that name their targets. `ci-native-named` builds the ones
+  that name `llvm`, optimised, and the ones that name `wasm`; `ci-dotnet-only`
+  builds the ones that name `dotnet`.
+- `programs`: the execution tests, and the semantic tests that run their
+  program, that name no target. Each is built for one of .NET, by `ci`, and
+  llvm, by `ci-native-all`, whichever `--spread dotnet,llvm` picks from the
+  test's name. The choice is the same in every run, so a failure repeats. To run
+  one test for a particular target, use a configuration for that target
+  without `--spread`.
+- `rest`: tests of a diagnostic, which the front end reports for every target, and
+  the `conformance/` grid. `ci-native-all` builds them for llvm.
+
+CI's nightly run, which tests the newest release's own files, builds every test
+for llvm unoptimised, by `ci-native-all`, and the ones that name `llvm` optimised
+as well, by `ci-native`. It builds every program for .NET too, and the
+`conformance/` grid, except a test with a `fail.expected` whose `build_targets`
+don't name `dotnet`. A second nightly workflow (`nightly-wasm.yml`) builds every
+test for wasm that doesn't leave it out, by `host-wasm-all`, with the latest
+released compiler. Both are skipped when nothing they use has changed since the
+last run, if that one passed. The compiler's own x86-64 code generator is tested
+once a week, by `weekly-x86.yml`.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target

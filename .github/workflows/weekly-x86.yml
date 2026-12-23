@@ -1,0 +1,162 @@
+# The weekly run of the compiler's own x86-64 code generator.
+#
+# The generator is experimental and no release is built with it, so nothing
+# waits for this run. It builds the newest release's source with the generator
+# until the compiler reproduces itself, and runs the execution tests with
+# every function compiled by it.
+# Start it by hand to run it at any other time.
+
+name: Weekly x86-64 generator tests
+
+on:
+  schedule:
+    - cron: '43 2 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: true
+
+jobs:
+  inputs:
+    name: Choose what to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    outputs:
+      compiler: ${{ steps.choose.outputs.compiler }}
+      runtime: ${{ steps.choose.outputs.runtime }}
+      ghul_llvm: ${{ steps.choose.outputs.ghul_llvm }}
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Choose what to test
+      id: choose
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        compiler=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+        runtime=$(build/library-tag.sh ghul-runtime)
+        ghul_llvm=$(gh release view --repo ghul-lang/ghul-llvm --json tagName --jq .tagName)
+        [ -n "$compiler" ] && [ -n "$runtime" ] && [ -n "$ghul_llvm" ]
+        {
+          echo "compiler=$compiler"
+          echo "runtime=$runtime"
+          echo "ghul_llvm=$ghul_llvm"
+        } >> "$GITHUB_OUTPUT"
+        printf -- '- compiler %s\n- ghul-runtime %s\n- ghul-llvm %s\n' "$compiler" "$runtime" "$ghul_llvm" >> "$GITHUB_STEP_SUMMARY"
+
+  generator:
+    needs: inputs
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [self-build, x86-optimised]
+
+    steps:
+    # The release's source, which the release's compiler builds.
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.inputs.outputs.compiler }}
+
+    - name: Checkout ghul-runtime
+      uses: actions/checkout@v7
+      with:
+        repository: ghul-lang/ghul-runtime
+        path: libraries/ghul-runtime
+        ref: ${{ needs.inputs.outputs.runtime }}
+
+    - name: Fetch ghul-llvm
+      run: |
+        ghul_llvm="$(build/ghul-llvm.sh "$RUNNER_TEMP/ghul-llvm" "${{ needs.inputs.outputs.ghul_llvm }}")"
+        test -x "$ghul_llvm"
+        dirname "$ghul_llvm" >> "$GITHUB_PATH"
+
+    - name: Fetch the native compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive=ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz
+        curl -fsSLO --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.inputs.outputs.compiler }}/$archive"
+        mkdir -p hosts/llvm
+        tar -xzf "$archive" -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
+        chmod +x hosts/llvm/ghul
+        hosts/llvm/ghul
+
+    - name: Build the compiler until it reproduces itself
+      if: matrix.check == 'self-build'
+      shell: bash
+      run: |
+        set -euo pipefail
+        work="$PWD/x86-self-build"
+        build/llvm-self-sources.sh "$work" libraries/ghul-runtime
+        compiler="$PWD/hosts/llvm/ghul"
+        for stage in stage-1 stage-2; do
+          mkdir -p "$work/$stage"
+          "$compiler" --target llvm --llvm-parallel-gc --rtti-roots --underscore-access legacy \
+            --optimise 2 --x86-codegen -o "$work/$stage/ghul" \
+            @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/$stage.log" 2>&1 || { grep -v ': warn: ' "$work/$stage.log"; exit 1; }
+          # A compiler that leaves LLVM the functions the generator can't
+          # compile writes this log, "compiled N of N functions" where it left
+          # none. One that writes no log fails the build on such a function.
+          log="$work/$stage/ghul.x86.log"
+          if [ -f "$log" ]; then
+            compiled=$(head -n 1 "$log")
+            echo "$stage: $compiled"
+            [[ $compiled =~ compiled\ ([0-9]+)\ of\ ([0-9]+)\ functions && ${BASH_REMATCH[1]} = "${BASH_REMATCH[2]}" ]]
+          else
+            echo "$stage: no log, so every function was compiled"
+          fi
+          compiler="$work/$stage/ghul"
+        done
+        cmp "$work/stage-1/ghul" "$work/stage-2/ghul"
+
+    - name: Fetch the ghul-test runner
+      if: matrix.check == 'x86-optimised'
+      run: |
+        runner="$(build/fetch-ghul-test.sh)"
+        echo "GHUL_TEST=$runner" >> "$GITHUB_ENV"
+
+    # The two tests left out link a system library dynamically, which the
+    # generator doesn't support.
+    - name: Run the execution tests
+      if: matrix.check == 'x86-optimised'
+      shell: bash
+      run: |
+        set -euo pipefail
+        build/llvm-test-objects.sh
+        mapfile -t tests < <(find integration-tests/execution -name '.targets*' -prune -o -name test.json -printf '%h\n' |
+          grep -vE '/(extern-dynamic-system-library|null-dereference-throws-linked-dynamically)$' | sort)
+        "$GHUL_TEST" --config x86-optimised "${tests[@]}" | tee test-results.txt
+        ! grep -qE '^0 ran' test-results.txt
+
+    - name: Keep what a failed check built
+      if: failure()
+      shell: bash
+      run: |
+        mkdir -p failed
+        cp x86-self-build/stage-*/ghul* x86-self-build/*.log failed/ 2>/dev/null || true
+        find integration-tests -name failed -printf '%h\n' | while IFS= read -r test; do
+          mkdir -p "failed/$test"
+          cp -r "$test/." "failed/$test/"
+        done
+
+    - uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: failed-${{ matrix.check }}
+        path: failed/
+        if-no-files-found: ignore
