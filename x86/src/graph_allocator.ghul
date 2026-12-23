@@ -52,6 +52,9 @@ namespace X86 is
         // The registers a call preserves that this function uses so far.
         _used: long
 
+        // The neighbors `_is_safe` has looked at, in every graph.
+        _checked: long
+
         init(function: MACHINE_FUNCTION) is
             _function = function
             _read = LIST[int]()
@@ -451,11 +454,17 @@ namespace X86 is
             fi
         si
 
+        // The register that stands for one and all it was merged with. Each
+        // alias passed on the way is moved nearer to it, since many merged
+        // one after another would otherwise be gone through one by one.
         _root(register: int) -> int is
             let result mut = register
 
             while _aliases[result] != result do
-                result = _aliases[result]
+                let next = _aliases[_aliases[result]]
+
+                _aliases[result] = next
+                result = next
             od
 
             return result
@@ -472,12 +481,24 @@ namespace X86 is
         // that can't: every neighbor `merged` brings either will be
         // simplified away or is already a neighbor of `kept`, or the result
         // has too few neighbors that won't be simplified to matter.
+        //
+        // In a large function a register needed throughout has thousands of
+        // neighbors, and is looked at again for each copy near it. A copy
+        // still there once the function has had its share of that stays in
+        // the code. Work is counted and not time, so that a function
+        // always compiles to the same code.
         _is_safe(kept: int, merged: int) -> bool is
+            if _checked > MOST_CHECKED then
+                return false
+            fi
+
             let is_real = !Registers.is_virtual(kept)
             let brings_none mut = is_real \/ (_forbidden[merged] & _allocatable(merged) & \_forbidden[kept]) == 0L
 
             if brings_none then
                 for other in _neighbors[merged] do
+                    _checked = _checked + 1L
+
                     if _is_present(other) /\ _degrees[other] >= _color_count(other) /\ !_interferes(kept, other) then
                         brings_none = false
                         break
@@ -489,14 +510,25 @@ namespace X86 is
                 return brings_none
             fi
 
+            let limit = _color_count(kept)
             let lasting mut = Bits.count((_forbidden[kept] | _forbidden[merged]) & _allocatable(kept))
 
+            if lasting >= limit then
+                return false
+            fi
+
             for other in _neighbors[kept] do
+                _checked = _checked + 1L
+
                 if _is_present(other) then
                     let degree = _degrees[other] - (if _interferes(merged, other) then 1 else 0 fi)
 
                     if degree >= _color_count(other) then
                         lasting = lasting + 1
+
+                        if lasting >= limit then
+                            return false
+                        fi
                     fi
                 fi
             od
@@ -504,11 +536,18 @@ namespace X86 is
             for other in _neighbors[merged] do
                 if _is_present(other) /\ _degrees[other] >= _color_count(other) /\ !_interferes(kept, other) then
                     lasting = lasting + 1
+
+                    if lasting >= limit then
+                        return false
+                    fi
                 fi
             od
 
-            return lasting < _color_count(kept)
+            return true
         si
+
+        // Takes about a quarter of a second.
+        MOST_CHECKED: long static => 100_000_000L
 
         _merge(kept: int, merged: int) is
             _states[merged] = NodeState.COALESCED
