@@ -6,7 +6,7 @@ namespace Syntax.Process is
     use Semantic.Symbols.Function
     use Semantic.Symbols.Symbol
 
-    // Warns where the body of an override sets a member, when the function
+    // Warns about an override whose body sets a member, when the function
     // it overrides is a library member that calls are trusted not to store
     // through. A library that was compiled before the override existed keeps
     // its narrowings across such a call, so one that sets a narrowed member
@@ -23,8 +23,8 @@ namespace Syntax.Process is
         _logger: Logger
         _innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup
 
-        _message_start: string?
-        _help: string?
+        // Where the body being checked sets a member.
+        _stores: Collections.LIST[RELATED_LOCATION]
 
         // The locals of the body being checked that hold an object it made
         // itself.
@@ -42,6 +42,7 @@ namespace Syntax.Process is
             _logger = logger
             _innate_symbol_lookup = innate_symbol_lookup
             _made_here = Collections.SET[Symbol]()
+            _stores = Collections.LIST[RELATED_LOCATION]()
         si
 
         // Checks the body of `function`, compiled as `symbol`.
@@ -56,20 +57,31 @@ namespace Syntax.Process is
                 return
             fi
 
-            let name =
-                if let property = function.for_property then
-                    property.name!.name
-                elif function.for_indexer? then
-                    "[]"
-                else
-                    symbol.name
-                fi
-
-            _message_start = "'{name}' overrides '{base.owner!.name}.{name}' and should be pure"
-            _help = "help: declaring '{name}' as 'pure' clears this warning"
             _made_here.clear()
+            _stores = Collections.LIST[RELATED_LOCATION]()
 
             function.walk(self)
+
+            if _stores.count == 0 then
+                return
+            fi
+
+            let (name, anchor) =
+                if let property = function.for_property then
+                    (property.name!.name, property.name!.location)
+                elif let indexer = function.for_indexer then
+                    ("[]", indexer.location)
+                else
+                    (symbol.name, function.name!.location)
+                fi
+
+            _stores.add(RELATED_LOCATION(anchor, "help: declaring '{name}' as 'pure' clears this warning"))
+
+            _logger.warn(
+                anchor,
+                "store-in-trusted-override",
+                "'{name}' overrides '{base.owner!.name}.{name}' and should be pure",
+                _stores)
         si
 
         // The library member `symbol` overrides that a call is trusted not
@@ -131,12 +143,7 @@ namespace Syntax.Process is
         _check_target(left: Expressions.AssignmentLeftExpression) is
             if let simple: Expressions.SIMPLE_LEFT_EXPRESSION = left then
                 if let stored = _stored_member(simple.expression) then
-                    _logger.warn(
-                        simple.expression.location,
-                        "store-in-trusted-override",
-                        "{_message_start}, but sets '{stored.name}'",
-                        simple.expression.location,
-                        _help!)
+                    _stores.add(RELATED_LOCATION(simple.expression.location, "sets '{stored.name}' here"))
                 fi
             elif let destructuring: Expressions.DESTRUCTURING_LEFT_EXPRESSION = left then
                 for element in destructuring.elements do
