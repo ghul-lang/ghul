@@ -141,6 +141,8 @@ namespace IR.LLVMTarget is
                     X86.INLINER(module).run()
                 fi
 
+                _add_backtrace_hint(module)
+
                 X86_FUNCTIONS.compile(module, x86_path, "{path}.x86.log", flags.want_x86_alternate)
                 flags.native_inputs.add(x86_path)
             fi
@@ -197,7 +199,7 @@ namespace IR.LLVMTarget is
         // to be kept.
         _write_program_only(module: MODULE, kept: string?, program_only: bool) is
             if let k = kept /\ program_only then
-                File.write_all_text(k, WRITER.functions_text(module, f => _program_functions.contains(f)))
+                File.write_all_text(k, WRITER.functions_text(module, f => _program_functions.contains(f), IoC.CONTAINER.instance.build_flags.want_debug))
             fi
         si
 
@@ -342,7 +344,9 @@ namespace IR.LLVMTarget is
             let module = MODULE()
             let names = LLVM_NAMES()
 
-            _debug_info = if IoC.CONTAINER.instance.build_flags.want_debug then LLVM_DEBUG_INFO(module) else null fi
+            let flags = IoC.CONTAINER.instance.build_flags
+
+            _debug_info = if flags.want_debug \/ flags.want_line_tables then LLVM_DEBUG_INFO(module, flags.want_line_tables) else null fi
 
             let worklist = FUNCTION_WORKLIST(f => _bodies.contains_key(f) \/ _prebuilt.contains(f))
             let declared = MAP[FUNCTION_INSTANCE, FUNCTION?]()
@@ -869,6 +873,19 @@ namespace IR.LLVMTarget is
         /// reads it and is linked with a `main` in C has two.
         OWN_MAIN_NAME: string static => "$ghul_own_main"
 
+        /// The text a program defines for the runtime to write after a
+        /// backtrace that has no files or lines. A runtime from before it
+        /// was read ignores it.
+        BACKTRACE_HINT_NAME: string static => "$ghul_backtrace_hint"
+
+        // Adds the text that says how to build a program whose backtraces
+        // have files and lines.
+        _add_backtrace_hint(module: MODULE) is
+            let bytes = LLVM.Values.c_string("   (build with LLVM's code generator for files and lines)\n", true)
+
+            module.add_global(LLVM.GLOBAL_VARIABLE(BACKTRACE_HINT_NAME, bytes.type, bytes, true))
+        si
+
         // Reads `name`, a global the runtime defines, so the program links
         // only against a runtime that defines it.
         _read_marker(module: MODULE, function: FUNCTION, block: LLVM.BLOCK, name: string, type: LLVM.Type, alignment: int) is
@@ -907,6 +924,14 @@ namespace IR.LLVMTarget is
 
             if !compiled? then
                 return
+            fi
+
+            // The wrapper has no source, so LLVM drops the source location of
+            // anything inlined into it, and a backtrace's lines with it.
+            let always_inline = LLVM.Attribute.FLAG("alwaysinline")
+
+            if _debug_info? /\ !(compiled.attributes |> Ghul.Pipes.any(attribute => attribute =~ always_inline)) then
+                compiled.attributes.add(LLVM.Attribute.FLAG("noinline"))
             fi
 
             let wrapper = FUNCTION(ENTRY_NAME, LLVM.Types.i32, [])
