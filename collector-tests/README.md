@@ -13,8 +13,8 @@ dotnet ghul-test --config collector collector-tests
 COLLECT_EVERY=1 dotnet ghul-test --config collector collector-tests
 ```
 
-The nightly run does both (`.github/workflows/nightly-wasm.yml`). A pull request
-runs neither.
+The nightly run does both (`.github/workflows/nightly-wasm.yml`). CI doesn't run
+these tests on a pull request.
 
 With `COLLECT_EVERY=1` a program collects at every allocation and overwrites
 what it frees, so a reference the collector missed shows as wrong output or a
