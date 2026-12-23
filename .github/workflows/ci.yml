@@ -153,8 +153,8 @@ jobs:
 
     # Resolve the ghul.compiler version that bootstraps this build, and
     # decide what this run owes: `build` says whether it bootstraps and runs
-    # the whole suite at all. It is false only on a release build that carries
-    # a pull request's artefacts, where nothing is built.
+    # the whole suite at all. It is false on a release build that carries a
+    # pull request's artefacts, and on a daily run with nothing new to test.
     #
     # On a pull request: the latest published version that is actually
     # downloadable from NuGet (skipping a release still propagating), and
@@ -241,14 +241,29 @@ jobs:
 
         compiler=""
         build=true
+        carried=false
         case "${{ github.event_name }}" in
         pull_request)
           compiler=$(resolve_latest)
           ;;
         schedule)
           # The daily run against the libraries' heads: the whole suite,
-          # published nowhere.
+          # published nowhere. A day on which nothing it uses has changed
+          # since the previous daily run is skipped, if that run passed.
           compiler=$(resolve_latest)
+          {
+            echo "ghul ${{ github.sha }}"
+            echo "ghul.compiler ${compiler}"
+            echo "ghul-runtime ${{ steps.libraries.outputs.runtime }}"
+            echo "ghul-llvm ${{ steps.libraries.outputs.ghul_llvm }}"
+            echo "ghul-testing ${{ steps.libraries.outputs.testing }}"
+            for consumer in ghul-examples ghul-rosetta-code; do
+              git ls-remote "https://github.com/ghul-lang/${consumer}" refs/heads/main refs/heads/next | sed "s/^/${consumer} /"
+            done
+          } > tested-inputs.txt
+          if [ "$(build/unchanged-since-pass.sh ci.yml tested-inputs.txt schedule)" = true ]; then
+            build=false
+          fi
           ;;
         push)
           # Release build: carry what the merged pull request's run built
@@ -280,6 +295,7 @@ jobs:
              && [ -f "carried/wasm/ghul-compiler-wasm.tar.gz" ]; then
             compiler=$(tr -d '[:space:]' < carried/bootstrap-compiler-version.txt)
             build=false
+            carried=true
             echo "carrying the packages pull request #${pr} built and tested in run ${run}, whose tested tree is this commit's"
           else
             echo "::warning::no successful pull request run tested tree ${tree} and packed ${{ steps.version.outputs.package }} (pull request ${pr:-not found}, run ${run:-not found}); building and testing here"
@@ -290,10 +306,14 @@ jobs:
 
         echo "compiler=${compiler}" >> "$GITHUB_OUTPUT"
         echo "build=${build}" >> "$GITHUB_OUTPUT"
+        echo "carried=${carried}" >> "$GITHUB_OUTPUT"
         echo "Bootstrap compiler: ${compiler}"
         echo "Bootstrap compiler: \`${compiler}\`" >> "$GITHUB_STEP_SUMMARY"
-        if [ "${build}" = false ]; then
+        if [ "${carried}" = true ]; then
           echo "Packages: carried from pull request #${pr}'s run ${run}; nothing built or tested here" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [ "${build}" = false ] && [ "${carried}" = false ]; then
+          echo "Nothing to test: the previous daily run passed with the same inputs" >> "$GITHUB_STEP_SUMMARY"
         fi
         mkdir -p artifact
         printf '%s\n' "${compiler}" > artifact/bootstrap-compiler-version.txt
@@ -301,15 +321,22 @@ jobs:
         # with main - for the release build to check against.
         git rev-parse 'HEAD^{tree}' > artifact/tested-tree.txt
 
+    - name: Record what the daily run tests
+      if: github.event_name == 'schedule'
+      uses: actions/upload-artifact@v7
+      with:
+        name: tested-inputs
+        path: tested-inputs.txt
+
     - name: Upload the carried compiler package
-      if: steps.compiler_version.outputs.build == 'false'
+      if: steps.compiler_version.outputs.carried == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ghul-compiler-package
         path: carried/nupkg/ghul.compiler.${{ steps.version.outputs.package }}.nupkg
 
     - name: Upload the carried analysis protocol package
-      if: steps.compiler_version.outputs.build == 'false'
+      if: steps.compiler_version.outputs.carried == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ghul-analysis-protocol-package
@@ -319,28 +346,28 @@ jobs:
     # so the archive the pull request's run built and smoke-tested is what
     # the release publishes.
     - name: Upload the carried AOT compiler archive
-      if: steps.compiler_version.outputs.build == 'false'
+      if: steps.compiler_version.outputs.carried == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ghul-compiler-aot
         path: carried/aot/
 
     - name: Upload the carried x64 native compiler
-      if: steps.compiler_version.outputs.build == 'false'
+      if: steps.compiler_version.outputs.carried == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ghul-compiler-llvm-x86_64-unknown-linux-musl
         path: carried/llvm-x86_64-unknown-linux-musl/
 
     - name: Upload the carried arm64 native compiler
-      if: steps.compiler_version.outputs.build == 'false'
+      if: steps.compiler_version.outputs.carried == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ghul-compiler-llvm-aarch64-unknown-linux-musl
         path: carried/llvm-aarch64-unknown-linux-musl/
 
     - name: Upload the carried wasm-built compiler archive
-      if: steps.compiler_version.outputs.build == 'false'
+      if: steps.compiler_version.outputs.carried == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ghul-compiler-wasm
@@ -821,7 +848,7 @@ jobs:
       run: |
         set -euo pipefail
         compiler="$RUNNER_TEMP/llvm-lineage/stage-2/ghul"
-        test "$("$compiler")" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$("$compiler")" = "ghūl ${{ needs.version.outputs.package }}"
         mkdir -p llvm-compiler/ghul-compiler
         cp "$compiler" llvm-compiler/ghul-compiler/ghul-compiler
         tar -C llvm-compiler -czf ghul-compiler-llvm-${{ matrix.triple }}.tar.gz ghul-compiler
@@ -1196,7 +1223,7 @@ jobs:
         mkdir -p hosts/llvm
         tar -xzf ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
         chmod +x hosts/llvm/ghul
-        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     - name: Validate the wasm test modules in Node
       run: build/wasm-validate.sh integration-tests "$PWD/hosts/llvm/ghul"
@@ -1284,7 +1311,7 @@ jobs:
         mkdir -p hosts/llvm
         tar -xzf ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
         chmod +x hosts/llvm/ghul
-        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     # --build-server: one test built twice in one server, each build compared
     # with a cold compile. The fork servers the tests run through do not use it.
@@ -1350,7 +1377,7 @@ jobs:
         mkdir -p hosts/llvm
         tar -xzf ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
         chmod +x hosts/llvm/ghul
-        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     # The runtime the version job chose for the whole run.
     - name: Checkout ghul-runtime
@@ -1396,7 +1423,7 @@ jobs:
         mkdir -p hosts/llvm
         tar -xzf ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
         chmod +x hosts/llvm/ghul
-        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     # The runtime the version job chose for the whole run.
     - name: Checkout ghul-runtime
@@ -1484,7 +1511,7 @@ jobs:
         mkdir -p hosts/llvm
         tar -xzf ghul-compiler-llvm-aarch64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
         chmod +x hosts/llvm/ghul
-        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     - name: Fetch the ghul-test runner
       run: |
@@ -2211,7 +2238,7 @@ jobs:
         mkdir -p ghul-rosetta-code/hosts/llvm
         tar -xzf ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > ghul-rosetta-code/hosts/llvm/ghul
         chmod +x ghul-rosetta-code/hosts/llvm/ghul
-        test "$(ghul-rosetta-code/hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(ghul-rosetta-code/hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     - name: Set up Node.js
       uses: actions/setup-node@v7
@@ -2361,7 +2388,7 @@ jobs:
         mkdir -p ghul-rosetta-code/hosts/llvm
         tar -xzf ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz -O ghul-compiler/ghul-compiler > ghul-rosetta-code/hosts/llvm/ghul
         chmod +x ghul-rosetta-code/hosts/llvm/ghul
-        test "$(ghul-rosetta-code/hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }} llvm"
+        test "$(ghul-rosetta-code/hosts/llvm/ghul)" = "ghūl ${{ needs.version.outputs.package }}"
 
     # For build/ghul-llvm.sh.
     - name: Checkout the compiler's build scripts

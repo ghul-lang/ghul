@@ -1,0 +1,166 @@
+# The nightly WebAssembly run.
+#
+# CI builds a test for wasm only when its build_targets name wasm. This builds
+# and runs the rest for wasm as well: every test whose build_targets don't
+# leave wasm out. It isn't a pull-request gate: the tests take too long for one.
+#
+# The compiler is the latest release's native compiler, with the runtime that
+# release's users get. A night on which none of what the run uses has changed since the
+# previous run is skipped, if that run passed. Start the workflow by hand with
+# `force`, or re-run a skipped run, to test anyway.
+
+name: Nightly wasm tests
+
+on:
+  schedule:
+    - cron: '43 1 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Run even if nothing has changed since the last run that passed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: true
+  NODE_MAJOR: '24'
+
+jobs:
+  inputs:
+    name: Choose what to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: read
+      actions: read
+
+    outputs:
+      compiler: ${{ steps.choose.outputs.compiler }}
+      runtime: ${{ steps.choose.outputs.runtime }}
+      ghul_llvm: ${{ steps.choose.outputs.ghul_llvm }}
+      run: ${{ steps.choose.outputs.run }}
+
+    steps:
+    - uses: actions/checkout@v7
+
+    # ghul-test's version is the one the tool manifest pins, so the commit
+    # covers it, but it is listed to show in the record.
+    - name: Choose what to test
+      id: choose
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FORCE: ${{ inputs.force }}
+      run: |
+        set -euo pipefail
+
+        compiler=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+        runtime=$(build/library-tag.sh ghul-runtime)
+        ghul_llvm=$(gh release view --repo ghul-lang/ghul-llvm --json tagName --jq .tagName)
+        ghul_test=$(jq -r '.tools["ghul.test"].version' .config/dotnet-tools.json)
+        [ -n "$compiler" ] && [ -n "$runtime" ] && [ -n "$ghul_llvm" ] && [ -n "$ghul_test" ]
+
+        cat > tested-inputs.txt <<EOF
+        ghul $GITHUB_SHA
+        compiler $compiler
+        ghul-runtime $runtime
+        ghul-llvm $ghul_llvm
+        ghul-test $ghul_test
+        node $NODE_MAJOR
+        EOF
+
+        run=true
+        if [ "$FORCE" != true ] && [ "$(build/unchanged-since-pass.sh nightly-wasm.yml tested-inputs.txt)" = true ]; then
+          run=false
+        fi
+
+        {
+          echo "compiler=$compiler"
+          echo "runtime=$runtime"
+          echo "ghul_llvm=$ghul_llvm"
+          echo "run=$run"
+        } >> "$GITHUB_OUTPUT"
+
+        {
+          [ "$run" = true ] || echo "Nothing to test: the previous run passed with the same inputs."
+          echo
+          sed 's/^/- /' tested-inputs.txt
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Record what this run tests
+      uses: actions/upload-artifact@v7
+      with:
+        name: tested-inputs
+        path: tested-inputs.txt
+
+  # Each entry of `suite` is a list of test directories.
+  tests:
+    needs: inputs
+    if: needs.inputs.outputs.run == 'true'
+    name: ${{ matrix.suite.name }} (${{ matrix.shard }}/2)
+
+    runs-on: ubuntu-latest
+
+    container: buildpack-deps:noble-scm
+
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+        suite:
+        - name: Tests not marked for wasm
+          paths: integration-tests
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Checkout ghul-runtime
+      uses: actions/checkout@v7
+      with:
+        repository: ghul-lang/ghul-runtime
+        path: libraries/ghul-runtime
+        ref: ${{ needs.inputs.outputs.runtime }}
+
+    - name: Fetch ghul-llvm
+      run: |
+        ghul_llvm="$(build/ghul-llvm.sh "$RUNNER_TEMP/ghul-llvm" "${{ needs.inputs.outputs.ghul_llvm }}")"
+        test -x "$ghul_llvm"
+        dirname "$ghul_llvm" >> "$GITHUB_PATH"
+
+    - name: Fetch ghul-test
+      run: |
+        runner="$(build/fetch-ghul-test.sh)"
+        echo "GHUL_TEST=$runner" >> "$GITHUB_ENV"
+
+    # The host-wasm-all configuration looks for the compiler in hosts/llvm/.
+    - name: Fetch the native compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive=ghul-compiler-llvm-x86_64-unknown-linux-musl.tar.gz
+        curl -fsSLO --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.inputs.outputs.compiler }}/$archive"
+        mkdir -p hosts/llvm
+        tar -xzf "$archive" -O ghul-compiler/ghul-compiler > hosts/llvm/ghul
+        chmod +x hosts/llvm/ghul
+        hosts/llvm/ghul
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ env.NODE_MAJOR }}
+
+    - name: Run the tests
+      shell: bash
+      run: |
+        set -o pipefail
+        "$GHUL_TEST" --config host-wasm-all --shard ${{ matrix.shard }}/2 ${{ matrix.suite.paths }} | tee test-results.txt
