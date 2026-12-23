@@ -57,6 +57,40 @@ namespace Syntax.Process is
             chained_constructors = Collections.SET[Function]()
         si
 
+        // These facts without any callee the program declares, or these
+        // facts themselves where there is none.
+        in_libraries() -> STORE_FREE_FACTS is
+            if
+                callees |> all(c => Semantic.LIBRARY_VIEW.is_visible(c)) /\
+                construction_callees |> all(c => Semantic.LIBRARY_VIEW.is_visible(c))
+            then
+                return self
+            fi
+
+            let result = STORE_FREE_FACTS()
+
+            result.is_disqualified = is_disqualified
+            result.is_construction_disqualified = is_construction_disqualified
+
+            for callee in callees do
+                if !Semantic.LIBRARY_VIEW.is_visible(callee) then
+                    continue
+                elif chained_constructors.contains(callee) then
+                    result.add_chained_constructor(callee)
+                else
+                    result.add_callee(callee)
+                fi
+            od
+
+            for callee in construction_callees do
+                if Semantic.LIBRARY_VIEW.is_visible(callee) then
+                    result.add_construction_callee(callee)
+                fi
+            od
+
+            return result
+        si
+
         add_callee(callee: Function) is
             callees.add(callee)
         si
@@ -132,6 +166,7 @@ namespace Syntax.Process is
             _facts = Collections.MAP[Function, STORE_FREE_FACTS]()
             _solved_over_facts = false
             _last_solution = null
+            _last_library_solution = null
             function_values.clear()
             _typer.reset()
             _current = null
@@ -260,8 +295,62 @@ namespace Syntax.Process is
         // The last complete solve's rows, for the next solve to start
         // from.
         _last_solution: EFFECT_SOLUTION?
+        _last_library_solution: EFFECT_SOLUTION?
 
+        // Solves for the bodies of libraries from those bodies alone, where
+        // the build keeps them independent of the program, and then for the
+        // program from everything.
         _solve_effects(complete: bool, changed: Collections.SET[Function]?) is
+            if Semantic.BODY_USES.is_active then
+                let every = _facts
+                let last = _last_solution
+
+                Semantic.LIBRARY_VIEW.is_active = true
+
+                try
+                    _facts = _library_facts()
+                    _last_solution = _last_library_solution
+
+                    _solve(complete, if changed? then _in_libraries(changed) else null fi)
+
+                    _last_library_solution = _last_solution
+                finally
+                    Semantic.LIBRARY_VIEW.is_active = false
+                    _facts = every
+                    _last_solution = last
+                yrt
+            fi
+
+            _solve(complete, changed)
+        si
+
+        _in_libraries(functions: Collections.SET[Function]) -> Collections.SET[Function] is
+            let result = Collections.SET[Function]()
+
+            for function in functions do
+                if Semantic.LIBRARY_VIEW.is_visible(function) then
+                    result.add(function)
+                fi
+            od
+
+            return result
+        si
+
+        // The facts of the libraries' own functions, without the program's
+        // overrides that a call in one of them was expanded to.
+        _library_facts() -> Collections.MutableMap[Function, STORE_FREE_FACTS] is
+            let result = Collections.MAP[Function, STORE_FREE_FACTS]()
+
+            for entry in _facts do
+                if Semantic.LIBRARY_VIEW.is_visible(entry.key) then
+                    result[entry.key] = entry.value.in_libraries()
+                fi
+            od
+
+            return result
+        si
+
+        _solve(complete: bool, changed: Collections.SET[Function]?) is
             // A round that walked no bodies - a rebuild with no file open
             // compiles no expressions - has nothing to say; installing its
             // empty relations would replace ones that do.
