@@ -421,6 +421,8 @@ namespace Syntax.Process is
 
             assignment.right.walk(_visitor)
 
+            _type_null_elements(assignment)
+
             let right_value = assignment.right.value
 
             if !right_value? then
@@ -646,6 +648,76 @@ namespace Syntax.Process is
             fi
 
             return _probe_assignment_left_type(simple)
+        si
+
+        // A `null` inside a tuple assigned to several targets has no type of
+        // its own, so it takes the type of the target it is assigned to. The
+        // other elements keep the types they have, which the targets narrow
+        // to. The value is walked again to give the tuple the completed type.
+        _type_null_elements(assignment: Trees.Statements.ASSIGNMENT) is
+            let destructure = cast Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION?(assignment.left)
+
+            if !destructure? then
+                return
+            fi
+
+            let type = assignment.right.value?.type
+
+            if !type? \/ !Semantic.Types.NULL_ELEMENT.within(type) then
+                return
+            fi
+
+            let completed = _with_target_types(type, destructure)
+
+            // A target that can't take the null reports it.
+            if !completed? then
+                return
+            fi
+
+            assignment.right.set_expected_type(completed, "{{0}} is not assignable to {{1}}")
+            assignment.right.walk(_visitor)
+
+            let completed_type = assignment.right.value?.type
+
+            if completed_type? /\ Semantic.Types.NULL_ELEMENT.within(completed_type) then
+                _logger.error(assignment.right.location, "cannot-infer-type", "cannot infer type here")
+
+                assignment.right.compile_expressions_state.value = IR.Values.DUMMY(Semantic.Types.ERROR(), assignment.right.location)
+            fi
+        si
+
+        // The tuple type `type` with each `null` element given the type of
+        // the target at its position in `left`, or null where a target can't
+        // take one or the two don't correspond.
+        _with_target_types(type: Type, left: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION) -> Type? is
+            let elements = left.elements
+
+            if left.is_sequence \/ !type.is_value_tuple \/ type.arguments.count != elements.count then
+                return null
+            fi
+
+            let types = Collections.LIST[Type]()
+
+            for (element, argument) in elements |> Ghul.Pipes.zip(type.arguments) do
+                let completed =
+                    if !isa Semantic.Types.NULL(argument) /\ !Semantic.Types.NULL_ELEMENT.within(argument) then
+                        argument
+                    elif let nested: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION = element then
+                        _with_target_types(argument, nested)
+                    elif isa Trees.Expressions.DEFAULT(element.expression) then
+                        null
+                    else
+                        _try_get_assignment_left_type(element)
+                    fi
+
+                if !completed? \/ !completed.is_assignable_from(argument) then
+                    return null
+                fi
+
+                types.add(completed)
+            od
+
+            return _innate_symbol_lookup.get_tuple_type(types, null)
         si
 
         // Read the target's type off its symbol without compiling it,
