@@ -1,0 +1,180 @@
+namespace IR.LLVMTarget is
+    use IR.Program
+
+    use Collections.LIST
+
+    use LLVM.Conversion
+    use LLVM.FUNCTION
+    use LLVM.MODULE
+    use LLVM.Types
+
+    use Semantic.Symbols.Function
+    use Semantic.Types.Type
+
+    /// A function of the core library's collector, and the name the program
+    /// and the native runtime call it by.
+    class COLLECTOR_FUNCTION(
+        name: string public,
+        symbol: string public,
+        parameters: LIST[Type] public,
+        pointers: LIST[int] public,
+        result: LLVM.Type public
+    )
+
+    /// The garbage collector the core library has in `Ghul.Internal.Collector`,
+    /// for a program built with `--llvm-collector ghul`. Each function the
+    /// program and the native runtime call by name is defined in the module,
+    /// as a call to the collector's own, so nothing else has to provide it.
+    class LLVM_COLLECTOR is
+        init() is si
+
+        /// Whether the build was asked for the collector.
+        is_wanted: bool static => IoC.CONTAINER.instance.build_flags.want_llvm_ghul_collector
+
+        /// The function that marks and sweeps. ghul-llvm checks that nothing
+        /// it reaches can allocate, and records references across calls that
+        /// can reach it.
+        _COLLECT: string static => "collect"
+
+        // What ghul-llvm calls the two properties.
+        _NO_ALLOCATE: string static => "ghul-no-allocate"
+        _COLLECTS: string static => "ghul-collects"
+
+        // An address is a `word` in the collector and a pointer everywhere
+        // else: `pointers` has the index of each parameter that is one.
+        _functions() -> LIST[COLLECTOR_FUNCTION] static is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let result = LIST[COLLECTOR_FUNCTION]()
+
+            let word = lookup.get_word_type()
+            let number = lookup.get_int_type()
+            let long = lookup.get_long_type()
+            let bool = lookup.get_bool_type()
+
+            let pointer = Types.pointer
+            let nothing = LLVM.Type.VOID
+
+            let add = (name: string, symbol: string, parameters: LIST[Type], pointers: LIST[int], answer: LLVM.Type) is
+                result.add(COLLECTOR_FUNCTION(name, symbol, parameters, pointers, answer))
+            si
+
+            // What a compiled program calls.
+            add("allocate", "$ghul_alloc", LIST([word]), LIST[int](), pointer)
+            add("allocate_atomic", "$ghul_alloc_atomic", LIST([word]), LIST[int](), pointer)
+            add("clone", "$ghul_clone", LIST([word]), LIST([0]), pointer)
+            add("register_finalizer", "$ghul_register_finalizer", LIST([word, word]), LIST([0, 1]), nothing)
+            add("heap_bytes", "$ghul_host_heap_bytes", LIST([bool]), LIST[int](), LLVM.Type.DOUBLE)
+            add("set_free_space_divisor", "$ghul_host_gc_set_free_space_divisor", LIST([number]), LIST[int](), nothing)
+            add("start_thread", "$ghul_host_thread_start", LIST([word, long]), LIST([0]), pointer)
+            add("join_thread", "$ghul_host_thread_join", LIST([word]), LIST([0]), nothing)
+            add("enter_from_foreign", "$ghul_foreign_enter", LIST[Type](), LIST[int](), Types.i32)
+            add("leave_to_foreign", "$ghul_foreign_leave", LIST([number]), LIST[int](), nothing)
+
+            add("before_fork", "$ghul_before_fork", LIST[Type](), LIST[int](), nothing)
+            add("after_fork", "$ghul_after_fork_in_parent", LIST[Type](), LIST[int](), nothing)
+            add("after_fork", "$ghul_after_fork_in_child", LIST[Type](), LIST[int](), nothing)
+
+            // What libghul's own C calls, declared in its collector.h.
+            add("start", "$libghul_collector_start", LIST[Type](), LIST[int](), nothing)
+            add("start_markers", "$libghul_collector_start_markers", LIST[Type](), LIST[int](), nothing)
+            add("allocate_for_c", "$libghul_collector_alloc", LIST([word]), LIST[int](), pointer)
+            add("allocate_atomic_for_c", "$libghul_collector_alloc_atomic", LIST([word]), LIST[int](), pointer)
+            add("allocate_kept", "$libghul_collector_alloc_root", LIST([word]), LIST[int](), pointer)
+            add("reallocate", "$libghul_collector_realloc", LIST([word, word]), LIST([0]), pointer)
+            add("free", "$libghul_collector_free", LIST([word]), LIST([0]), nothing)
+            add("bytes_since_collection", "$libghul_collector_bytes_since_collection", LIST[Type](), LIST[int](), Types.i64)
+            add("try_collect", "$libghul_collector_try_collect", LIST([word]), LIST([0]), Types.i1)
+            add("hold", "$libghul_collector_hold", LIST[Type](), LIST[int](), nothing)
+            add("release", "$libghul_collector_release", LIST[Type](), LIST[int](), nothing)
+
+            return result
+        si
+
+        /// Every function the module needs of the collector, for a build that
+        /// has to know them before it lowers anything. One the core library
+        /// lacks is left out, and is then missing when the program is linked.
+        functions() -> LIST[Function] static is
+            let result = LIST[Function]()
+
+            for function in _functions() do
+                if let found = IR.Program.CORE_LIBRARY.collector_function(function.name, function.parameters) then
+                    result.add(found)
+                fi
+            od
+
+            if let collect = IR.Program.CORE_LIBRARY.collector_function(_COLLECT, LIST[Type]()) then
+                result.add(collect)
+            fi
+
+            return result
+        si
+
+        /// Defines what the program and the native runtime call by name.
+        ///
+        /// - module: where the functions are added
+        /// - strings: the runtime's operations
+        /// - callee: the function an instance was compiled to
+        add(module: MODULE, strings: LLVM_STRINGS, callee: (FUNCTION_INSTANCE) -> FUNCTION?) static is
+            for function in _functions() do
+                if
+                    let found = IR.Program.CORE_LIBRARY.collector_function(function.name, function.parameters),
+                    compiled = callee(FUNCTION_INSTANCE.of(found))
+                then
+                    _define(module, strings, function, compiled)
+                fi
+            od
+
+            if
+                let found = IR.Program.CORE_LIBRARY.collector_function(_COLLECT, LIST[Type]()),
+                compiled = callee(FUNCTION_INSTANCE.of(found))
+            then
+                compiled.attributes.add(LLVM.Attribute.STRING(_NO_ALLOCATE, null))
+                compiled.attributes.add(LLVM.Attribute.STRING(_COLLECTS, null))
+            fi
+        si
+
+        _define(module: MODULE, strings: LLVM_STRINGS, function: COLLECTOR_FUNCTION, compiled: FUNCTION) static is
+            let parameters = LIST[LLVM.Type]()
+
+            for (i, parameter) in compiled.parameters |> Ghul.Pipes.index() do
+                parameters.add(if function.pointers.contains(i) then Types.pointer else parameter.type fi)
+            od
+
+            // The program may have declared it already.
+            let defined = strings.runtime(function.symbol, function.result, parameters.to_array())
+
+            // Kept as a call until the program is optimised, so that what is
+            // said of an allocation, that it answers memory nothing else
+            // refers to, still holds where it is called.
+            defined.attributes.add(LLVM.Attribute.FLAG("noinline"))
+
+            let entry = defined.add_block("entry")
+            let arguments = LIST[LLVM.Value]()
+
+            for (i, parameter) in compiled.parameters |> Ghul.Pipes.index() do
+                let argument = defined.parameter(i)
+
+                arguments.add(
+                    if function.pointers.contains(i) then
+                        entry.convert(Conversion.POINTER_TO_INTEGER, argument, parameter.type)
+                    else
+                        argument
+                    fi)
+            od
+
+            let answer = entry.call(compiled, arguments.to_array())
+
+            if function.result =~ LLVM.Type.VOID \/ !answer? then
+                entry.return_void()
+            elif function.result =~ Types.pointer then
+                entry.return_value(entry.convert(Conversion.INTEGER_TO_POINTER, answer, Types.pointer))
+            else
+                if function.result =~ Types.i1 /\ defined.result_attributes.count == 0 then
+                    defined.result_attributes.add(LLVM.Attribute.FLAG("zeroext"))
+                fi
+
+                entry.return_value(answer)
+            fi
+        si
+    si
+si

@@ -19,6 +19,7 @@ These options control a `native` build:
 - `--no-line-tables` leaves out the line tables that a build without `--debug` has. The program is smaller, and its backtraces name only the functions.
 - `--optimise <0-3>` sets the optimisation level. The default is 2, and 0 for a `--debug` build that doesn't set a level.
 - `--llvm-parallel-gc` is accepted and doesn't have any effect: every `native` program links the collector that marks with several threads, as many as there are processors up to four, or `GC_MARKERS` of them if that is set.
+- `--llvm-collector default|ghul` is experimental, and chooses the garbage collector. `default` is the collector that `ghul-llvm` links. `ghul` is the one in the core library (see [the collector written in ghūl](#the-collector-written-in-ghūl)).
 - `--llvm-link-mode static|dynamic` chooses how the executable is linked. `static`, the default, links it against musl, and the program runs on any Linux of the same architecture. `dynamic` links it against the glibc of the machine it is built on, and lets `--native-library` name the system's shared libraries (see [foreign functions](#foreign-functions)). The program then needs glibc 2.34 or later and those libraries where it runs. Linking dynamically doesn't need a C compiler or development packages.
 - `--x86-codegen` uses the compiler's own code generator for the program's machine code, instead of LLVM. The executable runs on x86-64 Linux only, and backtraces and debuggers can't show line numbers for its code. If it can't compile a function, it reports an error that names each such function and the reason. Compile the program without `--x86-codegen` to use LLVM instead. You can only use it to build an executable, so the compiler reports an error if you combine it with `--object`. LLVM still writes the program's data and links it.
 - `--x86-allow-llvm` is for debugging `--x86-codegen`. It does the same, but leaves the functions it can't compile to LLVM, and lists them in `<output>.x86.log` with the reasons.
@@ -61,6 +62,20 @@ At an instantiation where `T` is a value type that is not itself optional, the w
 - a present value is the boxed value on the wasm and native targets, so `isa Ghul.MAYBE[int](o)` is false there, where on .NET `o` is a boxed `Ghul.MAYBE[int]`
 
 A type object's name, as `typeof` and `get_type` give it, differs by target. On .NET a type object is .NET's own, so it reports the CLR name: `System.Int32` for `int`, ``System.Collections.Generic.IReadOnlyList`1[System.String]`` for `typeof string[]`. On the wasm and native targets it reports the name as ghūl source writes it: `int`, `string`, `object`, `ARRAY[int]`, `Collections.LIST[int]`, `(int, string)`, `Collections.List[string]` for `typeof string[]`, the list trait, and `Box[int]` for a class declared in a file with top-level statements. So code that compares a type's name with text is target-specific; comparing type objects with `==` is not.
+
+### the collector written in ghūl
+
+With `--llvm-collector ghul`, a native program uses a garbage collector that is part of the core library and is compiled with the program. It is experimental, and has these limits:
+
+- The program runs on one thread. Starting a thread throws `Ghul.NotSupportedException`. If foreign code calls the program from a second thread, the program reports the error and ends.
+- You can only use it to build a statically linked executable. The compiler reports an error if you combine it with `--library`, `--object`, `--cells`, `--session`, `--cell-link`, `--llvm-link-mode dynamic`, `--x86-codegen` or `--llvm-parallel-gc`.
+- Some functions can't be built with it. `ghul-llvm` stops the build and names the function, with a message such as `parse chooses between parts of references, which the collector written in ghūl cannot follow`, or `puts a reference together from parts` in place of `chooses between parts of references`. This can happen in a function that uses values of a union such as `Result`. Changing how that function is written can help. Otherwise, build with the default collector.
+- An object that the program refers to only through a `word` in another object or in a global isn't kept. Keep a reference to the object as well.
+- `Ghul.GC.collect_when_idle()` doesn't collect anything, and returns `true`.
+
+The collector runs an object's finalizer during a later allocation, on the program's own thread. When the program ends, it writes out the text that is still waiting in an open writer, as it does with the default collector.
+
+To test a program, set `COLLECT_EVERY` in its environment. With `COLLECT_EVERY=100`, the program collects at every hundredth allocation, and overwrites the memory of each object it frees. The program then fails soon after it uses an object that was freed too early.
 
 ## threads
 
