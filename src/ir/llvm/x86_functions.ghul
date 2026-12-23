@@ -7,35 +7,45 @@ namespace IR.LLVMTarget is
     use LLVM.FUNCTION
     use LLVM.MODULE
 
-    /// Compiles the functions of a module that the x86-64 code generator
-    /// handles, leaving LLVM the rest.
+    /// Compiles the functions of a module with the x86-64 code generator.
     class X86_FUNCTIONS is
         /// Writes an object holding every function of `module` the code
         /// generator can compile, and turns each into a declaration in the
         /// module. What the object refers to is given external linkage, so
-        /// the linker can join the two. A line for each function left to
-        /// LLVM, saying why, goes in `log_path`.
+        /// the linker can join the two.
+        ///
+        /// Throws `LinkFailedException`, naming each function the code
+        /// generator can't compile and why, unless `log_path` is given. LLVM
+        /// is then left those functions, and a line for each goes in that
+        /// file.
         ///
         /// - module: the module, whose declarations must all resolve within the executable
         /// - path: the object to write
-        /// - log_path: the list of functions left to LLVM
+        /// - log_path: the list of functions left to LLVM, or null to leave it none
         /// - is_alternate: whether to leave LLVM every second function whether or not it can be compiled
-        compile(module: MODULE, path: string, log_path: string, is_alternate: bool) static is
+        /// - range: the functions to compile, or null for all. With a range, the file lists only those in it, by number
+        compile(module: MODULE, path: string, log_path: string?, is_alternate: bool, range: FUNCTION_RANGE?) static is
             let object = X86.ELF_OBJECT()
             let generator = X86.CODE_GENERATOR(module, object)
             let compiled = LIST[FUNCTION]()
             let log = LIST[string]()
-            let is_skipped mut = false
+            let number mut = 0
 
             for function in module.functions do
                 if function.is_declaration then
                     continue
                 fi
 
-                is_skipped = !is_skipped
+                number = number + 1
 
-                if is_alternate /\ is_skipped then
-                    log.add("{function.name}: skipped")
+                if range? /\ !range.contains(number) then
+                    continue
+                fi
+
+                let label = if range? then "{number} {function.name}" else function.name fi
+
+                if is_alternate /\ number % 2 == 1 then
+                    log.add("{label}: skipped")
                     continue
                 fi
 
@@ -48,11 +58,19 @@ namespace IR.LLVMTarget is
                 try
                     generator.compile(function)
                     compiled.add(function)
+
+                    if range? then
+                        log.add("{label}: compiled")
+                    fi
                 catch unsupported: X86.UnsupportedException
                     function.linkage = linkage
-                    log.add("{function.name}: {unsupported.message}")
+                    log.add("{label}: {unsupported.message}")
                 yrt
             od
+
+            if !log_path? /\ log.count > 0 then
+                throw LinkFailedException(_refusal(log))
+            fi
 
             for function in compiled do
                 function.clear_body()
@@ -69,8 +87,45 @@ namespace IR.LLVMTarget is
 
             File.write_all_bytes(path, object.to_array())
 
-            log.insert(0, "compiled {compiled.count} of {compiled.count + log.count} functions, {object.text_size} bytes")
-            File.write_all_text(log_path, "{string.join("\n", log)}\n")
+            if log_path? then
+                log.insert(0, "compiled {compiled.count} of {number} functions, {object.text_size} bytes")
+                File.write_all_text(log_path, "{string.join("\n", log)}\n")
+            fi
+        si
+
+        _refusal(reasons: LIST[string]) -> string static is
+            let functions = if reasons.count == 1 then "a function" else "{reasons.count} functions" fi
+
+            return "the x86-64 code generator can't compile {functions}, so this program needs LLVM:\n  {string.join("\n  ", reasons)}"
+        si
+    si
+
+    /// Some of a module's functions, by number. The functions that have
+    /// bodies are numbered from 1 in the module's order.
+    ///
+    /// - first: the number of the first function
+    /// - last: the number of the last function
+    class FUNCTION_RANGE(first: int, last: int) is
+        /// Whether the range holds the function with a number.
+        contains(number: int) -> bool => number >= first /\ number <= last
+
+        /// The range `text` gives as `<first>-<last>`, or null if it isn't
+        /// one.
+        parse(text: string) -> FUNCTION_RANGE? static =>
+            case text.split(['-'])
+            when [from, to] then
+                if let first = _number(from), last = _number(to) /\ first >= 1 /\ last >= first then
+                    FUNCTION_RANGE(first, last)
+                else
+                    null
+                fi
+            else null
+            esac
+
+        _number(text: string) -> int? static is
+            let result: int mut
+
+            return if int.try_parse(text, result ref) then result else null fi
         si
     si
 si

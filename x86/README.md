@@ -2,7 +2,7 @@
 
 Compiles functions of the LLVM module model in `../llvm` to x86-64 machine
 code for Linux, and writes them as an ELF object. No part of LLVM is used.
-It is experimental, and the compiler only uses it if you pass `--x86-codegen`.
+The compiler uses LLVM unless you pass `--x86-codegen`.
 
 ## The files
 
@@ -68,12 +68,14 @@ keeps, and the conservative collector scans both. Every function keeps a
 frame pointer and saves registers straight after setting it, so one fixed
 description per function is enough for an exception to unwind through it.
 
-## What it leaves to LLVM
+## What it can't compile
 
 `CODE_GENERATOR.compile` throws `UnsupportedException`, naming the reason, for
-a function that uses vector or half precision values. With `--x86-codegen` the
-llvm back end gives those functions to LLVM and links the two together. It
-lists them in `<output>.x86.log`.
+a function that uses vector or half precision values. It doesn't write line
+numbers, so backtraces and debuggers can't show them for the code it compiles. With `--x86-codegen` the
+llvm back end reports those functions as an error. With `--x86-allow-llvm`,
+which is for debugging the generator, it gives them to LLVM, links the two
+together and lists them in `<output>.x86.log`.
 
 ## Tests
 
@@ -84,3 +86,7 @@ lists them in `<output>.x86.log`.
   inlining and simplification.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
   second function left to LLVM. This tests the calls between the two.
+
+To find a function that is compiled wrongly, give the compiler
+`--x86-functions <first>-<last>` and halve the range. `<output>.x86.log` has
+the number of functions, and lists those in the range.
