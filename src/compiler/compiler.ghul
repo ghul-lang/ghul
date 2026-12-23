@@ -22,6 +22,7 @@ namespace Compiler is
 
         _compile_expressions_pass: Pass
         _infer_effects_pass: Pass
+        _check_deprecated_uses_pass: Pass
         _verify_compile_state_pass: Pass
         _select_entry_point_pass: Pass
         _generate_il_pass: Pass
@@ -68,6 +69,10 @@ namespace Compiler is
         // Set while only the library files are being taken through the
         // passes, before any program file has been declared.
         _is_building_libraries: bool
+
+        // The library bodies the program reaches, in a build that leaves the
+        // others out; null in one that compiles them all.
+        _reached_bodies: REACHED_BODIES?
 
         // Files with a body walked since the effect relations were last
         // solved: what the next solve has to re-derive before it can
@@ -181,7 +186,7 @@ namespace Compiler is
                 () -> void is si
             )
 
-            add_pass(build_passes, "check-deprecated-uses", (source_file) -> bool => check_deprecated_uses_pass(source_file))
+            _check_deprecated_uses_pass = add_pass(build_passes, "check-deprecated-uses", (source_file) -> bool => check_deprecated_uses_pass(source_file))
 
             // Re-walks every body with the types compile-expressions
             // resolved, then solves the member-granular effect
@@ -842,6 +847,13 @@ namespace Compiler is
             for pass in passes do
                 if pass == _compile_expressions_pass then
                     is_compiling_expressions = true
+
+                    if _is_building_libraries then
+                        _leave_out_library_bodies(source_files)
+                    fi
+                elif pass == _check_deprecated_uses_pass /\ _is_building_libraries /\ _reached_bodies? then
+                    // Left until the bodies the program reaches are compiled.
+                    continue
                 fi
 
                 logger.set_is_compiling_expressions(is_compiling_expressions)
@@ -852,16 +864,107 @@ namespace Compiler is
                     _apply_pass(pass, file)
                 od
 
+                if _reached_bodies? /\ !_is_building_libraries then
+                    if pass == _compile_expressions_pass then
+                        _compile_reached_bodies()
+                        Semantic.BODY_USES.pause()
+                    elif pass == _check_deprecated_uses_pass then
+                        for file in _files_where(true) do
+                            _apply_pass(pass, file)
+                        od
+                    fi
+                fi
+
                 // Every method has now been walked, which is what the
                 // constructor field check needs: a constructor is routinely
                 // written before the helper it delegates to, so the helper's
                 // summary does not exist until the pass is over.
-                if pass == _compile_expressions_pass then
+                if pass == _compile_expressions_pass /\ !(_is_building_libraries /\ _reached_bodies?) then
                     container.compile_expressions.report_field_assignments()
                 fi
 
                 pass.finish()
             od
+        si
+
+        // In a build that compiles only the library bodies the program
+        // reaches, leaves all of them out of compile-expressions, which is
+        // about to walk the library files, until something reaches them.
+        _leave_out_library_bodies(libraries: Collections.Iterable[SOURCE_FILE]) is
+            _reached_bodies = null
+            Semantic.BODY_USES.stop()
+
+            if !container.build_flags.leaves_out_library_bodies \/ !container.target_profile.has_source_core_library then
+                return
+            fi
+
+            let bodies = REACHED_BODIES()
+
+            bodies.leave_out(libraries)
+
+            _reached_bodies = bodies
+            Semantic.BODY_USES.start(bodies.unmade)
+        si
+
+        // Compiles the expressions of every library body reached from what
+        // has been compiled so far, and from those bodies in turn. Returns
+        // the files they are in.
+        _compile_reached_bodies() -> Collections.SET[SOURCE_FILE] is
+            let result = Collections.SET[SOURCE_FILE]()
+            let bodies = _reached_bodies
+
+            if !bodies? then
+                return result
+            fi
+
+            do
+                let reached = bodies.take_reached()
+
+                if reached |> Ghul.Pipes.count() == 0 then
+                    break
+                fi
+
+                for (file, functions) in reached do
+                    result.add(file)
+                    _walk_bodies(file, functions)
+                od
+            od
+
+            if Driver.COMPILER_ENVIRONMENT.effects_timing then
+                IO.Std.error.write_line("library bodies: {bodies.compiled} of {bodies.total} compiled")
+            fi
+
+            return result
+        si
+
+        // Walks the bodies of `functions`, all in `source_file`, with
+        // compile-expressions.
+        _walk_bodies(source_file: SOURCE_FILE, functions: Collections.SET[Syntax.Trees.Definitions.FUNCTION]) is
+            container.compile_expressions.reset_between_walks()
+
+            let symbol_table = container.symbol_table
+            let mark = symbol_table.mark_scope_stack()
+
+            let rewalker = Syntax.Process.BODY_REWALKER(
+                logger,
+                symbol_table,
+                container.namespaces,
+                container.compile_expressions,
+                functions
+            )
+
+            Semantic.LIBRARY_VIEW.is_active = _reached_bodies? /\ source_file.library?
+
+            try
+                source_file.definition.walk(rewalker)
+            catch e: Exception
+                logger.exception(source_file.definition.location, e, "caught exception walking bodies in {source_file}")
+            finally
+                Semantic.LIBRARY_VIEW.is_active = false
+
+                symbol_table.release_scope_stack(mark)
+                container.namespaces.pop_all_namespaces()
+            yrt
         si
 
         // Runs one pass over one file, and puts back the scopes it leaves.
@@ -942,11 +1045,15 @@ namespace Compiler is
 
             let did_work mut = false
 
+            Semantic.LIBRARY_VIEW.is_active = _reached_bodies? /\ source_file.library?
+
             try
                 did_work = _compile_expressions_pass.apply(source_file)
             catch e: Exception
                 logger.exception(diagnostics_mark, source_file.definition.location, e, "caught exception compiling expressions on demand for {source_file}")
             finally
+                Semantic.LIBRARY_VIEW.is_active = false
+
                 logger.release(diagnostics_mark)
                 container.symbol_use_locations.release(symbol_uses_mark)
                 symbol_table.release_scope_stack(symbol_table_mark)
@@ -1075,11 +1182,15 @@ namespace Compiler is
                 only
             )
 
+            Semantic.LIBRARY_VIEW.is_active = _reached_bodies? /\ source_file.library?
+
             try
                 source_file.definition.walk(rewalker)
             catch e: Exception
                 logger.exception(function.location, e, "caught exception re-walking body in {source_file}")
             finally
+                Semantic.LIBRARY_VIEW.is_active = false
+
                 symbol_table.release_scope_stack(mark)
                 container.namespaces.pop_all_namespaces()
 
@@ -1829,6 +1940,9 @@ namespace Compiler is
 
                 Syntax.Process.KILL_LEDGER.in_descent = true
 
+                // A body walked again can call something it did not before.
+                Semantic.BODY_USES.resume()
+
                 let rewalked = Collections.SET[SOURCE_FILE]()
 
                 // A file re-walked whole covers its inexact bodies too.
@@ -1852,6 +1966,12 @@ namespace Compiler is
                         rewalked.add(source_file)
                     fi
                 od
+
+                for source_file in _compile_reached_bodies() do
+                    rewalked.add(source_file)
+                od
+
+                Semantic.BODY_USES.pause()
 
                 Syntax.Process.KILL_LEDGER.in_descent = false
 
