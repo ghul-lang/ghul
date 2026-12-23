@@ -391,7 +391,7 @@ namespace Syntax.Process is
                 return
             fi
 
-            if _add_compiled_operator_edge(test, ["~", "=~", "<>"]) then
+            if _add_compiled_operator_edge(test) then
                 return
             fi
 
@@ -400,65 +400,36 @@ namespace Syntax.Process is
             od
         si
 
-        // Bounds an operator expression by what it compiled to, where
-        // that is one call or one built-in operation, possibly negated
-        // or compared with zero: an edge to the operator called where it
-        // is a namespace-scope or static function of one of `names`, and
-        // none otherwise - a member, a built-in operation or a helper is
-        // no operator in scope. False where the compiled value has any
-        // other shape, or there is none, and every operator of the name
-        // in scope has to bound the expression instead.
-        _add_compiled_operator_edge(compiled: IR.Values.Value?, names: string[]) -> bool is
-            if !_resolved_mode \/ !compiled? then
+        // Bounds an operator expression by the functions it compiled to calls
+        // of. False where they can't be told from the compiled value, or
+        // there is none, and every operator of the name has to bound the
+        // expression instead.
+        _add_compiled_operator_edge(compiled: IR.Values.Value?) -> bool is
+            if !_resolved_mode then
                 return false
             fi
 
-            if let view: IR.Values.NARROW_VIEW = compiled then
-                return _add_compiled_operator_edge(view.underlying, names)
+            let called = IR.OPERATOR_CALLS.in_value(compiled)
+
+            if !called? then
+                return false
             fi
 
-            // An operator's operands are spilled only where it needs
-            // them more than once, which a single call or operation
-            // never does.
-            if let block: IR.Values.BLOCK = compiled then
-                return block.values.count == 1 /\ _add_compiled_operator_edge(block.values[0], names)
-            fi
-
-            if let negation: IR.Values.NOT = compiled then
-                return _add_compiled_operator_edge(negation.value, names)
-            fi
-
-            if let order: IR.Values.COMPARE_ORDER_TO_ZERO = compiled then
-                return _add_compiled_operator_edge(order.value, names)
-            fi
-
-            if let call: IR.Values.Call.GLOBAL = compiled then
-                _add_operator_callee(call.written_function, names)
-                return true
-            fi
-
-            if let call: IR.Values.Call.STATIC = compiled then
-                _add_operator_callee(call.function, names)
-                return true
-            fi
-
-            return
-                isa IR.Values.Call.INSTANCE(compiled) \/
-                isa IR.Values.Call.STRUCT(compiled) \/
-                isa IR.Values.Call.INNATE(compiled) \/
-                isa IR.Values.RUNTIME(compiled) \/
-                isa IR.Values.ARITHMETIC(compiled) \/
-                isa IR.Values.COMPARE(compiled)
-        si
-
-        _add_operator_callee(callee: Function, names: string[]) is
-            for name in names do
-                if callee.name =~ name then
-                    _add_callee(callee)
-                    return
+            for function in called do
+                if !function.is_instance \/ !_is_always_store_free(function.name) then
+                    _add_callee(function)
                 fi
             od
+
+            return true
         si
+
+        // Whether every member declaring the operator `name` is store-free:
+        // CHECK_PURE_OVERRIDES rejects one that is not, and the reflected
+        // forms reach `Equals` and `CompareTo`, which the runtime contract
+        // treats as side-effect-free. `==` can't be declared at all.
+        _is_always_store_free(name: string) -> bool =>
+            name =~ "==" \/ name =~ "=~" \/ name =~ "<>" \/ name =~ "~"
 
         _add_operator_edges(
             operation: Identifiers.Identifier?,
@@ -474,35 +445,20 @@ namespace Syntax.Process is
             // the operators in scope that take every operand as an
             // argument, as the operator compiler gathers them; instance
             // operators are bounded through the operand types below
-            if !_add_compiled_operator_edge(compiled, [operation.name]) then
-                let group = SCOPE_OPERATOR_CANDIDATES.find(_symbol_table, operation.location, operation.name)
-
-                if group? then
-                    _add_callee_edges(group)
-                fi
+            if _add_compiled_operator_edge(compiled) then
+                return
             fi
 
-            // `==` has a single compiler-generated implementation:
-            // `==` and `!=` both carry the operation name `==` (the
-            // parser rewrites `!=`), and neither can be overloaded or
-            // overridden as a member. There is never a member operator
-            // to bound, so the member lookup — which otherwise
-            // disqualifies the function whenever an operand's type is
-            // not trivially derivable — is skipped.
-            //
-            // `=~`, `<>` and `~` are skipped for a different reason: every
-            // declaration is store-free by construction, because
-            // CHECK_PURE_OVERRIDES rejects any that is not declared
-            // pure or provably store-free. A member lookup could only
-            // find implementations already known safe, and would
-            // disqualify on operands whose type is not derivable here
-            // — a lambda parameter, or a bare type parameter compared
-            // through the runtime's comparer, where the comparison can
-            // dispatch to any implementation at all. Reflected forms
-            // reach Equals/CompareTo, which the runtime contract
-            // treats as side-effect-free, so they are trusted the same
-            // way.
-            if operation.name =~ "==" \/ operation.name =~ "=~" \/ operation.name =~ "<>" \/ operation.name =~ "~" then
+            if let group = SCOPE_OPERATOR_CANDIDATES.find(_symbol_table, operation.location, operation.name) then
+                _add_callee_edges(group)
+            fi
+
+            // A member lookup for one of these could only find
+            // implementations already known safe, and would disqualify
+            // the function on operands whose type is not derivable here:
+            // a lambda parameter, or a bare type parameter compared
+            // through the runtime's comparer.
+            if _is_always_store_free(operation.name) then
                 return
             fi
 
@@ -607,6 +563,10 @@ namespace Syntax.Process is
                 return
             fi
 
+            if _add_compiled_index_edges(index.value) then
+                return
+            fi
+
             if isa Expressions.OPTIONAL_INDEX(index) then
                 // a map's `[?` runs `try_get_value`; a list's runs the
                 // getter of its count and then its indexer
@@ -638,6 +598,33 @@ namespace Syntax.Process is
             // an indexer read runs the receiver type's get_Item —
             // bound it like any other member call
             _add_callee_edges(left_type.find_member(Semantic.Symbols.INDEXER_NAMES.read))
+        si
+
+        // Bounds an index read by the calls it compiled to. False where it
+        // compiled to anything but calls, or has not been compiled.
+        _add_compiled_index_edges(compiled: IR.Values.Value?) -> bool is
+            if !_resolved_mode \/ !compiled? then
+                return false
+            fi
+
+            if let view: IR.Values.NARROW_VIEW = compiled then
+                return _add_compiled_index_edges(view.underlying)
+            fi
+
+            if let lookup: IR.Values.OPTIONAL_LOOKUP = compiled then
+                return lookup.calls |> all(call => _add_compiled_index_edges(call))
+            fi
+
+            if
+                isa IR.Values.Call.INSTANCE(compiled) \/
+                isa IR.Values.Call.STRUCT(compiled) \/
+                isa IR.Values.Call.STATIC(compiled) \/
+                isa IR.Values.Call.GLOBAL(compiled)
+            then
+                return _classify_resolved_value(compiled)
+            fi
+
+            return false
         si
 
         visit(recurse: Expressions.RECURSE) is
