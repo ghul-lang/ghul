@@ -2037,6 +2037,8 @@ namespace IR.LLVMTarget is
             _mark_null_top()
         si
 
+        // The top of the stack is a default. One held as a null reference is
+        // recorded as a null.
         _mark_null_top() is
             if _stack.count > 0 then
                 _nulls.add(_stack[_stack.count - 1])
@@ -2063,9 +2065,13 @@ namespace IR.LLVMTarget is
             _mark_null_top()
         si
 
+        // A bigint is held as a reference to its box, so its default is a
+        // box holding zero.
         _default(type: Type?) is
             if LLVM_TYPES.is_void(type) then
                 return
+            elif _objects?.bigint_of(_specialize(type))? then
+                _bigint_of_small(type, Values.Literal.NUMBER(0, IoC.CONTAINER.instance.innate_symbol_lookup.get_long_type()))
             elif let value_type = _held(type) then
                 _push(LLVM_TYPES.zero(value_type))
             else
@@ -2374,7 +2380,8 @@ namespace IR.LLVMTarget is
 
             let slot = _slot(held)
 
-            _current.store(LLVM_TYPES.zero(held), slot, 0)
+            _default(type)
+            _current.store(_pop()!, slot, 0)
 
             let present = _new_block()
             let join = _new_block()
@@ -6318,8 +6325,9 @@ namespace IR.LLVMTarget is
 
         // A cast between references tests the class number, since a
         // narrowed operand can carry the type it is being tested for: a
-        // checked cast throws where the test fails, and one to an optional
-        // type answers null. A cast to `object` cannot fail.
+        // checked cast to a reference type throws where the test fails, and
+        // one to an optional or a value type answers null. A cast to `object`
+        // cannot fail.
         visit(conversion: Values.CAST) is
             let specialized = _specialize(conversion.type)
 
@@ -6349,16 +6357,30 @@ namespace IR.LLVMTarget is
             fi
 
             // A bigint is a reference to its box, so a cast to one checks
-            // the object is a bigint and keeps the reference.
-            if _objects?.bigint_of(_specialize(target))? then
-                _unbox(conversion.value, target)
+            // the object is a bigint and keeps the reference. A checked one
+            // declines to null, as a cast to a scalar does.
+            if let bigint = _objects?.bigint_of(_specialize(target)) then
+                if !conversion.is_checked then
+                    _unbox(conversion.value, target)
+                elif let object = _value_of(operand) then
+                    let range = LIST[(first: int, last: int)]()
+
+                    range.add(_objects!.class_range(bigint))
+
+                    // The test starts new blocks, so it comes before the
+                    // block the select goes in is read.
+                    let fits = _fits(object, range)
+
+                    _push(_current.select(fits, object, LLVM.Values.null_pointer))
+                fi
+
                 return
             fi
 
             // A checked cast to a scalar or a struct tests for its box and
-            // keeps the reference, which is unboxed afterwards, and so does a
-            // cast to a type parameter, which declines rather than throwing.
-            // Any other unchecked one unboxes.
+            // keeps the reference, or declines to null, and is unboxed
+            // afterwards, and so does a cast to a type parameter. Any other
+            // unchecked one unboxes.
             let boxed = _boxed_as(target)
             let is_box = _objects?.box_type(boxed)? \/ _objects?.struct_of(boxed)?
 
@@ -6419,12 +6441,7 @@ namespace IR.LLVMTarget is
             let in_class = if let t = trait_type then _has_trait(value, t) else _fits(value, ranges) fi
             let fits = _current.binary(BinaryOperator.OR, IntegerFlags.NONE, in_class, _current.compare(IntegerPredicate.EQ, value, LLVM.Values.null_pointer))
 
-            // A checked cast to a box throws where the box is of another
-            // type, unless it is a cast to or from a type parameter, which
-            // declines.
-            let declines = conversion.type.is_type_variable \/ (conversion.value.type?.is_type_variable ?? false)
-
-            if conversion.faults_on_failure \/ (conversion.is_checked /\ is_box /\ !declines) then
+            if conversion.faults_on_failure then
                 _throw_if(_current.compare(IntegerPredicate.EQ, fits, LLVM.Values.boolean(false)), Semantic.Lookups.RuntimeException.INVALID_CAST)
                 _push(value)
             else
