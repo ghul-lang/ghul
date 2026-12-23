@@ -134,6 +134,9 @@ namespace Syntax.Process is
         // obligation), and the retry re-walks the same calls anyway.
         _crossing_log: Collections.LIST[CROSSING]
 
+        // The stores made since the body's walk began, beside the crossings.
+        _store_log: Collections.LIST[HEAP_STORE]
+
         // The crossing-log count at the moment each condition-leaf
         // test expression was first compiled — an `isa`, a `?`, a
         // null-comparison. The condition analyzer reads it back when
@@ -147,6 +150,7 @@ namespace Syntax.Process is
         init(logger: Logger) is
             _logger = logger
             _crossing_log = Collections.LIST[CROSSING]()
+            _store_log = Collections.LIST[HEAP_STORE]()
             _test_site_marks = Collections.MAP[Trees.Expressions.Expression, int]()
             _current_env = NARROW_ENV()
             _declared = Collections.MAP[Symbol, Type]()
@@ -285,6 +289,7 @@ namespace Syntax.Process is
             fi
 
             _crossing_log.clear()
+            _store_log.clear()
             _test_site_marks.clear()
 
             // Speculation baselines are balanced by the `speculate_then_*`
@@ -805,6 +810,62 @@ namespace Syntax.Process is
             return null
         si
 
+        effects_mark: EFFECTS_MARK => EFFECTS_MARK(_crossing_log.count, _store_log.count)
+
+        // What the walk has done since `mark`.
+        effects_since(mark: EFFECTS_MARK) -> LOOP_EFFECTS =>
+            LOOP_EFFECTS(
+                Collections.LIST(_crossing_log |> Ghul.Pipes.skip(mark.crossing)),
+                Collections.LIST(_store_log |> Ghul.Pipes.skip(mark.store))
+            )
+
+        // End in `env`, the facts held at the start of a pass of the loop
+        // at `loop_location`, or after its last, whatever `effects`, what
+        // the loop did when it was walked, can end.
+        end_facts_at_loop(loop_location: LOCATION, env: NARROW_ENV, effects: LOOP_EFFECTS?) is
+            if !effects? then
+                return
+            fi
+
+            for store in effects.stores do
+                env.end_facts_at_store(store.member)
+            od
+
+            KILL_LEDGER.current_loop = loop_location
+
+            for crossing in effects.crossings do
+                env.note_crossing_at(crossing, _crossing_log.count)
+            od
+
+            KILL_LEDGER.current_loop = null
+        si
+
+        // A walk of a loop has finished. If it started a pass with a fact
+        // that what it then did can end, the walk is inexact: record it,
+        // so that the body is walked again, with these effects known.
+        check_loop_facts(env: NARROW_ENV, effects: LOOP_EFFECTS) is
+            for store in effects.stores do
+                for target in env.facts_ended_by_store(store.member) do
+                    // no callee: no solve can show the store harmless
+                    KILL_LEDGER.record(
+                        KILL(store.location.file_name, CROSSING(store.location, null), target, null, env.is_non_null(target), false)
+                    )
+                od
+            od
+
+            for target in env.heap_fact_variables do
+                for crossing in effects.crossings do
+                    if env.narrowed_type_of(target)? then
+                        KILL_LEDGER.record(KILL(crossing.location.file_name, crossing, target, null, false, false))
+                    fi
+
+                    if env.is_non_null(target) then
+                        KILL_LEDGER.record(KILL(crossing.location.file_name, crossing, target, null, true, false))
+                    fi
+                od
+            od
+        si
+
         adopt_crossings_since(env: NARROW_ENV, mark: int) is
             adopt_crossings_between(env, mark, _crossing_log.count)
         si
@@ -852,6 +913,7 @@ namespace Syntax.Process is
         // handled by the assignment transfer. Local facts are
         // unaffected.
         on_heap_store(location: LOCATION) is
+            _store_log.add(HEAP_STORE(location, null))
             _drop_property_facts(location, "a store here may change it")
         si
 
@@ -1144,10 +1206,12 @@ namespace Syntax.Process is
         // the written receiver may alias whatever receiver a fact was
         // established on, so `other.f = e` must invalidate a fact
         // proven on `self`'s bare `f` just as `f = e` would.
-        on_member_store(member: Symbol?) is
+        on_member_store(location: LOCATION, member: Symbol?) is
             if !member? then
                 return
             fi
+
+            _store_log.add(HEAP_STORE(location, member))
 
             _heap_epoch = _heap_epoch + 1
             _mark_literal_impure()

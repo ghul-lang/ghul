@@ -30,8 +30,7 @@ namespace Syntax.Process is
         // the kept environment was snapshot before the loop's
         // condition and body walked, so a kill during either means
         // its heap facts cannot be restored after the loop.
-        _loop_epoch_stack: Collections.LIST[int]
-        _loop_mark_stack: Collections.LIST[int]
+        _loop_mark_stack: Collections.LIST[EFFECTS_MARK]
 
         // Settles loop-expression result types from break contributions
         // (see LOOP_RESULT_SETTLER). The makers are wired to the
@@ -59,8 +58,7 @@ namespace Syntax.Process is
             _visitor = visitor
             _try_flow_stack = try_flow_stack
             _loop_kept_stack = loop_kept_stack
-            _loop_epoch_stack = Collections.LIST[int]()
-            _loop_mark_stack = Collections.LIST[int]()
+            _loop_mark_stack = Collections.LIST[EFFECTS_MARK]()
             _settler = LOOP_RESULT_SETTLER(
                 (t: Semantic.Types.Type) => Semantic.OPTIONAL_CARRIER.of(t, innate_symbol_lookup)
             )
@@ -299,9 +297,11 @@ namespace Syntax.Process is
             // drops any narrow on a variable the loop writes so
             // back-edge invariance is preserved.
             let kept = loop_kept_env(`do)
+
+            _flow.end_facts_at_loop(`do.location, kept, `do.loop_effects)
+
             _loop_kept_stack.add(kept)
-            _loop_epoch_stack.add(_flow.heap_epoch)
-            _loop_mark_stack.add(_flow.crossing_mark)
+            _loop_mark_stack.add(_flow.effects_mark)
 
             _flow.set_env(kept)
 
@@ -349,11 +349,13 @@ namespace Syntax.Process is
                 let kept = _loop_kept_stack[_loop_kept_stack.count - 1]
                 _loop_kept_stack.remove_at(_loop_kept_stack.count - 1)
 
-                let epoch = _loop_epoch_stack[_loop_epoch_stack.count - 1]
-                _loop_epoch_stack.remove_at(_loop_epoch_stack.count - 1)
-
                 let mark = _loop_mark_stack[_loop_mark_stack.count - 1]
                 _loop_mark_stack.remove_at(_loop_mark_stack.count - 1)
+
+                let effects = _flow.effects_since(mark)
+
+                `do.loop_effects = effects
+                _flow.check_loop_facts(kept, effects)
 
                 if !`do.condition? /\ !`do.binding? /\ !_loop_body_has_break(`do.body) then
                     // An unconditional loop with no `break` cannot
@@ -361,16 +363,9 @@ namespace Syntax.Process is
                     _flow.set_unreachable()
                 else
                     // The kept environment was snapshot before the
-                    // loop walked; the assignment kill-set covers
-                    // direct writes but not member stores inside the
-                    // loop, so a store during the walk drops its heap
-                    // facts before restoration, and the loop's calls
-                    // attach as crossings.
-                    if _flow.heap_killed_since(epoch) then
-                        kept.drop_heap_facts()
-                    else
-                        _flow.adopt_crossings_since(kept, mark)
-                    fi
+                    // loop walked, so what the loop did ends its facts
+                    // before restoration.
+                    _flow.end_facts_at_loop(`do.location, kept, effects)
 
                     _flow.set_env(kept)
                 fi
