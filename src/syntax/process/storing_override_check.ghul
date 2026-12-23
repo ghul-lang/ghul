@@ -1,0 +1,198 @@
+namespace Syntax.Process is
+    use Logging
+    use Trees
+    use Source
+
+    use Semantic.Symbols.Function
+    use Semantic.Symbols.Symbol
+
+    // Warns about an override whose body sets a member, when the function
+    // it overrides is a library member that calls are trusted not to store
+    // through. A library that was compiled before the override existed keeps
+    // its narrowings across such a call, so one that sets a narrowed member
+    // leaves the library using a value that is no longer there.
+    //
+    // Only a store written in the override's own body counts. A callee's
+    // store may be to an object the call made, which nothing here can tell,
+    // and warning about it would mostly be wrong. A store to an object the
+    // body itself has just made, or to a struct in a local, reaches nothing
+    // a caller can have narrowed.
+    //
+    // Declaring the override `pure` accepts responsibility and clears it.
+    class STORING_OVERRIDE_CHECK: ScopedVisitor is
+        _logger: Logger
+        _innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup
+
+        // Where the body being checked sets a member.
+        _stores: Collections.LIST[RELATED_LOCATION]
+
+        // The locals of the body being checked that hold an object it made
+        // itself.
+        _made_here: Collections.SET[Symbol]
+
+        init(
+            logger: Logger,
+            symbol_table: Semantic.SYMBOL_TABLE,
+            namespaces: Semantic.NAMESPACES,
+            innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup
+        )
+        is
+            super.init(logger, symbol_table, namespaces)
+
+            _logger = logger
+            _innate_symbol_lookup = innate_symbol_lookup
+            _made_here = Collections.SET[Symbol]()
+            _stores = Collections.LIST[RELATED_LOCATION]()
+        si
+
+        // Checks the body of `function`, compiled as `symbol`.
+        check(function: Definitions.FUNCTION, symbol: Function) is
+            if symbol.is_declared_pure \/ !symbol.is_instance \/ symbol.is_constructor then
+                return
+            fi
+
+            let base = _trusted_base(symbol)
+
+            if !base? then
+                return
+            fi
+
+            _made_here.clear()
+            _stores = Collections.LIST[RELATED_LOCATION]()
+
+            function.walk(self)
+
+            if _stores.count == 0 then
+                return
+            fi
+
+            let (name, anchor) =
+                if let property = function.for_property then
+                    (property.name!.name, property.name!.location)
+                elif let indexer = function.for_indexer then
+                    ("[]", indexer.location)
+                else
+                    (symbol.name, function.name!.location)
+                fi
+
+            _stores.add(RELATED_LOCATION(anchor, "help: declaring '{name}' as 'pure' clears this warning"))
+
+            _logger.warn(
+                anchor,
+                "store-in-trusted-override",
+                "'{name}' overrides '{base.owner!.name}.{name}' and should be pure",
+                _stores)
+        si
+
+        // The library member `symbol` overrides that a call is trusted not
+        // to store through. A `pure` one is left to the error that requires
+        // an override of it to be pure as well.
+        _trusted_base(symbol: Function) -> Function? is
+            if let overridees = symbol.overridees then
+                for overridee in overridees do
+                    if let base: Function = overridee /\ !base.is_declared_pure /\ _is_trusted(base) then
+                        return base
+                    fi
+                od
+            fi
+
+            return null
+        si
+
+        // A map or a set hashes and compares its keys inside a lookup that
+        // is itself trusted, so a key's own `get_hash_code` and `equals`
+        // are trusted through it.
+        _is_trusted(base: Function) -> bool is
+            if base.is_trusted_store_free_declared \/ Semantic.Symbols.STORE_FREE_IMPORTS.is_store_free(base) then
+                return true
+            fi
+
+            let object_type = _innate_symbol_lookup.get_object_type()
+
+            return
+                _is(base, Semantic.KNOWN_MEMBERS.find(object_type, "get_hash_code", Semantic.KNOWN_SIGNATURE([]))) \/
+                _is(base, Semantic.KNOWN_MEMBERS.find(object_type, "equals", Semantic.KNOWN_SIGNATURE([object_type])))
+        si
+
+        _is(base: Function, known: Function?) -> bool =>
+            if let member = known then base.is_same_function_as(member) else false fi
+
+        // A function literal's body runs when it's called, not here.
+        pre(function: Expressions.FUNCTION) -> bool => true
+        visit(function: Expressions.FUNCTION) is si
+
+        visit(variable: Variables.VARIABLE) is
+            super.visit(variable)
+
+            if
+                let initializer = variable.initializer,
+                    name: Variables.SIMPLE_VARIABLE_LEFT = variable.left,
+                    local: Semantic.Symbols.LOCAL_VARIABLE = _find(name.name) /\
+                !local.is_mutable_marked /\ _makes_object(initializer.value)
+            then
+                _made_here.add(local)
+            fi
+        si
+
+        visit(assignment: Statements.ASSIGNMENT) is
+            super.visit(assignment)
+
+            _check_target(assignment.left)
+        si
+
+        _check_target(left: Expressions.AssignmentLeftExpression) is
+            if let simple: Expressions.SIMPLE_LEFT_EXPRESSION = left then
+                if let stored = _stored_member(simple.expression) then
+                    _stores.add(RELATED_LOCATION(simple.expression.location, "sets '{stored.name}' here"))
+                fi
+            elif let destructuring: Expressions.DESTRUCTURING_LEFT_EXPRESSION = left then
+                for element in destructuring.elements do
+                    _check_target(element)
+                od
+            fi
+        si
+
+        // The member that storing to `target` sets, where a caller could
+        // have narrowed it.
+        _stored_member(target: Expressions.Expression) -> Symbol? is
+            if let identifier: Expressions.IDENTIFIER = target then
+                let symbol = _find(identifier.identifier)
+
+                return
+                    if isa Semantic.Symbols.LOCAL_VARIABLE(symbol) \/ isa Semantic.Symbols.LOCAL_ARGUMENT(symbol) then
+                        null
+                    else
+                        symbol
+                    fi
+            elif let member: Expressions.MEMBER = target /\ !_is_private_to_body(member.left) then
+                return member.left.value?.type?.find_member(member.identifier.name)
+            fi
+
+            return null
+        si
+
+        // Whether what `receiver` names can be reached only from the body
+        // being checked.
+        _is_private_to_body(receiver: Expressions.Expression) -> bool is
+            if _makes_object(receiver.value) then
+                return true
+            elif let identifier: Expressions.IDENTIFIER = receiver, symbol = _find(identifier.identifier) then
+                return
+                    _made_here.contains(symbol) \/
+                    (isa Semantic.Symbols.LOCAL_VARIABLE(symbol) /\ (receiver.value?.type?.is_value_type ?? false))
+            fi
+
+            return false
+        si
+
+        _makes_object(value: IR.Values.Value?) -> bool => isa IR.Values.NEW(value)
+
+        // `find` without its report of a name that isn't found.
+        _find(identifier: Identifiers.Identifier) -> Symbol? =>
+            if let qualifier = identifier.qualifier then
+                _find(qualifier)?.find_member(identifier.name)
+            else
+                _symbol_table.current_scope.find_enclosing(identifier.name)
+            fi
+    si
+si
