@@ -1,0 +1,726 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+    use Collections.VECTOR
+
+    use Ghul.Pipes
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    /// Reads a field again only where what it holds could have changed.
+    ///
+    /// Each field that is read more than it needs to be gets a local, which
+    /// every read and write of the field also writes, and which the reads that
+    /// needn't go to memory read instead. The local then most likely becomes a
+    /// register. Every write still goes to memory, so whatever else reads the
+    /// field, on this thread or another, finds what it would have done.
+    ///
+    /// A loop that writes a field and reads it the next time round would have
+    /// to read it before the loop. That is done only if something in the
+    /// same object, no nearer its start, has certainly been read or written by
+    /// then, so that the read can't fail.
+    class FIELD_VALUES is
+        _function: LLVM.FUNCTION
+        _layout: LAYOUT
+        _dominators: DOMINATORS
+
+        // The address each pointer is, as a distance from another that isn't
+        // worked out from one: absent if the distance isn't constant.
+        _addresses: MAP[string, (root: Value, offset: int?)]
+
+        // The block that works out each root.
+        _origins: MAP[string, int]
+
+        // Allocas, and those of them whose address goes somewhere.
+        _allocas: SET[string]
+        _escaped: SET[string]
+
+        _fields: LIST[FIELD]
+        _numbers: MAP[EXPRESSION, int]
+        _fields_of: MAP[string, LIST[int]]
+
+        // What each instruction of each block does to memory.
+        _effects: VECTOR[LIST[MEMORY_EFFECT]]
+
+        _indices: MAP[string, int]
+        _sources: VECTOR[LIST[int]]
+
+        // Reads to add at the ends of blocks that lead into loops.
+        _early: LIST[EARLY_READ]
+
+        // The fields whose values are known where each block starts.
+        _known: VECTOR[REGISTER_SET]
+
+        // What the names of new values start with.
+        _prefix: string
+
+        /// - layout: how the types the function uses are laid out
+        /// - round: how many times this has already been done to the function
+        init(function: LLVM.FUNCTION, layout: LAYOUT, round: int) is
+            _function = function
+            _prefix = "f{round}."
+            _layout = layout
+            _dominators = DOMINATORS(function)
+            _addresses = MAP[string, (root: Value, offset: int?)]()
+            _origins = MAP[string, int]()
+            _allocas = SET[string]()
+            _escaped = SET[string]()
+            _fields = LIST[FIELD]()
+            _numbers = MAP[EXPRESSION, int]()
+            _fields_of = MAP[string, LIST[int]]()
+            _effects = function.blocks |> map((b: LLVM.BLOCK) => LIST[MEMORY_EFFECT]()) |> VECTOR()
+            _indices = MAP[string, int]()
+            _sources = function.blocks |> map((b: LLVM.BLOCK) => LIST[int]()) |> VECTOR()
+            _early = LIST[EARLY_READ]()
+            _known = VECTOR[REGISTER_SET]([])
+        si
+
+        /// Changes the function, and returns whether there was anything to
+        /// change.
+        run() -> bool is
+            _find_addresses()
+            _find_fields()
+
+            if _fields |> all(f => f.reads == 0 \/ f.accesses < 2) then
+                return false
+            fi
+
+            _find_effects()
+            _find_early_reads()
+
+            do
+                _solve()
+
+                if !_drop_useless_reads() then
+                    break
+                fi
+            od
+
+            return _rewrite()
+        si
+
+        _find_addresses() is
+            for b in 0.._function.blocks.count do
+                let block = _function.blocks[b]
+
+                _indices[block.name] = b
+
+                for instruction in block.instructions do
+                    if let result: Value.LOCAL = instruction.result then
+                        _origins[result.name] = b
+                    fi
+
+                    if let alloca: Operation.ALLOCA = instruction.operation then
+                        _allocas.add(alloca.result)
+                    fi
+                od
+            od
+
+            // Dominators first, so that what an address is worked out from
+            // has been seen before it.
+            for b in _dominators.order do
+                for target in _function.blocks[b].last_instruction.targets do
+                    _sources[_indices[target]].add(b)
+                od
+
+                for instruction in _function.blocks[b].instructions do
+                    if let address: Operation.GET_ELEMENT_POINTER = instruction.operation then
+                        let (root, offset) = _address_of(address.pointer)
+                        let total: int? =
+                            if let start = offset, distance = _distance_of(address) then start + distance else null fi
+
+                        _addresses[address.result] = (root, total)
+                    fi
+                od
+            od
+
+            for block in _function.blocks do
+                for instruction in block.instructions do
+                    let operation = instruction.operation
+
+                    for value in OPERATION_VALUES.of(operation) do
+                        if
+                            let root: Value.LOCAL = _address_of(value).root /\
+                                _allocas.contains(root.name) /\ !_only_accesses(operation, value)
+                        then
+                            _escaped.add(root.name)
+                        fi
+                    od
+                od
+            od
+        si
+
+        _only_accesses(operation: Operation, value: Value) -> bool =>
+            case operation
+            when _: Operation.LOAD then true
+            when store: Operation.STORE then !(store.value =~ value)
+            when _: Operation.GET_ELEMENT_POINTER then true
+            else false
+            esac
+
+        _distance_of(address: Operation.GET_ELEMENT_POINTER) -> int? is
+            try
+                return _layout.distance_of(address)
+            catch e: UnsupportedException
+                return null
+            yrt
+        si
+
+        _size_of(type: LLVM.Type) -> int? is
+            try
+                return _layout.size_of(type)
+            catch e: UnsupportedException
+                return null
+            yrt
+        si
+
+        _address_of(pointer: Value) -> (root: Value, offset: int?) is
+            if let local: Value.LOCAL = pointer, known = _addresses[?local.name] then
+                return known
+            fi
+
+            return (pointer, 0)
+        si
+
+        _find_fields() is
+            for b in _dominators.order do
+                for instruction in _function.blocks[b].instructions do
+                    case instruction.operation
+                    when load: Operation.LOAD then
+                        if _is_ordinary(load) then
+                            _add_field(load.pointer, load.type, true)
+                        fi
+                    when store: Operation.STORE then
+                        if _is_ordinary(store) then
+                            _add_field(store.pointer, store.value.type, false)
+                        fi
+                    else
+                    esac
+                od
+            od
+        si
+
+        _add_field(pointer: Value, type: LLVM.Type, is_read: bool) is
+            if !_is_scalar(type) then
+                return
+            fi
+
+            let (root, offset) = _address_of(pointer)
+
+            if let start = offset, name = _name_of(root), size = _size_of(type) /\ !_allocas.contains(name) then
+                let key = _key_of(root, start, type)
+                let number = _numbers[?key] ?? _fields.count
+
+                if number == _fields.count then
+                    _numbers[key] = number
+                    _fields.add(FIELD(root, start, size, type))
+
+                    let others = _fields_of[?name] ?? LIST[int]()
+
+                    others.add(number)
+                    _fields_of[name] = others
+                fi
+
+                let `field = _fields[number]
+
+                `field.accesses = `field.accesses + 1
+
+                if is_read then
+                    `field.reads = `field.reads + 1
+                fi
+            fi
+        si
+
+        _number_of(pointer: Value, type: LLVM.Type) -> int is
+            let (root, offset) = _address_of(pointer)
+
+            if let start = offset then
+                return _numbers[?_key_of(root, start, type)] ?? -1
+            fi
+
+            return -1
+        si
+
+        _key_of(root: Value, offset: int, type: LLVM.Type) -> EXPRESSION =>
+            EXPRESSION(5, offset, root, root, type)
+
+        _name_of(root: Value) -> string? =>
+            case root
+            when local: Value.LOCAL then local.name
+            when global: Value.GLOBAL then "@{global.name}"
+            else null
+            esac
+
+        _is_scalar(type: LLVM.Type) -> bool =>
+            case type
+            when integer: LLVM.Type.INTEGER then integer.width <= 64
+            when _: LLVM.Type.POINTER then true
+            when _: LLVM.Type.FLOAT then true
+            when _: LLVM.Type.DOUBLE then true
+            else false
+            esac
+
+        _is_ordinary(load: Operation.LOAD) -> bool =>
+            !load.is_volatile /\ load.ordering == LLVM.AtomicOrdering.NOT_ATOMIC
+
+        _is_ordinary(store: Operation.STORE) -> bool =>
+            !store.is_volatile /\ store.ordering == LLVM.AtomicOrdering.NOT_ATOMIC
+
+        _find_effects() is
+            for b in _dominators.order do
+                for instruction in _function.blocks[b].instructions do
+                    _effects[b].add(_effect_of(instruction.operation))
+                od
+            od
+        si
+
+        _effect_of(operation: Operation) -> MEMORY_EFFECT is
+            case operation
+            when load: Operation.LOAD then
+                if _is_ordinary(load) then
+                    let number = _number_of(load.pointer, load.type)
+
+                    return if number >= 0 then MEMORY_EFFECT.READ(number) else MEMORY_EFFECT.NONE fi
+                fi
+
+                return MEMORY_EFFECT.ANYTHING
+            when store: Operation.STORE then
+                if !_is_ordinary(store) then
+                    return MEMORY_EFFECT.ANYTHING
+                fi
+
+                let (root, offset) = _address_of(store.pointer)
+
+                if let name = _name_of(root) then
+                    if _allocas.contains(name) then
+                        return if _escaped.contains(name) then MEMORY_EFFECT.ANYTHING else MEMORY_EFFECT.NONE fi
+                    fi
+
+                    if let start = offset, size = _size_of(store.value.type) then
+                        return MEMORY_EFFECT.WRITE(name, start, size, _number_of(store.pointer, store.value.type))
+                    fi
+                fi
+
+                return MEMORY_EFFECT.ANYTHING
+            when call: Operation.CALL then
+                return if _is_harmless(call.callee) then MEMORY_EFFECT.NONE else MEMORY_EFFECT.ANYTHING fi
+            when _: Operation.INVOKE then return MEMORY_EFFECT.ANYTHING
+            when _: Operation.COMPARE_EXCHANGE then return MEMORY_EFFECT.ANYTHING
+            when _: Operation.READ_MODIFY_WRITE then return MEMORY_EFFECT.ANYTHING
+            when _: Operation.FENCE then return MEMORY_EFFECT.ANYTHING
+            when _: Operation.LANDING_PAD then return MEMORY_EFFECT.ANYTHING
+            else
+                return MEMORY_EFFECT.NONE
+            esac
+        si
+
+        // Of the intrinsics, only those that fill or copy memory write any.
+        _is_harmless(callee: Value) -> bool =>
+            if let global: Value.GLOBAL = callee then
+                global.name.starts_with("llvm.") /\ !global.name.starts_with("llvm.mem")
+            else
+                false
+            fi
+
+        // For each loop, the fields it reads that could be read before it.
+        _find_early_reads() is
+            for header in _dominators.order do
+                let from = _sources[header] |> filter(s => _dominators.dominates(header, s)) |> LIST()
+
+                if from.count == 0 then
+                    continue
+                fi
+
+                let entries = _sources[header] |> filter(s => !_dominators.dominates(header, s)) |> LIST()
+                let body = _loop_of(header, from)
+
+                if entries.count == 0 \/ entries |> any(e => !_can_add_to(e)) then
+                    continue
+                fi
+
+                let reads = SET[int]()
+
+                for b in body do
+                    for effect in _effects[b] do
+                        if let read: MEMORY_EFFECT.READ = effect then
+                            reads.add(read.number)
+                        fi
+                    od
+                od
+
+                for number in reads do
+                    if _is_readable_before(_fields[number], header, body, entries) then
+                        _early.add(EARLY_READ(number, header, body, entries))
+                    fi
+                od
+            od
+        si
+
+        _loop_of(header: int, from: LIST[int]) -> SET[int] is
+            let body = SET[int]()
+            let waiting = LIST[int]()
+
+            body.add(header)
+
+            for b in from do
+                if body.add(b) then
+                    waiting.add(b)
+                fi
+            od
+
+            while waiting.count > 0 do
+                let b = waiting[waiting.count - 1]
+
+                waiting.remove_at(waiting.count - 1)
+
+                for source in _sources[b] do
+                    if body.add(source) then
+                        waiting.add(source)
+                    fi
+                od
+            od
+
+            return body
+        si
+
+        _can_add_to(block: int) -> bool =>
+            case _function.blocks[block].last_instruction.operation
+            when _: Operation.BRANCH then true
+            when _: Operation.CONDITIONAL_BRANCH then true
+            when _: Operation.SWITCH then true
+            else false
+            esac
+
+        _is_readable_before(`field: FIELD, header: int, body: SET[int], entries: LIST[int]) -> bool is
+            if `field.offset < 0 then
+                return false
+            fi
+
+            if let root: Value.LOCAL = `field.root then
+                if let origin = _origins[?root.name] /\ body.contains(origin) then
+                    return false
+                fi
+
+                let end = `field.offset + `field.size
+
+                for other in _fields_of[root.name] do
+                    if _fields[other].offset + _fields[other].size >= end then
+                        for b in _blocks_using(other) do
+                            if !body.contains(b) /\ (entries |> all(e => _dominators.dominates(b, e))) then
+                                return true
+                            fi
+                        od
+                    fi
+                od
+
+                return false
+            fi
+
+            return true
+        si
+
+        _blocks_using(number: int) -> LIST[int] is
+            if let known = _fields[number].used_in then
+                return known
+            fi
+
+            for `field in _fields do
+                `field.used_in = LIST[int]()
+            od
+
+            for b in _dominators.order do
+                for effect in _effects[b] do
+                    case effect
+                    when read: MEMORY_EFFECT.READ then _fields[read.number].used_in!.add(b)
+                    when write: MEMORY_EFFECT.WRITE then
+                        if write.number >= 0 then
+                            _fields[write.number].used_in!.add(b)
+                        fi
+                    else
+                    esac
+                od
+            od
+
+            return _fields[number].used_in!
+        si
+
+        // Finds what is known where each block starts: what is known at the
+        // end of every block that leads to it.
+        _solve() is
+            let count = _function.blocks.count
+            let ends = 0..count |> map((b: int) => _new_set(true)) |> VECTOR()
+            let early = MAP[int, LIST[int]]()
+
+            _known = 0..count |> map((b: int) => _new_set(true)) |> VECTOR()
+
+            for read in _early do
+                for entry in read.entries do
+                    let numbers = early[?entry] ?? LIST[int]()
+
+                    numbers.add(read.number)
+                    early[entry] = numbers
+                od
+            od
+
+            let is_changed mut = true
+            let state = _new_set(false)
+
+            while is_changed do
+                is_changed = false
+
+                for b in _dominators.order do
+                    let start = _known[b]
+
+                    if b == _dominators.order[0] then
+                        start.clear()
+                    else
+                        for source in _sources[b] do
+                            start.keep_only(ends[source])
+                        od
+                    fi
+
+                    state.assign(start)
+
+                    for effect in _effects[b] do
+                        _apply(effect, state)
+                    od
+
+                    if let numbers = early[?b] then
+                        for number in numbers do
+                            state.add(number)
+                        od
+                    fi
+
+                    if ends[b].keep_only(state) then
+                        is_changed = true
+                    fi
+                od
+            od
+        si
+
+        _new_set(is_full: bool) -> REGISTER_SET is
+            let result = REGISTER_SET(_fields.count)
+
+            if is_full then
+                for i in 0.._fields.count do
+                    result.add(i)
+                od
+            fi
+
+            return result
+        si
+
+        _apply(effect: MEMORY_EFFECT, state: REGISTER_SET) is
+            case effect
+            when read: MEMORY_EFFECT.READ then state.add(read.number)
+            when _: MEMORY_EFFECT.ANYTHING then state.clear()
+            when write: MEMORY_EFFECT.WRITE then
+                // Another object could be the same one under another name.
+                let kept = LIST[int]()
+
+                if let others = _fields_of[?write.root] then
+                    for other in others do
+                        let `field = _fields[other]
+
+                        if
+                            state[other] /\
+                            (`field.offset >= write.offset + write.size \/ write.offset >= `field.offset + `field.size)
+                        then
+                            kept.add(other)
+                        fi
+                    od
+                fi
+
+                state.clear()
+
+                for other in kept do
+                    state.add(other)
+                od
+
+                if write.number >= 0 then
+                    state.add(write.number)
+                fi
+            else
+            esac
+        si
+
+        // Takes out early reads that no read in their loop can use, and
+        // returns whether there were any.
+        _drop_useless_reads() -> bool is
+            let useful = LIST[EARLY_READ]()
+            let state = _new_set(false)
+
+            for read in _early do
+                let is_useful mut = false
+
+                if _known[read.header][read.number] then
+                    for b in read.body do
+                        state.assign(_known[b])
+
+                        for effect in _effects[b] do
+                            if let r: MEMORY_EFFECT.READ = effect /\ r.number == read.number /\ state[r.number] then
+                                is_useful = true
+                            fi
+
+                            _apply(effect, state)
+                        od
+                    od
+                fi
+
+                if is_useful then
+                    useful.add(read)
+                fi
+            od
+
+            let is_changed = useful.count < _early.count
+
+            _early = useful
+
+            return is_changed
+        si
+
+        _rewrite() -> bool is
+            let state = _new_set(false)
+            let wanted = _new_set(false)
+            let locals = LIST[LLVM.INSTRUCTION]()
+
+            for b in _dominators.order do
+                state.assign(_known[b])
+
+                for effect in _effects[b] do
+                    if let read: MEMORY_EFFECT.READ = effect /\ state[read.number] /\ !wanted[read.number] then
+                        let local = _local_of(read.number)
+
+                        wanted.add(read.number)
+                        locals.add(
+                            LLVM.INSTRUCTION(Operation.ALLOCA(local.name, _fields[read.number].type, null, _fields[read.number].size), local))
+                    fi
+
+                    _apply(effect, state)
+                od
+            od
+
+            if locals.count == 0 then
+                return false
+            fi
+
+            let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+            let next mut = 0
+
+            for b in 0.._function.blocks.count do
+                let block = _function.blocks[b]
+                let output = LIST[LLVM.INSTRUCTION]()
+
+                if b == 0 then
+                    output.add_range(locals)
+                fi
+
+                state.assign(_known[b])
+
+                for i in 0..block.instructions.count do
+                    let instruction = block.instructions[i]
+
+                    if i == block.instructions.count - 1 then
+                        for read in _early do
+                            if read.entries.contains(b) /\ wanted[read.number] /\ !state[read.number] then
+                                let `field = _fields[read.number]
+                                let address = LLVM.Values.local(LLVM.Types.pointer, "{_prefix}a{next}")
+                                let value = LLVM.Values.local(`field.type, "{_prefix}v{next}")
+
+                                next = next + 1
+
+                                output.add(
+                                    LLVM.INSTRUCTION(
+                                        Operation.GET_ELEMENT_POINTER(
+                                            "{_prefix}a{next - 1}", LLVM.Types.i8, `field.root, [LLVM.Values.i32(`field.offset)], true),
+                                        address))
+
+                                output.add(
+                                    LLVM.INSTRUCTION(
+                                        Operation.LOAD("{_prefix}v{next - 1}", `field.type, address, 1, false, LLVM.AtomicOrdering.NOT_ATOMIC),
+                                        value))
+
+                                output.add(_write(read.number, value))
+                                state.add(read.number)
+                            fi
+                        od
+                    fi
+
+                    let effect = if _effects[b].count > i then _effects[b][i] else MEMORY_EFFECT.NONE fi
+
+                    if
+                        let read: MEMORY_EFFECT.READ = effect,
+                            load: Operation.LOAD = instruction.operation /\ state[read.number]
+                    then
+                        output.add(
+                            LLVM.INSTRUCTION(
+                                Operation.LOAD(
+                                    load.result, load.type, _local_of(read.number), _fields[read.number].size, false,
+                                    LLVM.AtomicOrdering.NOT_ATOMIC),
+                                instruction.result))
+                    else
+                        output.add(instruction)
+
+                        case effect
+                        when read: MEMORY_EFFECT.READ then
+                            if wanted[read.number] then
+                                output.add(_write(read.number, instruction.result!))
+                            fi
+                        when write: MEMORY_EFFECT.WRITE then
+                            if let store: Operation.STORE = instruction.operation /\ write.number >= 0 /\ wanted[write.number] then
+                                output.add(_write(write.number, store.value))
+                            fi
+                        else
+                        esac
+                    fi
+
+                    _apply(effect, state)
+                od
+
+                blocks.add((block.name, output))
+            od
+
+            BLOCK_LIST.replace(_function, blocks)
+
+            return true
+        si
+
+        _local_of(number: int) -> Value.LOCAL => Value.LOCAL("{_prefix}{number}", LLVM.Types.pointer)
+
+        _write(number: int, value: Value) -> LLVM.INSTRUCTION =>
+            LLVM.INSTRUCTION(
+                Operation.STORE(value, _local_of(number), _fields[number].size, false, LLVM.AtomicOrdering.NOT_ATOMIC),
+                null)
+    si
+
+    // A scalar at a fixed distance from a pointer.
+    class FIELD(root: Value, offset: int, size: int, type: LLVM.Type) is
+        reads: int public
+        accesses: int public
+
+        // The blocks that read or write it, once something has asked.
+        used_in: LIST[int]? public
+    si
+
+    // A read of a field before a loop: the loop's first block, all of its
+    // blocks, and the blocks that lead into it from outside.
+    class EARLY_READ(number: int, header: int, body: SET[int], entries: LIST[int])
+
+    // What an instruction does to memory, as far as fields are concerned.
+    union MEMORY_EFFECT is
+        // Nothing that matters.
+        NONE
+
+        // Reads a field.
+        READ(number: int)
+
+        // Writes bytes at a distance from a root, which are those of a field
+        // unless the number is -1.
+        WRITE(root: string, offset: int, size: int, number: int)
+
+        // May write any field.
+        ANYTHING
+    si
+si

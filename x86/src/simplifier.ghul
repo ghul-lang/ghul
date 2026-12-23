@@ -25,9 +25,16 @@ namespace X86 is
         // Allocas that nothing reads once what they hold is known.
         _forwarded: SET[string]
         _folder: CONSTANT_FOLDER
+        _layout: LAYOUT
 
         init(function: LLVM.FUNCTION) is
+            init(function, LAYOUT(LLVM.MODULE()))
+        si
+
+        /// - layout: how the types the function uses are laid out
+        init(function: LLVM.FUNCTION, layout: LAYOUT) is
             _function = function
+            _layout = layout
             _values = MAP[string, Value]()
             _forwarded = SET[string]()
             _folder = CONSTANT_FOLDER(function)
@@ -58,8 +65,22 @@ namespace X86 is
             fi
 
             VALUE_NUMBERING(_function).run()
+
+            // Knowing what one field holds can show that two others are
+            // the same.
+            for round in 0..MOST_ROUNDS do
+                if !FIELD_VALUES(_function, _layout, round).run() then
+                    break
+                fi
+
+                _simplify_again()
+                VALUE_NUMBERING(_function).run()
+            od
+
             UNUSED_VALUES(_function).run()
         si
+
+        MOST_ROUNDS: int static => 2
 
         _simplify_again() is
             _values.clear()
@@ -183,7 +204,7 @@ namespace X86 is
             for name in candidates.keys do
                 let candidate = candidates[name]
 
-                if let store = candidate.store /\ candidate.count == 1 /\ !candidate.is_unsuitable then
+                if let store = candidate.store /\ candidate.has_one_value /\ !candidate.is_unsuitable then
                     let is_known mut = true
 
                     for (load, block, index) in candidate.loads do
@@ -511,6 +532,15 @@ namespace X86 is
         loads: LIST[(load: Operation.LOAD, block: int, index: int)]
         is_unsuitable: bool public
 
+        // Whether the first store is where the function starts, which nothing
+        // comes back to.
+        _starts_at_entry: bool
+
+        // Whether the last store is the only one a load after it can see. A
+        // local is cleared where the function starts and given its value
+        // later, so what clears it doesn't count.
+        has_one_value: bool => count == 1 \/ (count == 2 /\ _starts_at_entry)
+
         init() is
             loads = LIST[(load: Operation.LOAD, block: int, index: int)]()
         si
@@ -518,6 +548,10 @@ namespace X86 is
         add_store(store: Operation.STORE, block: int, index: int) is
             if store.is_volatile \/ store.ordering != LLVM.AtomicOrdering.NOT_ATOMIC then
                 is_unsuitable = true
+            fi
+
+            if count == 0 then
+                _starts_at_entry = block == 0
             fi
 
             count = count + 1

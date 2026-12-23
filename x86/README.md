@@ -19,6 +19,8 @@ It is experimental, and the compiler only uses it if you pass `--x86-codegen`.
   known, folds constants and copies short tests to where they are reached from.
 - `if_converter.ghul` - `IF_CONVERTER`, which the simplifier uses to replace a
   branch around a little arithmetic with conditional moves.
+- `field_values.ghul` - `FIELD_VALUES`, which the simplifier uses to read a
+  field again only where what it holds could have changed.
 - `promotion.ghul` - `PROMOTION`, which finds the `alloca`s that can be
   registers.
 - `instruction_selector.ghul` - `INSTRUCTION_SELECTOR`, an LLVM function to
