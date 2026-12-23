@@ -200,6 +200,132 @@ namespace X86.UnitTests is
 
             are_equal(3, _count(function, o => isa LLVM.Operation.BINARY(o)))
         si
+
+        @test()
+        run__of_floating_point_arithmetic_on_constants__works_it_out_unless_it_is_not_a_number() is
+            for (left, is_folded) in [(1.0, true), (0.0, false)] do
+                let function = MODULE().add_function(FUNCTION("f", LLVM.Type.DOUBLE, []))
+                let entry = function.add_block("entry")
+
+                entry.return_value(
+                    entry.binary(LLVM.BinaryOperator.FDIV, LLVM.IntegerFlags.NONE, Values.of_double(left), Values.of_double(0.0)))
+
+                SIMPLIFIER(function).run()
+
+                are_equal(if is_folded then 0 else 1 fi, _count(function, o => isa LLVM.Operation.BINARY(o)))
+            od
+        si
+
+        // `let r mut = a; if a < 0 then r = a <operator> b fi; return r`
+        _conditional(operator: LLVM.BinaryOperator, is_starting_value_stored: bool) -> FUNCTION is
+            let function = _function([_i32("a"), _i32("b")])
+            let entry = function.add_block("entry")
+            let yes = function.add_block("yes")
+            let after = function.add_block("after")
+            let local = entry.alloca(Types.i32, 4)
+            let a = function.parameter(0)
+
+            if is_starting_value_stored then
+                entry.store(a, local, 4)
+            fi
+
+            entry.branch(entry.compare(LLVM.IntegerPredicate.SLT, a, Values.i32(0)), yes, after)
+            yes.store(yes.binary(operator, LLVM.IntegerFlags.NONE, a, function.parameter(1)), local, 4)
+            yes.branch(after)
+            after.return_value(after.load(Types.i32, local, 4))
+
+            return function
+        si
+
+        _branches(function: FUNCTION) -> int =>
+            _count(function, o => isa LLVM.Operation.CONDITIONAL_BRANCH(o))
+
+        @test()
+        run__of_a_branch_around_an_addition__chooses_instead() is
+            let function = _conditional(LLVM.BinaryOperator.ADD, true)
+
+            SIMPLIFIER(function).run()
+
+            are_equal(0, _branches(function))
+            are_equal(1, _count(function, o => isa LLVM.Operation.SELECT(o)))
+        si
+
+        @test()
+        run__of_a_branch_on_a_negation_used_again__keeps_the_negation_after_what_it_negates() is
+            let function = _function([_i32("a")])
+            let entry = function.add_block("entry")
+            let yes = function.add_block("yes")
+            let after = function.add_block("after")
+            let local = entry.alloca(Types.i32, 4)
+            let a = function.parameter(0)
+
+            entry.store(a, local, 4)
+
+            let is_negative = entry.compare(LLVM.IntegerPredicate.SLT, a, Values.i32(0))
+            let is_not = entry.binary(LLVM.BinaryOperator.XOR, LLVM.IntegerFlags.NONE, is_negative, Values.boolean(true))
+
+            entry.branch(is_not, yes, after)
+            yes.store(Values.i32(5), local, 4)
+            yes.branch(after)
+
+            let widened = after.convert(LLVM.Conversion.ZERO_EXTEND, is_not, Types.i32)
+
+            after.return_value(
+                after.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, widened, after.load(Types.i32, local, 4)))
+
+            SIMPLIFIER(function).run()
+
+            let made = Collections.SET[string]()
+
+            for block in function.blocks do
+                for instruction in block.instructions do
+                    if let binary: LLVM.Operation.BINARY = instruction.operation, left: LLVM.Value.LOCAL = binary.left then
+                        assert made.contains(left.name) else "{left.name} is used before it is worked out"
+                    fi
+
+                    if let result: LLVM.Value.LOCAL = instruction.result then
+                        made.add(result.name)
+                    fi
+                od
+            od
+
+            are_equal(0, _branches(function))
+        si
+
+        @test()
+        run__of_a_branch_around_a_division__keeps_it() is
+            let function = _conditional(LLVM.BinaryOperator.SDIV, true)
+
+            SIMPLIFIER(function).run()
+
+            are_equal(1, _branches(function))
+        si
+
+        @test()
+        run__of_a_branch_that_gives_a_local_its_first_value__keeps_it() is
+            let function = _conditional(LLVM.BinaryOperator.ADD, false)
+
+            SIMPLIFIER(function).run()
+
+            are_equal(1, _branches(function))
+        si
+
+        @test()
+        run__of_a_branch_around_a_store_elsewhere__keeps_it() is
+            let function = _function([_i32("a"), PARAMETER(Types.pointer, "p")])
+            let entry = function.add_block("entry")
+            let yes = function.add_block("yes")
+            let after = function.add_block("after")
+
+            entry.branch(entry.compare(LLVM.IntegerPredicate.SLT, function.parameter(0), Values.i32(0)), yes, after)
+            yes.store(Values.i32(1), function.parameter(1), 4)
+            yes.branch(after)
+            after.return_value(function.parameter(0))
+
+            SIMPLIFIER(function).run()
+
+            are_equal(1, _branches(function))
+        si
     si
 
     class INLINER_TESTS is

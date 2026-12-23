@@ -1,0 +1,424 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+
+    use Ghul.Pipes
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    /// Replaces a branch around a little arithmetic with conditional moves.
+    ///
+    /// `if x < 0 then x = x + n fi` becomes the addition, done either way,
+    /// and a choice of which value `x` ends up with. A branch the processor
+    /// can't predict costs far more than the arithmetic does.
+    ///
+    /// Only locals that nothing but loads and stores use can be written
+    /// either way, and only operations that can't fail are done early.
+    class IF_CONVERTER is
+        _function: LLVM.FUNCTION
+        _locals: MAP[string, LLVM.Type]
+        _definitions: MAP[string, Operation]
+        _uses: MAP[string, int]
+        _sources: MAP[string, int]
+        _blocks: MAP[string, LIST[LLVM.INSTRUCTION]]
+        _next: int
+
+        init(function: LLVM.FUNCTION) is
+            _function = function
+            _locals = MAP[string, LLVM.Type]()
+            _definitions = MAP[string, Operation]()
+            _uses = MAP[string, int]()
+            _sources = MAP[string, int]()
+            _blocks = MAP[string, LIST[LLVM.INSTRUCTION]]()
+        si
+
+        /// Converts what it can, and returns whether there was anything.
+        run() -> bool is
+            for block in _function.blocks do
+                _blocks[block.name] = LIST[LLVM.INSTRUCTION](block.instructions)
+
+                for target in block.last_instruction.targets do
+                    _sources[target] = (_sources[?target] ?? 0) + 1
+                od
+            od
+
+            _find_locals()
+
+            if _locals.count == 0 then
+                return false
+            fi
+
+            let is_changed mut = false
+
+            // The innermost of several comes last, and may leave a block that
+            // the one around it can then take in.
+            for back in 1::_function.blocks.count do
+                let name = _function.blocks[_function.blocks.count - back].name
+
+                while _convert(name) do
+                    is_changed = true
+                od
+            od
+
+            if is_changed then
+                BLOCK_LIST.replace(
+                    _function,
+                    _function.blocks |> map(b => (name = b.name, instructions = _blocks[b.name])) |> LIST())
+            fi
+
+            return is_changed
+        si
+
+        // Locals of one integer or pointer that are given a value where the
+        // function starts, and whose address goes nowhere.
+        _find_locals() is
+            let candidates = MAP[string, LLVM.Type]()
+            let unsuitable = SET[string]()
+            let started = SET[string]()
+
+            for instruction in _function.blocks[0].instructions do
+                case instruction.operation
+                when alloca: Operation.ALLOCA then
+                    if !alloca.count? /\ _is_choosable(alloca.type) then
+                        candidates[alloca.result] = alloca.type
+                    fi
+                when store: Operation.STORE then
+                    if let to: Value.LOCAL = store.pointer then
+                        started.add(to.name)
+                    fi
+                else
+                esac
+            od
+
+            for block in _function.blocks do
+                for instruction in block.instructions do
+                    let operation = instruction.operation
+                    let place: Value? mut = null
+
+                    if let result: Value.LOCAL = instruction.result then
+                        _definitions[result.name] = operation
+                    fi
+
+                    case operation
+                    when load: Operation.LOAD then
+                        if _is_ordinary(load) then
+                            place = load.pointer
+                        fi
+                    when store: Operation.STORE then
+                        if _is_ordinary(store) then
+                            place = store.pointer
+                        fi
+                    else
+                    esac
+
+                    if let local: Value.LOCAL = place, type = candidates[?local.name] then
+                        let used =
+                            case operation
+                            when load: Operation.LOAD then load.type
+                            when store: Operation.STORE then store.value.type
+                            else type
+                            esac
+
+                        if !(used =~ type) then
+                            unsuitable.add(local.name)
+                        fi
+                    fi
+
+                    for value in OPERATION_VALUES.of(operation) do
+                        if let local: Value.LOCAL = value then
+                            _uses[local.name] = (_uses[?local.name] ?? 0) + 1
+
+                            let is_place =
+                                if let p: Value.LOCAL = place then p.name =~ local.name else false fi
+
+                            if !is_place then
+                                unsuitable.add(local.name)
+                            fi
+                        fi
+                    od
+
+                    // A store of a local's own address into it.
+                    if let store: Operation.STORE = operation, stored: Value.LOCAL = store.value then
+                        unsuitable.add(stored.name)
+                    fi
+                od
+            od
+
+            for name in candidates.keys do
+                if started.contains(name) /\ !unsuitable.contains(name) then
+                    _locals[name] = candidates[name]
+                fi
+            od
+        si
+
+        _is_choosable(type: LLVM.Type) -> bool =>
+            case type
+            when integer: LLVM.Type.INTEGER then integer.width <= 64
+            when _: LLVM.Type.POINTER then true
+            else false
+            esac
+
+        _is_ordinary(load: Operation.LOAD) -> bool =>
+            !load.is_volatile /\ load.ordering == LLVM.AtomicOrdering.NOT_ATOMIC
+
+        _is_ordinary(store: Operation.STORE) -> bool =>
+            !store.is_volatile /\ store.ordering == LLVM.AtomicOrdering.NOT_ATOMIC
+
+        // Converts the branch a block ends with, if both ways soon meet.
+        _convert(name: string) -> bool is
+            let block = _blocks[name]
+
+            if
+                let branch: Operation.CONDITIONAL_BRANCH = block[block.count - 1].operation,
+                    condition: Value.LOCAL = branch.condition /\ !(branch.if_true =~ branch.if_false)
+            then
+                let if_true = _side(name, branch.if_true)
+                let if_false = _side(name, branch.if_false)
+
+                let (yes, no, meeting) =
+                    if if_true? /\ if_false? /\ if_true.target =~ if_false.target then
+                        (if_true, if_false, if_true.target)
+                    elif if_true? /\ if_true.target =~ branch.if_false then
+                        (if_true, SIDE(branch.if_false), branch.if_false)
+                    elif if_false? /\ if_false.target =~ branch.if_true then
+                        (SIDE(branch.if_true), if_false, branch.if_true)
+                    else
+                        return false
+                    fi
+
+                let changed = SET[string]()
+
+                for local in yes.stores.keys ++ no.stores.keys do
+                    changed.add(local)
+                od
+
+                if
+                    changed.count == 0 \/ changed.count > MOST_CHOICES \/
+                    yes.cost + no.cost > MOST_COST \/ _decides(meeting, changed)
+                then
+                    return false
+                fi
+
+                block.remove_at(block.count - 1)
+                block.add_range(yes.instructions)
+                block.add_range(no.instructions)
+
+                if let positive = _negated(condition) then
+                    _remove(block, condition)
+                    _choose(block, positive, no, yes, changed)
+                else
+                    _choose(block, condition, yes, no, changed)
+                fi
+
+                block.add(LLVM.INSTRUCTION(Operation.BRANCH(meeting), null))
+
+                // What was reached from both sides now is from one place.
+                _sources[meeting] = _sources[meeting] - 1
+
+                return true
+            fi
+
+            return false
+        si
+
+        // What a block that only this one leads to does before it goes on, or
+        // absent if it does more than can be done whichever way is taken.
+        _side(from: string, name: string) -> SIDE? is
+            if _sources[name] != 1 \/ name =~ from then
+                return null
+            fi
+
+            let block = _blocks[name]
+
+            if let branch: Operation.BRANCH = block[block.count - 1].operation then
+                let side = SIDE(branch.target)
+
+                for i in 0..block.count - 1 do
+                    let instruction = block[i]
+
+                    case instruction.operation
+                    when store: Operation.STORE then
+                        if
+                            let to: Value.LOCAL = store.pointer /\
+                                _locals.contains_key(to.name) /\ _is_ordinary(store)
+                        then
+                            side.stores[to.name] = store.value
+                        else
+                            return null
+                        fi
+                    when load: Operation.LOAD then
+                        // The stores are put off, so one must not come first.
+                        if
+                            let from: Value.LOCAL = load.pointer /\
+                                _locals.contains_key(from.name) /\ !side.stores.contains_key(from.name)
+                        then
+                            side.instructions.add(instruction)
+                        else
+                            return null
+                        fi
+                    when binary: Operation.BINARY then
+                        if !_is_cheap(binary) then
+                            return null
+                        fi
+
+                        side.instructions.add(instruction)
+                        side.cost = side.cost + 1
+                    when _: Operation.INTEGER_COMPARE then
+                        side.instructions.add(instruction)
+                        side.cost = side.cost + 1
+                    when convert: Operation.CONVERT then
+                        if !_is_choosable(convert.value.type) \/ !_is_choosable(convert.to) then
+                            return null
+                        fi
+
+                        side.instructions.add(instruction)
+                        side.cost = side.cost + 1
+                    when select: Operation.SELECT then
+                        side.instructions.add(instruction)
+                        side.cost = side.cost + 1
+                    else
+                        return null
+                    esac
+                od
+
+                return side
+            fi
+
+            return null
+        si
+
+        // Whether an operator takes a cycle or so and can't fail.
+        _is_cheap(binary: Operation.BINARY) -> bool =>
+            _is_choosable(binary.left.type) /\
+            case binary.operator
+            when
+                LLVM.BinaryOperator.ADD, LLVM.BinaryOperator.SUB, LLVM.BinaryOperator.AND,
+                LLVM.BinaryOperator.OR, LLVM.BinaryOperator.XOR, LLVM.BinaryOperator.SHL,
+                LLVM.BinaryOperator.LSHR, LLVM.BinaryOperator.ASHR
+            then true
+            else false
+            esac
+
+        // Whether a block branches on one of the locals. What each side
+        // stored in it then tells which way to go, so it is better left for
+        // `BRANCH_DUPLICATOR`.
+        _decides(name: string, changed: SET[string]) -> bool is
+            let block = _blocks[name]
+
+            if block.count > BRANCH_DUPLICATOR.MOST_INSTRUCTIONS \/ !isa Operation.CONDITIONAL_BRANCH(block[block.count - 1].operation) then
+                return false
+            fi
+
+            return
+                block |> any(i =>
+                    if let load: Operation.LOAD = i.operation, from: Value.LOCAL = load.pointer then
+                        changed.contains(from.name) /\ load.type =~ LLVM.Types.i1
+                    else
+                        false
+                    fi)
+        si
+
+        _choose(block: LIST[LLVM.INSTRUCTION], condition: Value.LOCAL, yes: SIDE, no: SIDE, changed: SET[string]) is
+            let names = changed |> LIST()
+            let old = MAP[string, Value]()
+
+            for name in names do
+                if !yes.stores.contains_key(name) \/ !no.stores.contains_key(name) then
+                    let type = _locals[name]
+                    let value = _new_value(type)
+
+                    block.add(LLVM.INSTRUCTION(Operation.LOAD(value.name, type, LLVM.Values.local(LLVM.Types.pointer, name), 1, false, LLVM.AtomicOrdering.NOT_ATOMIC), value))
+                    old[name] = value
+                fi
+            od
+
+            _move_test(block, condition)
+
+            for name in names do
+                let type = _locals[name]
+                let value = _new_value(type)
+
+                block.add(
+                    LLVM.INSTRUCTION(
+                        Operation.SELECT(value.name, condition, yes.stores[?name] ?? old[name], no.stores[?name] ?? old[name]),
+                        value))
+
+                block.add(
+                    LLVM.INSTRUCTION(
+                        Operation.STORE(value, LLVM.Values.local(LLVM.Types.pointer, name), 1, false, LLVM.AtomicOrdering.NOT_ATOMIC),
+                        null))
+            od
+        si
+
+        // The bool a condition negates, or absent if it doesn't or something
+        // besides the branch uses it.
+        _negated(condition: Value.LOCAL) -> Value.LOCAL? =>
+            if
+                let negation: Operation.BINARY = _definitions[?condition.name],
+                    ones: Value.INTEGER = negation.right,
+                    positive: Value.LOCAL = negation.left /\
+                (_uses[?condition.name] ?? 0) == 1 /\
+                negation.operator == LLVM.BinaryOperator.XOR /\
+                ones.type =~ LLVM.Types.i1 /\
+                ones.value != bigint.zero
+            then
+                positive
+            else
+                null
+            fi
+
+        // Puts the comparison that was only for the branch next to the choice
+        // it is now for, so that one can use the other's flags.
+        _move_test(block: LIST[LLVM.INSTRUCTION], condition: Value.LOCAL) is
+            if (_uses[?condition.name] ?? 0) != 1 then
+                return
+            fi
+
+            if let _: Operation.INTEGER_COMPARE = _definitions[?condition.name], test = _remove(block, condition) then
+                block.add(test)
+            fi
+        si
+
+        // Takes the instruction that works out a value from a block, or gives
+        // nothing if it is in another.
+        _remove(block: LIST[LLVM.INSTRUCTION], value: Value.LOCAL) -> LLVM.INSTRUCTION? is
+            for i in 0..block.count do
+                if let result: Value.LOCAL = block[i].result /\ result.name =~ value.name then
+                    let removed = block[i]
+
+                    block.remove_at(i)
+
+                    return removed
+                fi
+            od
+
+            return null
+        si
+
+        _new_value(type: LLVM.Type) -> Value.LOCAL is
+            _next = _next + 1
+
+            return Value.LOCAL("c{_function.blocks.count}.{_next}", type)
+        si
+
+        MOST_CHOICES: int static => 2
+        MOST_COST: int static => 3
+    si
+
+    // What one way from a branch does: the operations, how many of them take
+    // any time, and what each local is left holding.
+    class SIDE is
+        target: string
+        instructions: LIST[LLVM.INSTRUCTION]
+        stores: MAP[string, Value]
+        cost: int public
+
+        init(target: string) is
+            self.target = target
+            instructions = LIST[LLVM.INSTRUCTION]()
+            stores = MAP[string, Value]()
+        si
+    si
+si
