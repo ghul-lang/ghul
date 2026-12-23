@@ -69,6 +69,7 @@ With `--llvm-collector ghul`, a native program uses a garbage collector that is 
 
 - The program runs on one thread. Starting a thread throws `Ghul.NotSupportedException`. If foreign code calls the program from a second thread, the program reports the error and ends.
 - You can only use it to build a statically linked executable. The compiler reports an error if you combine it with `--library`, `--object`, `--cells`, `--session`, `--cell-link`, `--llvm-link-mode dynamic`, `--x86-codegen` or `--llvm-parallel-gc`.
+- Some functions can't be built with it. `ghul-llvm` stops the build and names the function, with a message such as `parse chooses between parts of references, which the collector written in ghūl cannot follow`, or `puts a reference together from parts` in place of `chooses between parts of references`. This can happen in a function that uses values of a union such as `Result`. Changing how that function is written can help. Otherwise, build with the default collector.
 - An object that the program refers to only through a `word` in another object or in a global isn't kept. Keep a reference to the object as well.
 - `Ghul.GC.collect_when_idle()` doesn't collect anything, and returns `true`.
 
