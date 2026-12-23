@@ -218,7 +218,7 @@ as well, by `ci-native`. It also builds every program for .NET, and the
 `conformance/` grid, except for a test with a `fail.expected` whose `build_targets`
 don't name `dotnet`. A second nightly workflow (`nightly-wasm.yml`) builds every
 test for wasm that doesn't leave it out, by `host-wasm-all`, with the latest
-released compiler. Both are skipped when nothing they use has changed since the
+released compiler, and runs `collector-tests/`. Both are skipped when nothing they use has changed since the
 last run, if that one passed. The compiler's own x86-64 code generator is tested
 once a week, by `weekly-x86.yml`.
 
