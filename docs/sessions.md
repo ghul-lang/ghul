@@ -53,7 +53,7 @@ Unions and their variants are the exception. A type can't inherit from a union, 
 
 The cells are compiled against the cells before them only for these closed-hierarchy decisions. A name that any cell declares is visible to every other cell, as under `--cells`.
 
-`--cell-link <n>` builds one cell of a session whose cells are separate objects. Each cell is compiled on its own, and loaded into one running process after the cells before it. This is for the llvm target, with `ghul-llvm --emit=cell` and its cell host.
+`--cell-link <n>` builds one cell of a session whose cells are separate objects. Each cell is compiled on its own, and loaded into one running process after the cells before it. This is for the native target, with `ghul-llvm --emit=cell` and its cell host.
 
 - The `n` cells named before the last cell are the cells already loaded. The compiler reads their sources to learn what they define, and doesn't emit any of their code. It names their functions, variables, classes and descriptors as externals, which the loader resolves when it loads this cell.
 - A later cell can call a function whose signature an earlier cell inferred. The function keeps the signature that the earlier cell inferred from its own code, and a call in a later cell doesn't change it.
@@ -109,6 +109,6 @@ A name is never removed or given another meaning. A later compiler only adds nam
 | `json-diagnostics` | the compiler takes `--json-diagnostics`, and writes its diagnostics as JSON records |
 | `cell-value` | the compiler takes `--cell-value <name>` (see 'keeping each cell's value') |
 | `session-step` | the compiler takes `--session-step <n>` with `--submission` |
-| `fork-server` | the compiler takes `--fork-server`, and serves a session's cells from one process; only a compiler built for llvm lists it |
-| `counted-value` | a feature: with `--session-features counted-value`, an llvm cell's entry writes its value with its length, as described under `--cell-link` |
+| `fork-server` | the compiler takes `--fork-server`, and serves a session's cells from one process; only a compiler built for the native target lists it |
+| `counted-value` | a feature: with `--session-features counted-value`, a native cell's entry writes its value with its length, as described under `--cell-link` |
 | `check-ending` | the compiler takes `--check-ending <file>`, which prints what `--check-complete` prints, then, after a space, the kind of statement the source ends on: `expression`, `loop`, `let`, `assignment`, `function`, `definition` or `statement`. It prints the kind only when the source is complete and has a statement |
