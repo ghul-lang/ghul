@@ -111,6 +111,11 @@ finish() {
 }
 trap finish EXIT
 
+# Without these a killed gate would report the status of the last command that
+# finished, usually PASS.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
 # A step's function runs as part of an || list, where set -e is off, so
 # each command in one that can fail returns its status itself.
 step() {
