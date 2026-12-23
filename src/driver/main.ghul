@@ -105,7 +105,34 @@ namespace Driver is
 
             add_arguments(full_arguments, arguments)
 
-            let instance = MAIN(LIST[string](full_arguments))
+            run(full_arguments)
+        si
+
+        // Does what `arguments` ask for. A build that left out a library body
+        // it turned out to need is made again with every one: from the start,
+        // so its output and its diagnostics are those of a build that left
+        // none out.
+        run(arguments: LIST[string]) static is
+            let missed mut = ""
+
+            try
+                let instance = MAIN(arguments, null)
+
+                return
+            catch e: LIBRARY_BODY_MISSED
+                missed = e.message
+            yrt
+
+            run_again(arguments, missed)
+        si
+
+        // Makes the build `arguments` ask for with every library body.
+        //
+        // - missed: what the build before it needed and had left out
+        run_again(arguments: LIST[string], missed: string) static is
+            Compiler.BUILD_STATE.reset()
+
+            let instance = MAIN(arguments, missed)
         si
 
         // Builds one after another in this process, so each pays for its own
@@ -138,7 +165,7 @@ namespace Driver is
 
                     add_arguments(full_arguments, ["@{line}"])
 
-                    let instance = MAIN(full_arguments)
+                    run(full_arguments)
                 catch e: BUILD_ENDED
                     status = e.status
                 catch e: Exception
@@ -191,8 +218,11 @@ namespace Driver is
         // This constructor is the whole program: it sets its state up
         // inside the try, and the only paths that leave without doing
         // so report the failure and exit the process.
+        //
+        // - missed: what an earlier try at this build needed and had left
+        //   out, where there was one: this one leaves nothing out
         @suppress("field-definite-assignment")
-        init(arguments: LIST[string]) is
+        init(arguments: LIST[string], missed: string?) is
             let result mut = 1
 
             try
@@ -233,6 +263,16 @@ namespace Driver is
                 module_version = "0:0:0:0"
 
                 parse_flags(arguments)
+
+                if missed? then
+                    flags.want_reached_library_bodies = false
+
+                    // A warning, so that a test whose build needed this fails.
+                    container.logger.warn(
+                        Source.LOCATION.internal,
+                        "unreached-body-needed",
+                        "compiled every library function: '--reached-library-bodies' left out {missed}")
+                fi
 
                 if flags.is_missing_wasm_loader then
                     throw INPUT_EXCEPTION("a wasm executable needs --wasm-loader: the loader ships with the core library, as ghul-core/host/loader.mjs")
@@ -379,6 +419,8 @@ namespace Driver is
                     compiler.build()
                 fi
 
+                check_nothing_missed()
+
                 result = finish_build()
 
                 if want_annotate_inferred /\ result == 0 then
@@ -386,12 +428,16 @@ namespace Driver is
                 fi
             catch e: BUILD_ENDED
                 throw e
+            catch e: LIBRARY_BODY_MISSED
+                throw e
             catch e: INPUT_EXCEPTION
                 Std.error.write_line("error: {e.message}")
                 Std.error.flush()
 
                 result = 1
             catch e: Exception
+                check_nothing_missed()
+
                 Std.error.write(e)
                 Std.error.write("\n")
                 Std.error.flush()
@@ -400,6 +446,14 @@ namespace Driver is
             yrt
 
             end_build(result)
+        si
+
+        // Ends this try at the build where it needs a library body it left
+        // out: whatever it goes on to report could be wrong.
+        check_nothing_missed() is
+            if let missed = Semantic.BODY_USES.missed then
+                throw LIBRARY_BODY_MISSED(missed)
+            fi
         si
 
         // Writes the line that says how the build ended, and exits with
@@ -780,6 +834,8 @@ namespace Driver is
                     flags.union_variance = true
                 elif s =~ "--reached-library-bodies" then
                     flags.want_reached_library_bodies = true
+                elif s =~ "--miss-library-function" then
+                    flags.missed_library_functions.add(next_flag_value(args_iterator, s))
                 elif s =~ "--show-analysis-stats" then
                     flags.want_analysis_stats = true
                 elif s =~ "--no-analysis-heap-watchdog" then

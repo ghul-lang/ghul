@@ -91,6 +91,18 @@ integration tests for llvm and wasm through fork servers. When the server
 ends it writes a line starting U+0001 and `fork-server` that counts the builds
 served from the snapshot and those compiled cold.
 
+## Leaving out library bodies
+
+`--reached-library-bodies` compiles only the library functions a program
+reaches. If the backend then needs one that was left out, `Semantic.BODY_USES`
+records it, and the driver throws `LIBRARY_BODY_MISSED`, resets
+`Compiler.BUILD_STATE` and makes the build again without the flag. The output
+and the errors are then those of an ordinary build. The second build also gives
+the warning `unreached-body-needed`, so a test that doesn't expect it fails.
+
+`--miss-library-function <qualified name>` leaves a function out even where the
+program reaches it. It is for testing the second build.
+
 ## Stripping annotations
 
 `--strip-annotations <selection> <files>` parses each file and prints it through
