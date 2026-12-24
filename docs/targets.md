@@ -70,14 +70,14 @@ A type object's name, as `typeof` and `get_type` give it, differs by target. On 
 
 With `--llvm-collector ghul`, a native program uses a garbage collector that is part of the core library and is compiled with the program. It is experimental, and has these limits:
 
-- The program runs on one thread. Starting a thread throws `Ghul.NotSupportedException`. If foreign code calls the program from a second thread, the program reports the error and ends.
+- With a `ghul-runtime` older than 64.4.0, the program runs on one thread. Starting a thread throws `Ghul.NotSupportedException`. If foreign code calls the program from a second thread, the program reports the error and ends. From `ghul-runtime` 64.4.0, the program can use threads, and needs `ghul-llvm` 1.27.0 or later. The collector stops every thread that is running the program's code while it collects, and it collects on one thread.
 - You can only use it to build a statically linked executable. The compiler reports an error if you combine it with `--library`, `--object`, `--cells`, `--session`, `--cell-link`, `--llvm-link-mode dynamic`, `--x86-allow-llvm`, `--x86-alternate`, `--x86-functions` or `--llvm-parallel-gc`. You can combine it with `--x86-codegen`, `--x86-no-llvm` or `--x86-object` if your `ghul-runtime` is 64.1.0 or later.
 - With a `ghul-runtime` older than 64.1.0, you can't build some functions with it. `ghul-llvm` stops the build and names the function, with a message such as `parse chooses between parts of references, which the collector written in ghūl cannot follow`, or `puts a reference together from parts` in place of `chooses between parts of references`. This can happen in a function that uses values of a union such as `Result`. Changing how that function is written can help. Otherwise, build with the default collector.
 - The collector doesn't keep an object that the program refers to only through a `word` in another object or in a global. Keep a reference to the object as well.
 - From `ghul-runtime` 64.1.0, the collector scans the stack for references, and needs `ghul-llvm` 1.26.0 or later. In rare cases, LLVM can rewrite a loop over an array so that, while the loop runs, the function holds only an address that points before the start of the array. If the loop also allocates, and nothing else refers to the array, the collector can free the array while the loop still reads it. The default collector has the same limit.
 - `Ghul.GC.collect_when_idle()` doesn't collect anything, and returns `true`.
 
-The collector runs an object's finalizer during a later allocation, on the program's own thread. When the program ends, it writes out the text that is still waiting in an open writer, as it does with the default collector.
+The collector runs an object's finalizer during a later allocation, on the thread that makes that allocation. When the program ends, it writes out the text that is still waiting in an open writer, as it does with the default collector.
 
 To test a program, set `COLLECT_EVERY` in its environment. With `COLLECT_EVERY=100`, the program collects at every hundredth allocation, and overwrites the memory of each object it frees. The program then fails soon after it uses an object that was freed too early.
 
