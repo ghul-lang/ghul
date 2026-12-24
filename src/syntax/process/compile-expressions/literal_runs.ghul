@@ -1,7 +1,7 @@
 namespace Syntax.Process is
     use Function = Semantic.Symbols.Function
     use Symbol = Semantic.Symbols.Symbol
-    use LOCATION = Source.LOCATION
+    use Ghul.Pipes
 
     // Follows each function literal and lazy comprehension of the body being
     // walked to the last point it can run at, and starts its walk without
@@ -9,7 +9,6 @@ namespace Syntax.Process is
     class LITERAL_RUNS is
         _flow: NARROWING_FLOW
         _held_functions: HELD_FUNCTIONS
-        _innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup
 
         // The literals each expression's value can still run.
         _held: Collections.MAP[Trees.Node, Collections.LIST[LITERAL_RUN]]
@@ -19,7 +18,6 @@ namespace Syntax.Process is
 
         init(flow: NARROWING_FLOW, innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup) is
             _flow = flow
-            _innate_symbol_lookup = innate_symbol_lookup
             _held_functions = HELD_FUNCTIONS(innate_symbol_lookup)
             _held = Collections.MAP[Trees.Node, Collections.LIST[LITERAL_RUN]]()
         si
@@ -194,26 +192,31 @@ namespace Syntax.Process is
             fi
         si
 
-        // A loop over `source` has finished. A pipe that only the loop could
-        // reach isn't read again.
+        // A loop over `source` has finished, and nothing else could reach
+        // what it read. Reading it runs the bodies of the functions that
+        // made it, which are known not to keep what they were given only
+        // where each is a generator or the library's own. An iterator
+        // written by hand could keep it.
         note_iterated(source: Trees.Expressions.Expression) is
-            if let runs = _runs_held_by(source), type = source.value?.type /\ _is_pipe(type) then
+            if let runs = _runs_held_by(source) then
                 for run in runs do
-                    _finish(run)
+                    if run.steps |> all(step => _is_read_by_its_own_body(step.callee)) then
+                        _finish(run)
+                    fi
                 od
             fi
         si
 
+        _is_read_by_its_own_body(callee: Function) -> bool static =>
+            !callee.is_constructor /\
+            (
+                callee.is_reflected \/
+                STORE_FREE_FIXPOINT.is_library_member(callee) \/
+                Semantic.Symbols.state_machine_for(callee)?
+            )
+
         _finish(run: LITERAL_RUN) is
             run.effects = _flow.effects_since(run.start)
-        si
-
-        _is_pipe(type: Semantic.Types.Type) -> bool is
-            if let named: Semantic.Types.NAMED = type, pipe: Semantic.Types.NAMED = _innate_symbol_lookup.get_unspecialized_pipe_type() then
-                return named.symbol.root_unspecialized_symbol == pipe.symbol.root_unspecialized_symbol
-            fi
-
-            return false
         si
     si
 si
