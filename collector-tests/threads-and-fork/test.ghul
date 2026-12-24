@@ -1,0 +1,102 @@
+// A program that forks while other threads allocate. The child has only the
+// thread that forked, and allocates, collects and starts a thread of its own.
+use default
+use Concurrency
+use Ghul.Interop
+
+@extern("", "fork")
+fork() -> int
+
+@extern("", "waitpid")
+waitpid(process: int, status: word, options: int) -> int
+
+@extern("", "_exit")
+exit_now(status: int)
+
+@extern("", "$ghul_before_fork")
+before_fork()
+
+@extern("", "$ghul_after_fork_in_parent")
+after_fork_in_parent()
+
+@extern("", "$ghul_after_fork_in_child")
+after_fork_in_child()
+
+class Node(value: int public, next: Node? public);
+
+total(length: int) -> int is
+    let head: Node? mut = null
+
+    for i in 0..length do
+        head = Node(i, head)
+    od
+
+    let result mut = 0
+    let at mut = head
+
+    while let node = at do
+        result = result + node.value
+        at = node.next
+    od
+
+    return result
+si
+
+in_child(kept: string[]) -> int is
+    let thread = start(() => total(500))
+
+    for i in 0..3 do
+        Ghul.GC.get_total_memory(true)
+
+        if total(500) != 124750 then
+            return 1
+        fi
+    od
+
+    if thread.join() != 124750 then
+        return 2
+    fi
+
+    return if kept[7] =~ "kept 7" then 0 else 3 fi
+si
+
+let kept = 0..20 |> map(i => "kept {i}") |> ARRAY()
+let done = AtomicBool(false)
+
+let busy = [
+    start(() is
+        while !done.load() do
+            total(200)
+        od
+    si)
+    for i in 0..3
+]
+
+let failed mut = 0
+
+for i in 0..10 do
+    before_fork()
+
+    let child = fork()
+
+    if child == 0 then
+        after_fork_in_child()
+        exit_now(in_child(kept))
+    fi
+
+    after_fork_in_parent()
+
+    let status = [0] |> ARRAY()
+
+    if child < 0 \/ waitpid(child, elements(status), 0) != child \/ status[0] != 0 then
+        failed = failed + 1
+    fi
+od
+
+done.store(true)
+
+for thread in busy do
+    thread.join()
+od
+
+write_line("failed {failed}")

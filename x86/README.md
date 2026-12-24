@@ -84,7 +84,9 @@ search.
 A pointer live across a call is on the stack or in a register the callee
 keeps, and both collectors scan the stack. A function that calls
 `$ghul_stack_low`, as the core library's collector does, saves every register
-a call preserves, so those are on the stack too. Every function keeps a
+a call preserves, so those are on the stack too. A call to `$ghul_thread_cells`, which gives that
+collector its memory for the running thread, is compiled as a load of the
+runtime's thread-local variable. Every function keeps a
 frame pointer and saves registers straight after setting it, so one fixed
 description per function is enough for an exception to unwind through it.
 

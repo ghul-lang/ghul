@@ -20,5 +20,4 @@ With `COLLECT_EVERY=1` a program collects at every allocation and overwrites
 what it frees, so a reference the collector missed shows as wrong output or a
 crash.
 
-`starts-a-thread` expects what this collector does. The others print the same
-with the default collector.
+They print the same with the default collector.
