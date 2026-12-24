@@ -1,0 +1,219 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+    use Symbol = Semantic.Symbols.Symbol
+    use LOCATION = Source.LOCATION
+
+    // Follows each function literal and lazy comprehension of the body being
+    // walked to the last point it can run at, and starts its walk without
+    // the facts that don't hold until then. See LITERAL_RUN.
+    class LITERAL_RUNS is
+        _flow: NARROWING_FLOW
+        _held_functions: HELD_FUNCTIONS
+        _innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup
+
+        // The literals each expression's value can still run.
+        _held: Collections.MAP[Trees.Node, Collections.LIST[LITERAL_RUN]]
+
+        // The walk of a body that `_held` is about.
+        _walk: int
+
+        init(flow: NARROWING_FLOW, innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup) is
+            _flow = flow
+            _innate_symbol_lookup = innate_symbol_lookup
+            _held_functions = HELD_FUNCTIONS(innate_symbol_lookup)
+            _held = Collections.MAP[Trees.Node, Collections.LIST[LITERAL_RUN]]()
+        si
+
+        // Start the run of `literal`, which is about to be walked, where it
+        // mentions something there is a fact about.
+        //
+        // - returns: the run, or null
+        enter(literal: Trees.Node, previous: LITERAL_RUN?) -> LITERAL_RUN? is
+            if _walk != _flow.walk then
+                _walk = _flow.walk
+                _held.clear()
+            fi
+
+            _held.remove(literal)
+
+            let env = _flow.current_env
+
+            if env.is_bottom then
+                return null
+            fi
+
+            let variables = Collections.LIST[Symbol]()
+
+            for v in env.heap_fact_variables do
+                variables.add(v)
+            od
+
+            for v in env.variables do
+                if RELIANCES.is_reassignable_local(v) then
+                    variables.add(v)
+                fi
+            od
+
+            for v in env.non_null_variables do
+                if RELIANCES.is_reassignable_local(v) /\ !env.narrowed_type_of(v)? then
+                    variables.add(v)
+                fi
+            od
+
+            let paths = Collections.LIST[ACCESS_PATH](env.heap_fact_paths)
+
+            if variables.count == 0 /\ paths.count == 0 then
+                return null
+            fi
+
+            let mentioned = NAME_MENTION_SCANNER().names_in(literal)
+            let run: LITERAL_RUN? mut = null
+
+            for v in variables do
+                if mentioned.contains(v.name) then
+                    let current = run ?? _flow.start_literal_run(literal.location)
+
+                    run = current
+
+                    if env.narrowed_type_of(v)? then
+                        _judge(current, previous, v, null, false)
+                    fi
+
+                    if env.is_non_null(v) then
+                        _judge(current, previous, v, null, true)
+                    fi
+                fi
+            od
+
+            for path in paths do
+                if _mentions(mentioned, path) then
+                    let current = run ?? _flow.start_literal_run(literal.location)
+
+                    run = current
+
+                    _judge(current, previous, null, path, !env.narrowed_type_of_path(path)?)
+                fi
+            od
+
+            if let started = run then
+                let runs = Collections.LIST[LITERAL_RUN]()
+
+                runs.add(started)
+                _held[literal] = runs
+            fi
+
+            return run
+        si
+
+        _mentions(mentioned: Collections.SET[string], path: ACCESS_PATH) -> bool static is
+            for member in path.members do
+                if !mentioned.contains(member.name) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        // Decide by what the last walk found whether the fact holds, and
+        // record the decision for the next solve to check against what this
+        // walk finds.
+        _judge(run: LITERAL_RUN, previous: LITERAL_RUN?, target: Symbol?, path: ACCESS_PATH?, is_presence: bool) is
+            let holds =
+                !KILL_LEDGER.can_kill_in_walk \/
+                !previous? \/
+                RELIANCES.run_discharged(previous, target, path, is_presence)
+
+            let kill = KILL(run.location.file_name, CROSSING(run.location, null), target, path, is_presence, !holds)
+
+            kill.run = run
+
+            if !holds then
+                kill.narrowed_type = _flow.end_fact(target, path, is_presence)
+            fi
+
+            KILL_LEDGER.record(kill)
+        si
+
+        // `value` is what `call` compiled to, and its arguments have been
+        // walked. What they hold, the call was given: either its result can
+        // hold that too, or it's used up.
+        note_call(call: Trees.Expressions.CALL, value: IR.Values.Value?, callee: Function?) is
+            if _held.count == 0 then
+                return
+            fi
+
+            _held.remove(call)
+
+            if !value? \/ !callee? then
+                return
+            fi
+
+            let result_holds = _held_functions.can_result_hold(value, callee)
+
+            if let member: Trees.Expressions.MEMBER = call.function, runs = _runs_held_by(member.left) then
+                _note_given(call, callee, runs, result_holds)
+            fi
+
+            let arguments = call.arguments.expressions
+
+            for i in 0..arguments.count do
+                if let runs = _runs_held_by(arguments[i]) /\ !_held_functions.is_given_as_is(callee, i) then
+                    _note_given(call, callee, runs, result_holds)
+                fi
+            od
+        si
+
+        _runs_held_by(expression: Trees.Expressions.Expression) -> Collections.LIST[LITERAL_RUN]? is
+            let runs: Collections.LIST[LITERAL_RUN] mut
+
+            if _held.try_get_value(expression, runs ref) then
+                return runs
+            fi
+
+            return null
+        si
+
+        _note_given(call: Trees.Expressions.CALL, callee: Function, runs: Collections.LIST[LITERAL_RUN], result_holds: bool) is
+            for run in runs do
+                run.add_step(call, callee)
+
+                if !result_holds then
+                    _finish(run)
+                fi
+            od
+
+            if result_holds then
+                let held = _runs_held_by(call) ?? Collections.LIST[LITERAL_RUN]()
+
+                for run in runs do
+                    held.add(run)
+                od
+
+                _held[call] = held
+            fi
+        si
+
+        // A loop over `source` has finished. A pipe that only the loop could
+        // reach isn't read again.
+        note_iterated(source: Trees.Expressions.Expression) is
+            if let runs = _runs_held_by(source), type = source.value?.type /\ _is_pipe(type) then
+                for run in runs do
+                    _finish(run)
+                od
+            fi
+        si
+
+        _finish(run: LITERAL_RUN) is
+            run.effects = _flow.effects_since(run.start)
+        si
+
+        _is_pipe(type: Semantic.Types.Type) -> bool is
+            if let named: Semantic.Types.NAMED = type, pipe: Semantic.Types.NAMED = _innate_symbol_lookup.get_unspecialized_pipe_type() then
+                return named.symbol.root_unspecialized_symbol == pipe.symbol.root_unspecialized_symbol
+            fi
+
+            return false
+        si
+    si
+si

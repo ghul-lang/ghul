@@ -211,9 +211,16 @@ namespace Syntax.Process is
                     return true
                 fi
 
-                if isa IR.Values.Load.LOCAL_ARGUMENT(call.from) then
-                    if _current_record? then
-                        _current_record.invokes_function_param = true
+                if let owner = FUNCTION_VALUES.parameter_owner_of(call.from) then
+                    _note_parameter_use(owner)
+
+                    if _is_current(owner) then
+                        if let record = _current_record then
+                            record.invokes_function_param = true
+                        fi
+                    else
+                        // the enclosing function's callers say what runs
+                        _disqualify_captured_store()
                     fi
 
                     return true
@@ -249,16 +256,24 @@ namespace Syntax.Process is
             fi
 
             let from_file = if let current = _current_function then current.location.file_name else "" fi
+            let callee_root = cast Function?(callee.root_specialized_from)
 
             for argument in arguments do
                 let fn = function_value_of(argument)
 
                 if fn? then
                     EFFECT_FACTS.note_passed_function(callee, fn, from_file)
+
+                    if let record = _current_record, target = callee_root, value = cast Function?(fn.root_specialized_from) then
+                        record.passes.add((callee = target, value = value))
+                    fi
+
                     continue
                 fi
 
-                if isa IR.Values.Load.LOCAL_ARGUMENT(argument) then
+                let parameter_owner = FUNCTION_VALUES.parameter_owner_of(argument)
+
+                if parameter_owner? /\ _is_current(parameter_owner) then
                     let argument_type = argument.type
 
                     if argument_type? /\ argument_type.is_function /\ !argument_type.is_pure_function then
@@ -278,9 +293,25 @@ namespace Syntax.Process is
 
                 if argument_type? /\ argument_type.is_function /\ !argument_type.is_pure_function then
                     EFFECT_FACTS.note_passed_opaque(callee, from_file)
+
+                    if parameter_owner? then
+                        _note_parameter_use(parameter_owner)
+                    elif let record = _current_record, target = callee_root then
+                        record.passes_opaque_to.add(target)
+                    fi
+
                     NARROWING_STUDY.note_opaque_shape("{argument.get_type().name} -> {callee.name}")
                 fi
             od
+        si
+
+        _is_current(function: Function) -> bool =>
+            _current_function? /\ _current_function.root_specialized_from == function
+
+        _note_parameter_use(owner: Function) is
+            if let record = _current_record then
+                record.uses_params_of.add(owner)
+            fi
         si
 
         // `_disqualify` with the reason recorded for the study, so the

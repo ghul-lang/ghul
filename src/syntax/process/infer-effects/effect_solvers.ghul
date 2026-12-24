@@ -1,4 +1,6 @@
 namespace Syntax.Process is
+    use Ghul.Pipes
+
     use Function = Semantic.Symbols.Function
     use Symbol = Semantic.Symbols.Symbol
     use Semantic.Symbols.STORE_FREE_IMPORTS
@@ -8,6 +10,11 @@ namespace Syntax.Process is
     // consumes: member-granular may-write and may-write-null sets, the
     // store-free set, and member read closures. Nothing here writes a
     // store-free bit; the solved sets are installed into EFFECTS.
+    //
+    // A function's row holds what it does itself, whatever functions it is
+    // given: where it can call one, its row holds the function itself, as a
+    // marker for whatever its callers give it. A caller's row takes in the
+    // functions that caller passes instead of the marker.
     // One solve's rows, keyed on the functions, kept so the next solve
     // can start from them: a row whose inputs did not change, directly
     // or through anything it absorbs, is the same row.
@@ -33,11 +40,12 @@ namespace Syntax.Process is
         _previous: EFFECT_SOLUTION?
         _affected: Collections.SET[Function]?
 
-        // Functions that invoke a function-typed parameter, directly
-        // or by forwarding one to something that does. Their write
-        // sets absorb the write sets of every function value passed
-        // to them at any recorded call site.
+        // Functions that can call a function they are given: directly, by
+        // passing it on to something that does, from a function literal
+        // in them that captured it, or because an override does.
         _param_invokers: Collections.SET[Function]?
+        _forwarding_invokers: Collections.SET[Function]?
+        _markers: Collections.MAP[Function, Collections.SET[Function]]?
 
         _dependants: EFFECT_DEPENDANTS?
 
@@ -50,7 +58,7 @@ namespace Syntax.Process is
                 return _dependants
             fi
 
-            let result = EFFECT_DEPENDANTS(_facts, param_invokers)
+            let result = EFFECT_DEPENDANTS(_facts, self)
 
             _dependants = result
 
@@ -78,7 +86,7 @@ namespace Syntax.Process is
                 let target = frontier[i]
                 i = i + 1
 
-                for functions in [dependants.dependants_of(target), dependants.dependants_through_unwalked(target)] do
+                for functions in [dependants.dependants_of(target), dependants.dependants_through_unwalked(target), dependants.given_to(target)] do
                     if !functions? then
                         continue
                     fi
@@ -125,17 +133,17 @@ namespace Syntax.Process is
             return _facts.keys
         si
 
-        param_invokers: Collections.SET[Function] is
-            if _param_invokers? then
-                return _param_invokers
+        // Functions that call a function-typed parameter of theirs, or
+        // pass one on to a function that does, in their own bodies.
+        forwarding_invokers: Collections.SET[Function] is
+            if let invokers = _forwarding_invokers then
+                return invokers
             fi
 
             let invokers = Collections.SET[Function]()
 
             for function in _facts.keys do
-                let record = EFFECT_FACTS.record_for(function)
-
-                if record? /\ record.invokes_function_param then
+                if let record = EFFECT_FACTS.record_for(function) /\ record.invokes_function_param then
                     invokers.add(function)
                 fi
             od
@@ -150,24 +158,215 @@ namespace Syntax.Process is
                         continue
                     fi
 
-                    let record = EFFECT_FACTS.record_for(function)
-
-                    if !record? then
-                        continue
-                    fi
-
-                    for target in record.forwards_param_to do
-                        if invokers.contains(target) then
+                    if let record = EFFECT_FACTS.record_for(function) then
+                        if record.forwards_param_to |> any(target => calls_arguments(target, invokers)) then
                             invokers.add(function)
                             changed = true
                         fi
+                    fi
+                od
+            od
+
+            _forwarding_invokers = invokers
+
+            return invokers
+        si
+
+        // The other functions whose parameters calling each function can
+        // call, and that function itself where it is one of them.
+        markers: Collections.MAP[Function, Collections.SET[Function]] is
+            param_invokers
+
+            return _markers!
+        si
+
+        param_invokers: Collections.SET[Function] is
+            if let invokers = _param_invokers then
+                return invokers
+            fi
+
+            let invokers = Collections.SET[Function]()
+            let markers = Collections.MAP[Function, Collections.SET[Function]]()
+
+            _markers = markers
+
+            for function in forwarding_invokers do
+                invokers.add(function)
+            od
+
+            for function in _facts.keys do
+                if let record = EFFECT_FACTS.record_for(function) then
+                    for owner in record.uses_params_of do
+                        if owner != function then
+                            _add_marker(markers, function, owner)
+                        fi
                     od
+                fi
+            od
+
+            // Which enclosing functions' parameters each function's calls
+            // can reach. Few functions reach any, so a pass over them all
+            // is repeated only while that adds something.
+            let changed mut = markers.count > 0 \/ invokers.count > 0
+
+            while changed do
+                changed = false
+
+                for function in _facts.keys do
+                    changed = _collect_markers(function, markers, invokers) \/ changed
                 od
             od
 
             _param_invokers = invokers
 
             return invokers
+        si
+
+        // Add the markers of what `function` calls to its own, and add it
+        // to `invokers` if its own parameters are among them. Returns
+        // whether either changed.
+        _collect_markers(
+            function: Function,
+            markers: Collections.MAP[Function, Collections.SET[Function]],
+            invokers: Collections.SET[Function]
+        ) -> bool is
+            let changed mut = false
+
+            for callee in _facts[function].callees do
+                changed = _copy_markers(function, callee, markers) \/ changed
+            od
+
+            for callee in _facts[function].construction_callees do
+                changed = _copy_markers(function, callee, markers) \/ changed
+            od
+
+            if let record = EFFECT_FACTS.record_for(function) then
+                for pass in record.passes do
+                    if markers.contains_key(pass.value) /\ calls_arguments(pass.callee, invokers) then
+                        changed = _copy_markers(function, pass.value, markers) \/ changed
+                    fi
+                od
+
+                if
+                    !invokers.contains(function) /\
+                    record.forwards_param_to |> any(target => calls_arguments(target, invokers))
+                then
+                    changed = invokers.add(function) \/ changed
+                fi
+            fi
+
+            if let overriders = function.reached_overriders then
+                for symbol in overriders do
+                    if let overrider: Function = symbol then
+                        changed = _copy_markers(function, overrider, markers) \/ changed
+
+                        if invokers.contains(overrider) then
+                            changed = invokers.add(function) \/ changed
+                        fi
+                    fi
+                od
+            fi
+
+            if markers.contains_key(function) /\ markers[function].contains(function) then
+                changed = invokers.add(function) \/ changed
+            fi
+
+            return changed
+        si
+
+        _copy_markers(
+            function: Function,
+            target: Function,
+            markers: Collections.MAP[Function, Collections.SET[Function]]
+        ) -> bool static is
+            if target == function \/ !markers.contains_key(target) then
+                return false
+            fi
+
+            let changed mut = false
+
+            for owner in markers[target] do
+                if owner != target then
+                    changed = _add_marker(markers, function, owner) \/ changed
+                fi
+            od
+
+            return changed
+        si
+
+        _add_marker(
+            markers: Collections.MAP[Function, Collections.SET[Function]],
+            function: Function,
+            owner: Function
+        ) -> bool static is
+            if !markers.contains_key(function) then
+                markers[function] = Collections.SET[Function]()
+            fi
+
+            return markers[function].add(owner)
+        si
+
+        _has_overrider_in(function: Function, functions: Collections.SET[Function]) -> bool static is
+            if let overriders = function.reached_overriders then
+                for symbol in overriders do
+                    if let overrider: Function = symbol /\ functions.contains(overrider) then
+                        return true
+                    fi
+                od
+            fi
+
+            return false
+        si
+
+        // Whether a call to `callee` can call a function it is given.
+        // An import can't be walked, so it says so with an attribute; one
+        // that is neither trusted nor marked is unbounded anyway.
+        calls_arguments(callee: Function, invokers: Collections.SET[Function]) -> bool static =>
+            invokers.contains(callee) \/
+            callee.runs_only_arguments \/
+            _has_overrider_in(callee, invokers)
+
+        // The functions `function` gives to calls that can call them. Null
+        // where one can't be named, or can itself call a function that it is
+        // given: what that would be isn't known here.
+        _given_by(function: Function) -> Collections.LIST[Function]? is
+            let result = Collections.LIST[Function]()
+            let record = EFFECT_FACTS.record_for(function)
+
+            if !record? then
+                return result
+            fi
+
+            for callee in record.passes_opaque_to do
+                if !callee.is_declared_pure /\ calls_arguments(callee, param_invokers) then
+                    return null
+                fi
+            od
+
+            for pass in record.passes do
+                if !pass.callee.is_declared_pure /\ calls_arguments(pass.callee, param_invokers) then
+                    if param_invokers.contains(pass.value) then
+                        return null
+                    fi
+
+                    result.add(pass.value)
+                fi
+            od
+
+            return result
+        si
+
+        // Mark in `row` whose parameters calling `function` can run.
+        _add_markers(function: Function, record: FUNCTION_EFFECT_FACTS, row: Collections.SET[Symbol]) is
+            for owner in record.uses_params_of do
+                if owner != function then
+                    row.add(owner)
+                fi
+            od
+
+            if param_invokers.contains(function) then
+                row.add(function)
+            fi
         si
 
         // The store-free relation, solved by STORE_FREE_FIXPOINT
@@ -237,12 +436,21 @@ namespace Syntax.Process is
                 fi
 
                 let set = Collections.SET[Symbol]()
+
+                if function.runs_only_arguments then
+                    set.add(function)
+                    sets[function] = set
+                    continue
+                fi
+
                 let record = EFFECT_FACTS.record_for(function)
 
                 if record? then
                     for member in record.writes do
                         set.add(member)
                     od
+
+                    _add_markers(function, record, set)
 
                     if record.writes_unbounded then
                         unbounded.add(function)
@@ -295,7 +503,7 @@ namespace Syntax.Process is
                             continue
                         fi
 
-                        if unbounded.contains(function) then
+                        if unbounded.contains(function) \/ function.runs_only_arguments then
                             continue
                         fi
 
@@ -324,7 +532,7 @@ namespace Syntax.Process is
             // Once unbounded, nothing more can change: queries answer
             // conservatively without reading the member set, and
             // callers read only the unbounded flag.
-            if unbounded.contains(function) then
+            if unbounded.contains(function) \/ function.runs_only_arguments then
                 return false
             fi
 
@@ -348,27 +556,16 @@ namespace Syntax.Process is
                 fi
             od
 
-            // Effect-polymorphic absorption: an invoked function-typed
-            // parameter is bounded by the values recorded flowing in
-            // at the function's call sites; a value nothing could name
-            // makes the invocation unboundable after all.
-            if param_invokers.contains(function) then
-                if EFFECT_FACTS.is_passed_opaque(function) then
-                    if !unbounded.contains(function) then
-                        unbounded.add(function)
+            // What a callee does by calling a function it is given is
+            // done by the caller that gave it.
+            if let given = _given_by(function) then
+                for value in given do
+                    if _absorb_target(function, value, sets, unbounded, trust_imports) then
                         became = true
                     fi
-                else
-                    let passed = EFFECT_FACTS.passed_functions_for(function)
-
-                    if passed? then
-                        for value in passed do
-                            if _absorb_target(function, value, sets, unbounded, trust_imports) then
-                                became = true
-                            fi
-                        od
-                    fi
-                fi
+                od
+            else
+                became = unbounded.add(function) \/ became
             fi
 
             let overriders = function.reached_overriders
@@ -426,6 +623,7 @@ namespace Syntax.Process is
                 // and anything else could write anything
                 if
                     trust_imports \/
+                    target.runs_only_arguments \/
                     STORE_FREE_IMPORTS.is_store_free(target) \/
                     target.writes_only_receiver_interior
                 then
@@ -448,7 +646,9 @@ namespace Syntax.Process is
             let function_set = sets[function]
 
             for member in sets[target] do
-                function_set.add(member)
+                if member != target then
+                    function_set.add(member)
+                fi
             od
 
             return false
@@ -525,12 +725,21 @@ namespace Syntax.Process is
                 fi
 
                 let set = Collections.SET[Symbol]()
+
+                if function.runs_only_arguments then
+                    set.add(function)
+                    sets[function] = set
+                    continue
+                fi
+
                 let record = EFFECT_FACTS.record_for(function)
 
                 if record? then
                     for m in record.nulling_writes do
                         set.add(m)
                     od
+
+                    _add_markers(function, record, set)
 
                     // an unbounded write could write null just as well
                     // as it could write anything else, so the nulling
@@ -574,7 +783,7 @@ namespace Syntax.Process is
                             continue
                         fi
 
-                        if unbounded.contains(function) then
+                        if unbounded.contains(function) \/ function.runs_only_arguments then
                             continue
                         fi
 
@@ -597,7 +806,7 @@ namespace Syntax.Process is
             trust_imports: bool
         ) -> bool is
             // Once unbounded, nothing more can change - see _absorb.
-            if unbounded.contains(function) then
+            if unbounded.contains(function) \/ function.runs_only_arguments then
                 return false
             fi
 
@@ -619,23 +828,14 @@ namespace Syntax.Process is
                 fi
             od
 
-            if param_invokers.contains(function) then
-                if EFFECT_FACTS.is_passed_opaque(function) then
-                    if !unbounded.contains(function) then
-                        unbounded.add(function)
+            if let given = _given_by(function) then
+                for value in given do
+                    if _absorb_nulling_target(function, value, sets, unbounded, trust_imports) then
                         became = true
                     fi
-                else
-                    let passed = EFFECT_FACTS.passed_functions_for(function)
-
-                    if passed? then
-                        for value in passed do
-                            if _absorb_nulling_target(function, value, sets, unbounded, trust_imports) then
-                                became = true
-                            fi
-                        od
-                    fi
-                fi
+                od
+            else
+                became = unbounded.add(function) \/ became
             fi
 
             let overriders = function.reached_overriders
@@ -689,6 +889,7 @@ namespace Syntax.Process is
                 // otherwise.
                 if
                     trust_imports \/
+                    target.runs_only_arguments \/
                     STORE_FREE_IMPORTS.is_store_free(target) \/
                     target.writes_only_receiver_interior
                 then
@@ -712,7 +913,7 @@ namespace Syntax.Process is
             let function_set = sets[function]
 
             for m in sets[target] do
-                if !function_set.contains(m) then
+                if m != target /\ !function_set.contains(m) then
                     function_set.add(m)
                     became = true
                 fi
@@ -765,12 +966,23 @@ namespace Syntax.Process is
                 fi
 
                 let set = Collections.SET[Symbol]()
+
+                // it can read anything, but writes nothing of its own
+                if function.runs_only_arguments then
+                    set.add(function)
+                    sets[function] = set
+                    unbounded.add(function)
+                    continue
+                fi
+
                 let record = EFFECT_FACTS.record_for(function)
 
                 if record? then
                     for m in record.reads do
                         set.add(m)
                     od
+
+                    _add_markers(function, record, set)
 
                     if record.reads_elements then
                         reads_elements.add(function)
@@ -812,6 +1024,10 @@ namespace Syntax.Process is
 
                 for target in dirty do
                     for function in self.dependants.absorbers_of(target) do
+                        if function.runs_only_arguments then
+                            continue
+                        fi
+
                         if _absorb_reads_target(function, target, sets, unbounded, reads_elements, writes_elements) then
                             next.add(function)
                         fi
@@ -833,6 +1049,10 @@ namespace Syntax.Process is
         ) -> bool is
             let became mut = false
 
+            if function.runs_only_arguments then
+                return false
+            fi
+
             for callee in _facts[function].callees do
                 if _absorb_reads_target(function, callee, sets, unbounded, reads_elements, writes_elements) then
                     became = true
@@ -845,21 +1065,15 @@ namespace Syntax.Process is
                 fi
             od
 
-            if param_invokers.contains(function) then
-                if EFFECT_FACTS.is_passed_opaque(function) then
-                    became = _add_once(unbounded, function) \/ became
-                    became = _add_once(writes_elements, function) \/ became
-                else
-                    let passed = EFFECT_FACTS.passed_functions_for(function)
-
-                    if passed? then
-                        for value in passed do
-                            if _absorb_reads_target(function, value, sets, unbounded, reads_elements, writes_elements) then
-                                became = true
-                            fi
-                        od
+            if let given = _given_by(function) then
+                for value in given do
+                    if _absorb_reads_target(function, value, sets, unbounded, reads_elements, writes_elements) then
+                        became = true
                     fi
-                fi
+                od
+            else
+                became = _add_once(unbounded, function) \/ became
+                became = _add_once(writes_elements, function) \/ became
             fi
 
             let overriders = function.reached_overriders
@@ -925,7 +1139,7 @@ namespace Syntax.Process is
                 // about what it reads.
                 if STORE_FREE_IMPORTS.is_store_free(target) then
                     became = _add_once(reads_elements, function)
-                elif target.is_declared_pure then
+                elif target.is_declared_pure \/ target.runs_only_arguments then
                     became = _add_once(unbounded, function)
                 elif target.writes_only_receiver_interior then
                     became = _add_once(reads_elements, function) \/ became
@@ -954,7 +1168,7 @@ namespace Syntax.Process is
                 let function_set = sets[function]
 
                 for m in sets[target] do
-                    if !function_set.contains(m) then
+                    if m != target /\ !function_set.contains(m) then
                         function_set.add(m)
                         became = true
                     fi

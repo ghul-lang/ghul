@@ -1,0 +1,188 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+    use Type = Semantic.Types.Type
+
+    // Whether the result of a call can hold a function the call was given,
+    // or something else that holds it, going by the types.
+    class HELD_FUNCTIONS is
+        _innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup
+        _scalars: Collections.LIST[Type]?
+
+        init(innate_symbol_lookup: Semantic.Lookups.InnateSymbolLookup) is
+            _innate_symbol_lookup = innate_symbol_lookup
+        si
+
+        // Whether what `value`, a call to `callee`, produces can hold a
+        // function given to it.
+        //
+        // The type is read as `callee` declares it. A `T` in it stands for
+        // what the caller chose, and `callee` can't make one out of a
+        // function it was given.
+        can_result_hold(value: IR.Values.Value, callee: Function) -> bool is
+            if isa IR.Values.NEW(value) then
+                let type = value.type
+
+                return !type? \/ !_is_collection(type)
+            fi
+
+            return can_hold(callee.unspecialized_return_type ?? callee.return_type)
+        si
+
+        // Whether `callee` declares the parameter at `index` as a bare `T`,
+        // so that a result of type `T` can be what was given for it.
+        is_given_as_is(callee: Function, index: int) -> bool is
+            let formals = callee.unspecialized_arguments ?? callee.arguments
+
+            return index >= formals.count \/ formals[index].is_type_variable
+        si
+
+        can_hold(type: Type?) -> bool => _can_hold(type, Collections.SET[int]())
+
+        _can_hold(type: Type?, seen: Collections.SET[int]) -> bool is
+            if !type? \/ type.is_error \/ type.is_inferred then
+                return true
+            fi
+
+            if type.is_void \/ type.is_type_variable \/ isa Semantic.Types.ENUM(type) then
+                return false
+            fi
+
+            if type.is_function \/ type.is_action \/ type.is_trait \/ type.is_object then
+                return true
+            fi
+
+            if type.is_optional then
+                return _can_hold(type.optional_inner_type, seen)
+            fi
+
+            if type.is_value_tuple \/ isa Semantic.Types.ARRAY(type) then
+                return _any_can_hold((cast Semantic.Types.GENERIC(type)).arguments, seen)
+            fi
+
+            if _is_scalar_or_string(type) then
+                return false
+            fi
+
+            if let named: Semantic.Types.NAMED = type then
+                return _can_object_hold(named, seen)
+            fi
+
+            return true
+        si
+
+        // An object of a type declared here holds what its members do. One
+        // that something can inherit from, or whose fields aren't all known,
+        // could hold anything.
+        _can_object_hold(type: Semantic.Types.NAMED, seen: Collections.SET[int]) -> bool is
+            let symbol = type.symbol.root_unspecialized_symbol
+
+            if let classy: Semantic.Symbols.Classy = symbol then
+                if classy.is_reflected \/ classy.is_open \/ classy.open_to_a_later_cell then
+                    return true
+                fi
+
+                if !seen.add(classy.id) then
+                    return false
+                fi
+
+                if let generic: Semantic.Types.GENERIC = type /\ _any_can_hold(generic.arguments, seen) then
+                    return true
+                fi
+
+                for member in classy.symbols do
+                    if !member.is_instance then
+                        continue
+                    fi
+
+                    if isa Semantic.Symbols.Field(member) \/ isa Semantic.Symbols.Property(member) then
+                        if _can_hold(member.type, seen) then
+                            return true
+                        fi
+                    fi
+                od
+
+                for ancestor in classy.ancestors do
+                    if ancestor.is_class /\ !ancestor.is_object /\ _can_hold(ancestor, seen) then
+                        return true
+                    fi
+                od
+
+                if let implementors = classy.implementors then
+                    for implementor in implementors do
+                        if _can_hold(implementor.type, seen) then
+                            return true
+                        fi
+                    od
+                fi
+
+                return false
+            fi
+
+            return true
+        si
+
+        _any_can_hold(types: Collections.Iterable[Type], seen: Collections.SET[int]) -> bool is
+            for type in types do
+                if _can_hold(type, seen) then
+                    return true
+                fi
+            od
+
+            return false
+        si
+
+        // The library's collections copy the elements out of what they are
+        // made from.
+        _is_collection(type: Type) -> bool is
+            if isa Semantic.Types.ARRAY(type) then
+                return true
+            fi
+
+            if let generic: Semantic.Types.GENERIC = type then
+                let arguments = generic.arguments
+
+                if arguments.count == 1 then
+                    return _matches(type, _innate_symbol_lookup.get_list_type(arguments[0]))
+                elif arguments.count == 2 then
+                    return _matches(type, _innate_symbol_lookup.get_map_type(arguments[0], arguments[1]))
+                fi
+            fi
+
+            return false
+        si
+
+        _matches(type: Type, other: Type?) -> bool static => other? /\ type.matches(other)
+
+        _is_scalar_or_string(type: Type) -> bool is
+            let scalars =
+                _scalars ??
+                Collections.LIST[Type]([
+                    _innate_symbol_lookup.get_string_type(),
+                    _innate_symbol_lookup.get_bool_type(),
+                    _innate_symbol_lookup.get_char_type(),
+                    _innate_symbol_lookup.get_byte_type(),
+                    _innate_symbol_lookup.get_ubyte_type(),
+                    _innate_symbol_lookup.get_short_type(),
+                    _innate_symbol_lookup.get_ushort_type(),
+                    _innate_symbol_lookup.get_int_type(),
+                    _innate_symbol_lookup.get_uint_type(),
+                    _innate_symbol_lookup.get_long_type(),
+                    _innate_symbol_lookup.get_ulong_type(),
+                    _innate_symbol_lookup.get_word_type(),
+                    _innate_symbol_lookup.get_uword_type(),
+                    _innate_symbol_lookup.get_single_type(),
+                    _innate_symbol_lookup.get_double_type()
+                ])
+
+            _scalars = scalars
+
+            for scalar in scalars do
+                if type.matches(scalar) then
+                    return true
+                fi
+            od
+
+            return false
+        si
+    si
+si
