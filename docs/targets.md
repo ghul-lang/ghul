@@ -70,7 +70,7 @@ A type object's name, as `typeof` and `get_type` give it, differs by target. On 
 With `--llvm-collector ghul`, a native program uses a garbage collector that is part of the core library and is compiled with the program. It is experimental, and has these limits:
 
 - The program runs on one thread. Starting a thread throws `Ghul.NotSupportedException`. If foreign code calls the program from a second thread, the program reports the error and ends.
-- You can only use it to build a statically linked executable. The compiler reports an error if you combine it with `--library`, `--object`, `--cells`, `--session`, `--cell-link`, `--llvm-link-mode dynamic`, `--x86-codegen` or `--llvm-parallel-gc`.
+- You can only use it to build a statically linked executable. The compiler reports an error if you combine it with `--library`, `--object`, `--cells`, `--session`, `--cell-link`, `--llvm-link-mode dynamic`, `--x86-allow-llvm`, `--x86-alternate`, `--x86-functions` or `--llvm-parallel-gc`. You can combine it with `--x86-codegen`, `--x86-no-llvm` or `--x86-object` if your `ghul-runtime` is 64.1.0 or later.
 - With a `ghul-runtime` older than 64.1.0, you can't build some functions with it. `ghul-llvm` stops the build and names the function, with a message such as `parse chooses between parts of references, which the collector written in ghūl cannot follow`, or `puts a reference together from parts` in place of `chooses between parts of references`. This can happen in a function that uses values of a union such as `Result`. Changing how that function is written can help. Otherwise, build with the default collector.
 - An object that the program refers to only through a `word` in another object or in a global isn't kept. Keep a reference to the object as well.
 - From `ghul-runtime` 64.1.0, the collector scans the stack for references, and needs `ghul-llvm` 1.26.0 or later. In rare cases, LLVM can rewrite a loop over an array so that, while the loop runs, the function holds only an address that points before the start of the array. If the loop also allocates, and nothing else refers to the array, the collector can free the array while the loop still reads it. The default collector has the same limit.
@@ -274,13 +274,13 @@ A native build checks the function and everything it calls. The build fails if a
 - call a C function that the build doesn't know to be safe. If the function doesn't allocate from the garbage collector or call back into the program, put `@no_allocate()` on its `@extern` declaration.
 - check something inside a `try`
 
-`ghul-llvm` looks for these after it optimizes the program, so it accepts an allocation that the optimizer removes. An unoptimized build can report one that an optimized build accepts.
+`ghul-llvm` looks for these after it optimizes the program, so it accepts an allocation that the optimizer removes. An unoptimized build can report one that an optimized build accepts. With `--x86-codegen`, `--x86-no-llvm` or `--x86-object`, the compiler looks for them itself, before it optimizes the program, so it can also report one that `ghul-llvm` accepts.
 
 A check that fails in this code stops the program with status 134 instead of throwing an exception. The checks are the ones the compiler adds, such as for an index out of range, a division by zero or a null reference, and those you write with `assert` and `!`. The program writes what failed and a backtrace to standard error, and doesn't run any `catch` or `finally`, even in the code that called the function. If you give an `assert` a message that isn't a plain string literal, the program writes the condition instead.
 
 The same function still throws an exception when other code calls it, unless you mark it as well.
 
-On .NET and on wasm, and in a REPL session, the compiler accepts `@no_allocate()` and doesn't check it. With `--x86-codegen`, `--x86-no-llvm` or `--x86-object`, the compiler reports an error if the program calls a function that you put `@no_allocate()` on, because only `ghul-llvm` can check it.
+On .NET and on wasm, and in a REPL session, the compiler accepts `@no_allocate()` and doesn't check it.
 
 ## functions C calls
 

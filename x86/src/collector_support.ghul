@@ -1,0 +1,122 @@
+namespace X86 is
+    use Collections.LIST
+
+    use LLVM.FUNCTION
+    use LLVM.Value
+
+    /// Defines the functions through which a garbage collector that is part
+    /// of the program finds what the program refers to.
+    ///
+    /// The collector reads every word of the stack, so compiled code only has
+    /// to keep each object it is using in a register or an aligned word of
+    /// the stack.
+    class COLLECTOR_SUPPORT is
+        /// `()`: the globals that can hold a reference, each an address and a
+        /// number of 8-byte words.
+        ROOT_TABLE: string static => "$ghul_root_table"
+
+        /// `()`: how many globals the table has.
+        ROOT_COUNT: string static => "$ghul_root_count"
+
+        /// `()`: the lowest address of the stack to read. A function that
+        /// calls it saves every register a call preserves in its own frame,
+        /// which is above that address.
+        STACK_LOW: string static => "$ghul_stack_low"
+
+        /// `(finalizer, object)`: calls the first with the second.
+        RUN_FINALIZER: string static => "$ghul_run_finalizer"
+
+        // The table itself.
+        _GLOBALS: string static => "$ghul_root_globals"
+
+        /// Gives a body to each of these functions that `module` declares.
+        /// This has to be the last change to the module: a global added later
+        /// isn't in the table.
+        define(module: LLVM.MODULE) static is
+            if let function = _declared(module, ROOT_COUNT) then
+                _return(function, function.add_block("entry"), LLVM.Values.i64(long(_roots_of(module).count)))
+            fi
+
+            if let function = _declared(module, ROOT_TABLE) then
+                let row = LLVM.Types.structure([LLVM.Types.pointer, LLVM.Types.i64])
+                let rows = LIST[Value]()
+
+                for (global, words) in _roots_of(module) do
+                    rows.add(Value.AGGREGATE([global.reference, LLVM.Values.i64(long(words))], row))
+                od
+
+                let type = LLVM.Type.ARRAY(rows.count, row)
+                let table = module.add_global(LLVM.GLOBAL_VARIABLE(_GLOBALS, type, Value.AGGREGATE(rows.to_array(), type), true))
+
+                table.linkage = LLVM.Linkage.INTERNAL
+                _return(function, function.add_block("entry"), table.reference)
+            fi
+
+            // A local is in this function's own frame, which is below its
+            // caller's.
+            if let function = _declared(module, STACK_LOW) then
+                let entry = function.add_block("entry")
+
+                _return(function, entry, entry.alloca(LLVM.Types.i64, 8))
+            fi
+
+            if let function = _declared(module, RUN_FINALIZER) then
+                let entry = function.add_block("entry")
+
+                entry.call(
+                    LLVM.Types.function(LLVM.Type.VOID, [LLVM.Types.pointer]),
+                    _convert(entry, function.parameter(0), function.parameters[0].type, LLVM.Types.pointer),
+                    [_convert(entry, function.parameter(1), function.parameters[1].type, LLVM.Types.pointer)])
+                entry.return_void()
+            fi
+        si
+
+        /// Removes these functions from a module whose functions have all
+        /// been compiled, so that `ghul-llvm` doesn't define them too.
+        remove_declarations(module: LLVM.MODULE) static is
+            module.retain(name => name !~ ROOT_TABLE /\ name !~ ROOT_COUNT /\ name !~ STACK_LOW /\ name !~ RUN_FINALIZER)
+        si
+
+        _declared(module: LLVM.MODULE, name: string) -> FUNCTION? static =>
+            if let function = module.function_named(name) /\ function.is_declaration then function else null fi
+
+        // The collector has an address as an integer.
+        _return(function: FUNCTION, entry: LLVM.BLOCK, value: Value) static is
+            let type = if isa Value.INTEGER(value) then LLVM.Types.i64 else LLVM.Types.pointer fi
+
+            entry.return_value(_convert(entry, value, type, function.result))
+        si
+
+        _convert(entry: LLVM.BLOCK, value: Value, from: LLVM.Type, to: LLVM.Type) -> Value static =>
+            if from =~ to then
+                value
+            elif isa LLVM.Type.POINTER(to) then
+                entry.convert(LLVM.Conversion.INTEGER_TO_POINTER, value, to)
+            else
+                entry.convert(LLVM.Conversion.POINTER_TO_INTEGER, value, to)
+            fi
+
+        // The variables whose type has a pointer anywhere in it, each with
+        // its size in words.
+        _roots_of(module: LLVM.MODULE) -> Collections.List[(global: LLVM.GLOBAL_VARIABLE, words: int)] static is
+            let layout = LAYOUT(module)
+            let result = LIST[(global: LLVM.GLOBAL_VARIABLE, words: int)]()
+
+            for global in module.globals do
+                if global.initializer? /\ !global.is_constant /\ _holds_pointer(layout, global.type) then
+                    result.add((global = global, words = (layout.size_of(global.type) + 7) / 8))
+                fi
+            od
+
+            return result
+        si
+
+        _holds_pointer(layout: LAYOUT, type: LLVM.Type) -> bool static =>
+            case layout.resolve(type)
+            when _: LLVM.Type.POINTER then true
+            when array: LLVM.Type.ARRAY then _holds_pointer(layout, array.element)
+            when structure: LLVM.Type.STRUCT then structure.fields |> Ghul.Pipes.any(f => _holds_pointer(layout, f))
+            else false
+            esac
+    si
+si

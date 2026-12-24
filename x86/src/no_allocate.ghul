@@ -1,0 +1,374 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+
+    use Ghul.Pipes
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    /// Checks that a module's marked functions, and everything they call,
+    /// can't allocate or throw, and has them stop the program where a check
+    /// fails.
+    ///
+    /// `ghul-llvm` does the same for the code it compiles, and shares the
+    /// names here.
+    class NO_ALLOCATE is
+        /// The attribute of a function that must not allocate or throw.
+        MARK: string static => "ghul-no-allocate"
+
+        /// The attribute of a function that throws because a check failed.
+        /// Its value says what failed.
+        CHECK_FAILED: string static => "ghul-check-failed"
+
+        /// The function called where a check has failed, with what failed,
+        /// ahead of code that makes what is thrown.
+        CHECK_FAILING: string static => "$ghul_check_failing"
+
+        // The runtime's function for a failed test for null.
+        _THROW_NULL_REFERENCE: string static => "$ghul_throw_null_reference"
+
+        // The runtime's function that stops the program, given what failed.
+        _STOP: string static => "$ghul_stop"
+
+        // Functions outside the module that neither allocate nor throw.
+        _ALLOWED: SET[string] static
+
+        _module: LLVM.MODULE
+
+        // The name of what is to run in place of each function that marked
+        // code calls: its own if it is marked, or a copy's.
+        _replacements: MAP[string, string]
+
+        // The functions `_replacements` has, in the order they were found.
+        _found: LIST[LLVM.FUNCTION]
+
+        // The function each was first found to be called from.
+        _callers: MAP[string, string]
+
+        _problems: LIST[string]
+
+        // The address of the text for each kind of failure.
+        _texts: MAP[string, Value]
+
+        init() static is
+            _ALLOWED = SET([
+                "mmap", "munmap", "madvise", "mprotect", "write", "_exit", "abort", "getenv", "strtol", "memcpy", "memmove", "memset", "memcmp",
+                "__errno_location", "$libghul_out_of_memory", "$libghul_stack_high", "$ghul_foreign_call_begin", "$ghul_foreign_call_end",
+                COLLECTOR_SUPPORT.ROOT_TABLE, COLLECTOR_SUPPORT.ROOT_COUNT, COLLECTOR_SUPPORT.STACK_LOW, _STOP
+            ])
+        si
+
+        init(module: LLVM.MODULE) is
+            _module = module
+            _replacements = MAP[string, string]()
+            _found = LIST[LLVM.FUNCTION]()
+            _callers = MAP[string, string]()
+            _problems = LIST[string]()
+            _texts = MAP[string, Value]()
+        si
+
+        /// Whether a function must not allocate or throw.
+        is_marked(function: LLVM.FUNCTION) -> bool static => _text_of(function, MARK)?
+
+        /// Checks `module`, and changes the marked functions to stop the
+        /// program at a failed check. A function that both marked and other
+        /// code calls is copied, and the copy is marked. The module is
+        /// unchanged if there is a problem.
+        ///
+        /// Returns what is wrong, a line for each problem.
+        apply(module: LLVM.MODULE) -> Collections.List[string] static is
+            let check = NO_ALLOCATE(module)
+
+            check._find()
+
+            if check._problems.count == 0 then
+                check._separate()
+                check._remove_markers()
+            fi
+
+            return check._problems
+        si
+
+        // The value of a string attribute, empty if it has none, or null if
+        // the function doesn't have the attribute.
+        _text_of(function: LLVM.FUNCTION, key: string) -> string? static is
+            for attribute in function.attributes do
+                if let text: LLVM.Attribute.STRING = attribute /\ text.key =~ key then
+                    return text.value ?? ""
+                fi
+            od
+
+            return null
+        si
+
+        // What failed where `name` is called, if it is a function that throws
+        // for a failed check.
+        _failure_of(name: string) -> string? is
+            if name =~ _THROW_NULL_REFERENCE then
+                return "Null reference."
+            fi
+
+            return if let function = _module.function_named(name) then _text_of(function, CHECK_FAILED) else null fi
+        si
+
+        _find() is
+            for function in _module.functions do
+                if !function.is_declaration /\ is_marked(function) then
+                    _replacements[function.name] = function.name
+                    _found.add(function)
+                fi
+            od
+
+            let next mut = 0
+
+            while next < _found.count do
+                _check(_found[next])
+                next = next + 1
+            od
+        si
+
+        // Follows the calls `function` can make in marked code, which are
+        // those that don't come after a failed check.
+        _check(function: LLVM.FUNCTION) is
+            let blocks = MAP[string, LLVM.BLOCK]()
+
+            for block in function.blocks do
+                blocks[block.name] = block
+            od
+
+            for block in _blocks_from(blocks, function.blocks[0], b => !(b.instructions |> any(i => _is_marker(i.operation)))) do
+                for instruction in block.instructions do
+                    if let callee = _callee_of(instruction.operation) then
+                        _check(function, blocks, block, callee)
+
+                        if _is_marker(instruction.operation) then
+                            break
+                        fi
+                    fi
+                od
+            od
+        si
+
+        _check(function: LLVM.FUNCTION, blocks: MAP[string, LLVM.BLOCK], block: LLVM.BLOCK, callee: Value) is
+            if let global: Value.GLOBAL = callee then
+                let name = global.name
+
+                if name.starts_with("llvm.") then
+                    return
+                elif name =~ CHECK_FAILING \/ _failure_of(name)? then
+                    // Every call in a try is an invoke, and only an invoke
+                    // leads from a failed check to anything but the end of
+                    // the function.
+                    if _blocks_from(blocks, block, b => true) |> any(b => isa Operation.INVOKE(b.last_instruction.operation)) then
+                        _add_problem(function, "has a check inside a try, and stops the program if the check fails")
+                    fi
+                elif name =~ "$ghul_throw" then
+                    _add_problem(function, "throws an exception")
+                elif let called = _module.function_named(name) /\ !called.is_declaration then
+                    if !_replacements.contains_key(name) then
+                        _replacements[name] = "{name}$no_allocate"
+                        _callers[name] = function.name
+                        _found.add(called)
+                    fi
+                elif !_ALLOWED.contains(name) /\ !(_module.function_named(name)? /\ is_marked(_module.function_named(name)!)) then
+                    _add_problem(function, "calls {name}")
+                fi
+            else
+                _add_problem(function, "makes a call through a pointer")
+            fi
+        si
+
+        _add_problem(function: LLVM.FUNCTION, problem: string) is
+            let path mut = ""
+            let at mut = function.name
+
+            while _callers.contains_key(at) do
+                path = " calls {at}, which{path}"
+                at = _callers[at]
+            od
+
+            _problems.add("{at} must not allocate, but{path} {problem}")
+        si
+
+        // `start` and the blocks it leads to, each once, going no further
+        // from a block that `carries_on` doesn't accept.
+        _blocks_from(blocks: MAP[string, LLVM.BLOCK], start: LLVM.BLOCK, carries_on: (LLVM.BLOCK) -> bool) -> LIST[LLVM.BLOCK] is
+            let result = LIST([start])
+            let seen = SET([start.name])
+            let next mut = 0
+
+            while next < result.count do
+                let block = result[next]
+
+                next = next + 1
+
+                if carries_on(block) then
+                    for target in block.last_instruction.targets do
+                        if seen.add(target) then
+                            result.add(blocks[target])
+                        fi
+                    od
+                fi
+            od
+
+            return result
+        si
+
+        _callee_of(operation: Operation) -> Value? =>
+            case operation
+            when call: Operation.CALL then call.callee
+            when invoke: Operation.INVOKE then invoke.callee
+            else null
+            esac
+
+        _name_of(callee: Value?) -> string? => if let global: Value.GLOBAL = callee then global.name else null fi
+
+        _is_marker(operation: Operation) -> bool =>
+            if let name = _name_of(_callee_of(operation)) then name =~ CHECK_FAILING else false fi
+
+        // Changes each marked function, and makes a changed copy of each
+        // other function that marked code calls.
+        _separate() is
+            for original in _found do
+                let name = _replacements[original.name]
+
+                BLOCK_LIST.replace(if name =~ original.name then original else _declare_copy(original, name) fi, _changed(original))
+            od
+        si
+
+        _declare_copy(original: LLVM.FUNCTION, name: string) -> LLVM.FUNCTION is
+            let copy = LLVM.FUNCTION(name, original.result, original.parameters |> ARRAY())
+
+            copy.linkage = LLVM.Linkage.INTERNAL
+            copy.dso_local = true
+            copy.is_variadic = original.is_variadic
+            copy.unnamed_address = original.unnamed_address
+            copy.calling_convention = original.calling_convention
+            copy.personality = original.personality
+            copy.result_attributes.add_range(original.result_attributes)
+            copy.attributes.add_range(original.attributes)
+            copy.attributes.add(LLVM.Attribute.STRING(MARK, null))
+
+            return _module.add_function(copy)
+        si
+
+        // The function's blocks, calling the functions that are to run in
+        // marked code, and ending at each failed check.
+        _changed(function: LLVM.FUNCTION) -> LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])] is
+            let is_copied = _replacements[function.name] !~ function.name
+            let result = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+
+            for block in function.blocks do
+                let output = LIST[LLVM.INSTRUCTION]()
+
+                for instruction in block.instructions do
+                    let operation = instruction.operation
+                    let callee = _name_of(_callee_of(operation))
+
+                    if let name = callee /\ (name =~ CHECK_FAILING \/ _failure_of(name)?) then
+                        output.add(LLVM.INSTRUCTION(_stop(operation, name), null))
+                        output.add(LLVM.INSTRUCTION(Operation.UNREACHABLE, null))
+                        break
+                    fi
+
+                    let changed =
+                        if let name = callee, replacement = _replacements[?name] /\ replacement !~ name then
+                            _calling(operation, LLVM.Values.global(replacement))
+                        else
+                            operation
+                        fi
+
+                    if !is_copied then
+                        output.add(BLOCK_LIST.with_operation(instruction, changed))
+                    elif !isa Operation.DEBUG_DECLARE(operation) then
+                        output.add(_without_location(instruction, changed))
+                    fi
+                od
+
+                result.add((block.name, output))
+            od
+
+            return result
+        si
+
+        // Two functions can't share the debug information of one.
+        _without_location(instruction: LLVM.INSTRUCTION, operation: Operation) -> LLVM.INSTRUCTION is
+            let result = LLVM.INSTRUCTION(operation, instruction.result)
+
+            for (kind, node) in instruction.attachments do
+                if kind !~ "dbg" then
+                    result.attach(kind, node)
+                fi
+            od
+
+            return result
+        si
+
+        _calling(operation: Operation, callee: Value) -> Operation =>
+            case operation
+            when i: Operation.CALL then
+                Operation.CALL(i.result, i.tail, i.calling_convention, i.function_type, callee, i.arguments, i.result_attributes, i.attributes)
+            when i: Operation.INVOKE then
+                Operation.INVOKE(
+                    i.result, i.calling_convention, i.function_type, callee, i.arguments, i.result_attributes, i.attributes, i.normal, i.unwind)
+            else operation
+            esac
+
+        // The call that stops the program in place of `operation`, a call to
+        // `name`.
+        _stop(operation: Operation, name: string) -> Operation is
+            let what =
+                if let marker: Operation.CALL = operation /\ name =~ CHECK_FAILING then
+                    marker.arguments[0].value
+                else
+                    _address_of(_failure_of(name) ?? "")
+                fi
+
+            if !_module.function_named(_STOP)? then
+                _module.add_function(LLVM.FUNCTION(_STOP, LLVM.Type.VOID, [LLVM.PARAMETER(LLVM.Types.pointer, "what")]))
+            fi
+
+            return Operation.CALL(
+                null, LLVM.TailCall.NONE, LLVM.CallingConvention.C, LLVM.Types.function(LLVM.Type.VOID, [LLVM.Types.pointer]),
+                LLVM.Values.global(_STOP), [(what, ARRAY[LLVM.Attribute]([]))], ARRAY[LLVM.Attribute]([]), ARRAY[LLVM.Attribute]([]))
+        si
+
+        _address_of(text: string) -> Value is
+            if let existing = _texts[?text] then
+                return existing
+            fi
+
+            let bytes = LLVM.Values.c_string(text, true)
+            let global = LLVM.GLOBAL_VARIABLE("$ghul_check.{_texts.count}", bytes.type, bytes, true)
+
+            global.linkage = LLVM.Linkage.PRIVATE
+            _module.add_global(global)
+            _texts[text] = global.reference
+
+            return global.reference
+        si
+
+        // Code that isn't marked throws what it goes on to make.
+        _remove_markers() is
+            if !_module.function_named(CHECK_FAILING)? then
+                return
+            fi
+
+            for function in _module.functions do
+                if !(function.blocks |> any(b => b.instructions |> any(i => _is_marker(i.operation)))) then
+                    continue
+                fi
+
+                let blocks = LIST[(name: string, instructions: LIST[LLVM.INSTRUCTION])]()
+
+                for block in function.blocks do
+                    blocks.add((block.name, block.instructions |> filter(i => !_is_marker(i.operation)) |> LIST()))
+                od
+
+                BLOCK_LIST.replace(function, blocks)
+            od
+        si
+    si
+si
