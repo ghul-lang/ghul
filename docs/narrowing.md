@@ -97,13 +97,28 @@ fi
 
 A heap fact lasts from the test that establishes it until the first call that the compiler cannot prove leaves it unchanged, or the first store that could change it. From that point the value has its declared type again. The compiler decides this after the whole program has compiled. So the narrowed type after a call is the type that the compiler can prove from what each call can write, and the compiler checks every later use against that type. Passing the value where only the non-optional or narrower type is valid is the ordinary type error. Reading a member through it is the ordinary error for a dereference through an optional. To fix the error, test the value again, or copy it into a local variable before the call. A local that no closure assigns cannot be reached by any callee, so its facts last across every call.
 
-In a loop, the body also runs after the end of the pass before it. So if the body has a call or a store that can change the value, the fact ends at the start of the body and after the loop, even when the call or store comes after the use:
+In a loop, the body also runs after the end of the pass before it. So if another pass can follow a call or a store that can change the value, the fact ends at the start of the body. This is so even when the call or store comes after the use. The fact also ends after the loop:
 
 ```ghul
 if x? then
     for i in xs do
         write_line("{x.length}");   // error: `clear` can set `x` to null in the pass before
         clear();
+    od
+fi
+```
+
+If the code always leaves the loop after the call or store, another pass can't follow it. So the fact lasts at the start of the body, and ends only after the call or store:
+
+```ghul
+if x? then
+    for i in xs do
+        write_line("{x.length}");   // `x` is still a `string` here
+
+        if i > 10 then
+            clear();
+            break;
+        fi
     od
 fi
 ```
