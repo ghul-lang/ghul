@@ -819,11 +819,20 @@ namespace Syntax.Process is
         effects_mark: EFFECTS_MARK => EFFECTS_MARK(_crossing_log.count, _store_log.count)
 
         // What the walk has done since `mark`.
-        effects_since(mark: EFFECTS_MARK) -> LOOP_EFFECTS =>
-            LOOP_EFFECTS(
-                Collections.LIST(_crossing_log |> Ghul.Pipes.skip(mark.crossing)),
-                Collections.LIST(_store_log |> Ghul.Pipes.skip(mark.store))
-            )
+        effects_since(mark: EFFECTS_MARK) -> LOOP_EFFECTS is
+            let crossings = Collections.LIST[CROSSING](_crossing_log.count - mark.crossing)
+            let stores = Collections.LIST[HEAP_STORE](_store_log.count - mark.store)
+
+            for i in mark.crossing.._crossing_log.count do
+                crossings.add(_crossing_log[i])
+            od
+
+            for i in mark.store.._store_log.count do
+                stores.add(_store_log[i])
+            od
+
+            return LOOP_EFFECTS(crossings, stores)
+        si
 
         // End in `env`, the facts held at the start of a pass of the loop
         // at `loop_location`, or after its last, whatever `effects`, what
@@ -846,20 +855,50 @@ namespace Syntax.Process is
             KILL_LEDGER.current_loop = null
         si
 
-        // A walk of a loop has finished. If it started a pass with a fact
-        // that what it then did can end, the walk is inexact: record it,
-        // so that the body is walked again, with these effects known.
-        check_loop_facts(env: NARROW_ENV, effects: LOOP_EFFECTS) is
+        // A walk of `loop`, what runs on every pass of a loop whose passes
+        // start with the facts in `env`, has finished: end in `env` what the loop did since `mark`, for the
+        // code after it, and return that for the loop's next walk. Null
+        // when there was no fact it could end.
+        finish_loop(loop: Trees.Node, env: NARROW_ENV, mark: EFFECTS_MARK) -> LOOP_EFFECTS? is
+            let targets = Collections.LIST(env.heap_fact_variables)
+
+            if targets.count == 0 then
+                return null
+            fi
+
+            let effects = effects_since(mark)
+
+            if effects.crossings.count > 0 \/ effects.stores.count > 0 then
+                _check_loop_facts(loop, env, targets, effects)
+                end_facts_at_loop(loop.location, env, effects)
+            fi
+
+            return effects
+        si
+
+        // If the walk started a pass with a fact that what it then did can
+        // end, it is inexact: record that, so that the body is walked
+        // again with these effects known. A fact about something the loop
+        // doesn't mention can't have been relied on in it.
+        _check_loop_facts(loop: Trees.Node, env: NARROW_ENV, targets: Collections.LIST[Symbol], effects: LOOP_EFFECTS) is
+            let mentioned = NAME_MENTION_SCANNER().names_in(loop)
+
             for store in effects.stores do
                 for target in env.facts_ended_by_store(store.member) do
-                    // no callee: no solve can show the store harmless
-                    KILL_LEDGER.record(
-                        KILL(store.location.file_name, CROSSING(store.location, null), target, null, env.is_non_null(target), false)
-                    )
+                    if mentioned.contains(target.name) then
+                        // no callee: no solve can show the store harmless
+                        KILL_LEDGER.record(
+                            KILL(store.location.file_name, CROSSING(store.location, null), target, null, env.is_non_null(target), false)
+                        )
+                    fi
                 od
             od
 
-            for target in env.heap_fact_variables do
+            for target in targets do
+                if !mentioned.contains(target.name) then
+                    continue
+                fi
+
                 for crossing in effects.crossings do
                     if env.narrowed_type_of(target)? then
                         KILL_LEDGER.record(KILL(crossing.location.file_name, crossing, target, null, false, false))
