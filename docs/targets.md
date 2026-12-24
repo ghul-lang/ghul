@@ -246,6 +246,39 @@ Foreign code allocates with the C library's own `malloc` and `free`. The garbage
 
 On wasm, the module must be empty, and the name is looked up in `options.externs`, the object that the loader's `run` takes. Each declared name must be a function in that object. A name declared more than once with different signatures is imported once for each, and the same function is called for all of them. A program that declares a name the caller does not supply fails to start, and the error names the missing function. Numbers cross as JavaScript numbers, except `long`, `ulong`, `word` and `uword`, which cross as BigInts. A string crosses as a string, as a result and as an argument. A reference or an array cannot cross, because the host cannot write through a reference or read a WasmGC array. Every `@extern` function that the program declares is imported, whether or not it is called.
 
+## code that must not allocate
+
+Put `@no_allocate()` before a function or a method that must not allocate memory or throw an exception, such as a part of a garbage collector or an interrupt handler:
+
+```ghul
+@no_allocate()
+free_bytes(sizes: ARRAY[int], count: int) -> int is
+    let total mut = 0
+
+    for i in 0..count do
+        total = total + sizes[i]
+    od
+
+    return total
+si
+```
+
+A native build checks the function and everything it calls. The build fails if any of that code can do one of these, and the error names the calls that lead to it:
+
+- allocate memory, for example by constructing an object, writing a string interpolation or making a closure
+- throw an exception with `throw`. Some library types do this in their members: for example, the indexer of `VECTOR`.
+- call through a function value, or call a method that isn't known until the program runs. Indexing an `int[]` can be such a call, because `T[]` is a trait. Use `ARRAY[int]` instead.
+- call a C function that the build doesn't know to be safe. If the function doesn't allocate from the garbage collector or call back into the program, put `@no_allocate()` on its `@extern` declaration.
+- check something inside a `try`
+
+`ghul-llvm` looks for these after it optimizes the program, so it accepts an allocation that the optimizer removes. An unoptimized build can report one that an optimized build accepts.
+
+A check that fails in this code stops the program with status 134 instead of throwing an exception. The checks are the ones the compiler adds, such as for an index out of range, a division by zero or a null reference, and those you write with `assert` and `!`. The program writes what failed and a backtrace to standard error, and doesn't run any `catch` or `finally`, even in the code that called the function. If you give an `assert` a message that isn't a plain string literal, the program writes the condition instead.
+
+The same function still throws an exception when other code calls it, unless you mark it as well.
+
+On .NET and on wasm, in a REPL session, and with `--x86-codegen`, the compiler accepts `@no_allocate()` and doesn't check it.
+
 ## functions C calls
 
 On the native target, `@export` before a function gives it a name that C can call it by. `--object` builds a program of such functions into one object file, which a C or C++ program links:
