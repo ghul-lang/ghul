@@ -1,0 +1,147 @@
+namespace IR.LLVMTarget is
+    use Collections.LIST
+
+    use IO.File
+    use IO.Path
+
+    /// Links an object from the x86-64 code generator into a static
+    /// executable with ghul-link, without LLVM.
+    ///
+    /// The C library, the collector and the rest of the runtime are the ones
+    /// `ghul-llvm` links, in the directory beside it.
+    class X86_LINKER is
+        // In the order `ghul-llvm` links them, on either side of the program.
+        _START_FILES: ARRAY[string] static => ["crt1.o", "crti.o"]
+        _RUNTIME: ARRAY[string] static => [
+            "libghul.a", "libtommath.a", "libgc-parallel.a", "libbacktrace.a", "libunwind.a", "libc.a", "libclang_rt.builtins.a",
+            "crtn.o"
+        ]
+
+        /// Links `object` into the executable `output`, throwing
+        /// `LinkFailedException` if it can't.
+        ///
+        /// - object: the contents of an object holding the program's code and data
+        /// - output: the file to write
+        link(object: ARRAY[ubyte], output: string) static is
+            let runtime = _runtime_directory
+            let linker = Link.LINKER(true, long(Link.BASE))
+
+            try
+                for name in _START_FILES do
+                    _add(linker, Path.combine(runtime, name))
+                od
+
+                linker.add("the program", object)
+
+                for path in IoC.CONTAINER.instance.build_flags.native_inputs do
+                    _add(linker, path)
+                od
+
+                for name in IoC.CONTAINER.instance.build_flags.native_libraries do
+                    _add(linker, _find_library(name))
+                od
+
+                for name in _RUNTIME do
+                    _add(linker, Path.combine(runtime, name))
+                od
+
+                let executable = linker.finish()
+
+                // Writing over a program that is running fails.
+                File.delete(output)
+                File.write_all_bytes(output, executable)
+            catch failed: Link.LinkException
+                throw LinkFailedException("the link failed: {_with_undefined_named(failed.message)}")
+            catch failed: IO.IOException
+                throw LinkFailedException("can't write {output}: {failed.message}")
+            yrt
+
+            if Link.set_mode(output, 0x1ED) != 0 then
+                throw LinkFailedException("can't make {output} executable")
+            fi
+        si
+
+        _add(linker: Link.LINKER, path: string) static is
+            let bytes: ARRAY[ubyte] mut
+
+            try
+                bytes = File.read_all_bytes(path)
+            catch failed: IO.IOException
+                throw LinkFailedException("can't read {path}: {failed.message}")
+            yrt
+
+            linker.add(path, bytes)
+        si
+
+        // Gives each undefined symbol a line of its own, as LLD does, which
+        // `EXTERN_SYMBOLS` reads to find its declaration.
+        _with_undefined_named(message: string) -> string static is
+            let prefix = "undefined: "
+
+            if !message.starts_with(prefix) then
+                return message
+            fi
+
+            return message.substring(prefix.length).split(", ") |> Ghul.Pipes.map(name => "undefined symbol: {name}") |> Ghul.Pipes.join("\n")
+        si
+
+        _find_library(name: string) -> string static is
+            let directories = LIST[string]()
+
+            if let first = Driver.COMPILER_ENVIRONMENT.llvm_runtime then
+                directories.add(first)
+            fi
+
+            directories.add_range(IoC.CONTAINER.instance.build_flags.native_library_paths)
+
+            for directory in directories do
+                let path = Path.combine(directory, "lib{name}.a")
+
+                if File.exists(path) then
+                    return path
+                fi
+            od
+
+            throw LinkFailedException("lib{name}.a isn't in any directory that --native-library-path gives")
+        si
+
+        // The directory of the C runtime beside `ghul-llvm`.
+        _runtime_directory: string static is
+            let tool = _tool
+
+            if !tool? then
+                throw LinkFailedException("ghul-llvm isn't on the path, and a program built without LLVM still links the C runtime beside it; GHUL_LLVM can name it")
+            fi
+
+            let release = Path.get_directory_name(Path.get_directory_name(Path.get_full_path(tool)) ?? "") ?? ""
+            let result = Path.combine(release, "lib", "x86_64-unknown-linux-musl")
+
+            for name in _START_FILES |> Ghul.Pipes.cat(_RUNTIME) do
+                if !File.exists(Path.combine(result, name)) then
+                    throw LinkFailedException("the C runtime for x86-64 isn't beside {tool}: {Path.combine(result, name)} is missing")
+                fi
+            od
+
+            return result
+        si
+
+        // The path of `ghul-llvm`, or null if there isn't one.
+        _tool: string? static is
+            let named = Driver.COMPILER_ENVIRONMENT.llvm_linker ?? "ghul-llvm"
+
+            if named.contains('/') then
+                return named
+            fi
+
+            for directory in (Driver.COMPILER_ENVIRONMENT.search_path ?? "").split([':']) do
+                let path = Path.combine(directory, named)
+
+                if directory !~ "" /\ File.exists(path) then
+                    return path
+                fi
+            od
+
+            return null
+        si
+    si
+si

@@ -1,0 +1,150 @@
+namespace X86 is
+    use Collections.LIST
+
+    use LLVM.Value
+
+    /// Writes an LLVM module's globals into an object, without LLVM.
+    ///
+    /// Integers of up to 64 bits, floating point values, strings of bytes, null, zero and
+    /// the addresses of symbols are supported, and structs and arrays of
+    /// them.
+    class DATA_WRITER is
+        _object: ELF_OBJECT
+        _layout: LAYOUT
+
+        // The value being written.
+        _contents: BYTE_BUFFER
+        _addresses: LIST[(offset: int, symbol: string)]
+
+        /// - module: the module the globals belong to
+        /// - object: where they are added
+        init(module: LLVM.MODULE, object: ELF_OBJECT) is
+            _object = object
+            _layout = LAYOUT(module)
+            _contents = BYTE_BUFFER()
+            _addresses = LIST[(offset: int, symbol: string)]()
+        si
+
+        /// Adds a global that has an initializer to the object. Throws
+        /// `UnsupportedException` if its value or linkage isn't supported.
+        write(global: LLVM.GLOBAL_VARIABLE) is
+            let is_local =
+                case global.linkage
+                when LLVM.Linkage.PRIVATE, LLVM.Linkage.INTERNAL then true
+                when LLVM.Linkage.EXTERNAL then false
+                else throw UnsupportedException("{global.name}: {global.linkage} data")
+                esac
+
+            _contents = BYTE_BUFFER()
+            _addresses = LIST[(offset: int, symbol: string)]()
+
+            try
+                _write(global.initializer!, global.type)
+            catch unsupported: UnsupportedException
+                throw UnsupportedException("{global.name}: {unsupported.message}")
+            yrt
+
+            let natural = _layout.alignment_of(global.type)
+            let alignment = if global.alignment > natural then global.alignment else natural fi
+
+            _object.add_data(global.name, is_local, global.is_constant, alignment, _contents, _addresses)
+        si
+
+        // Writes a value as `type`, which is what decides its size.
+        _write(value: Value, type: LLVM.Type) is
+            let resolved = _layout.resolve(type)
+
+            case value
+            when _: Value.NULL then _write_zeros(resolved)
+            when _: Value.ZERO then _write_zeros(resolved)
+            when _: Value.UNDEF then _write_zeros(resolved)
+            when _: Value.POISON then _write_zeros(resolved)
+            when global: Value.GLOBAL then
+                _expect(isa LLVM.Type.POINTER(resolved), "an address", resolved)
+                _addresses.add((offset = _contents.length, symbol = global.name))
+                _contents.write_64(0L)
+            when integer: Value.INTEGER then
+                if let (width): LLVM.Type.INTEGER = resolved then
+                    _write_low_bytes(_low_bits(integer.value, width), _layout.size_of(resolved))
+                else
+                    _expect(false, "an integer", resolved)
+                fi
+            when floating: Value.FLOATING then
+                _expect(
+                    isa LLVM.Type.DOUBLE(resolved) \/ isa LLVM.Type.FLOAT(resolved) \/ isa LLVM.Type.HALF(resolved),
+                    "a floating point value",
+                    resolved)
+                _write_low_bytes(cast long(floating.bits), _layout.size_of(resolved))
+            when text: Value.STRING then
+                _expect(_layout.size_of(resolved) == text.bytes.count, "{text.bytes.count} bytes", resolved)
+                _contents.write(text.bytes)
+            when aggregate: Value.AGGREGATE then _write_elements(aggregate.elements, resolved)
+            when local: Value.LOCAL then throw UnsupportedException("the local value {local.name}")
+            esac
+        si
+
+        _write_elements(elements: ARRAY[Value], type: LLVM.Type) is
+            case type
+            when array: LLVM.Type.ARRAY then
+                _expect(elements.count == array.count, "{elements.count} elements", type)
+
+                for element in elements do
+                    _write(element, array.element)
+                od
+            when structure: LLVM.Type.STRUCT then
+                _expect(elements.count == structure.fields.count, "{elements.count} fields", type)
+
+                let start = _contents.length
+
+                for (i, contained) in structure.fields |> Ghul.Pipes.index() do
+                    if !structure.packed then
+                        _pad(start, _layout.alignment_of(contained))
+                    fi
+
+                    _write(elements[i], contained)
+                od
+
+                _pad(start, _layout.alignment_of(structure))
+            else
+                throw UnsupportedException("a constant {type.get_type()}")
+            esac
+        si
+
+        // Writes zeros until the length of what follows `start` is a multiple
+        // of `alignment`.
+        _pad(start: int, alignment: int) is
+            while (_contents.length - start) % alignment != 0 do
+                _contents.write_8(0)
+            od
+        si
+
+        _write_zeros(type: LLVM.Type) is
+            _contents.write_zeros(_layout.size_of(type))
+        si
+
+        _write_low_bytes(bits: long, count: int) is
+            for i in 0..count do
+                _contents.write_8(cast int((bits >> (i * 8)) & 0xFFL))
+            od
+        si
+
+        // The low `width` bits of a value, which can be given as signed or
+        // unsigned.
+        _low_bits(value: bigint, width: int) -> long is
+            let modulus = bigint.one << width
+            let reduced mut = value % modulus
+
+            if reduced < bigint.zero then
+                reduced = reduced + modulus
+            fi
+
+            return long(if reduced >= bigint.one << 63 then reduced - modulus else reduced fi)
+        si
+
+        _expect(is_right: bool, found: string, type: LLVM.Type) is
+            if !is_right then
+                throw UnsupportedException("{found} as a {type.get_type()}")
+            fi
+        si
+    si
+si

@@ -1,0 +1,190 @@
+namespace X86.UnitTests is
+    use X86
+
+    use Ghul.Pipes
+
+    use LLVM.GLOBAL_VARIABLE
+    use LLVM.Linkage
+    use LLVM.MODULE
+    use LLVM.Types
+    use LLVM.Value
+    use LLVM.Values
+
+    use Assertions
+
+    class DATA_WRITER_TESTS is
+        init() is si
+
+        _i8s(count: int) -> LLVM.Type => LLVM.Type.ARRAY(count, Types.i8)
+
+        // The object file that holds one global.
+        _object_of(type: LLVM.Type, value: Value, is_constant: bool) -> ARRAY[ubyte] =>
+            _object_of(MODULE(), GLOBAL_VARIABLE("data", type, value, is_constant))
+
+        _object_of(module: MODULE, global: GLOBAL_VARIABLE) -> ARRAY[ubyte] is
+            let object = ELF_OBJECT()
+
+            DATA_WRITER(module, object).write(global)
+
+            return object.to_array()
+        si
+
+        _read(bytes: ARRAY[ubyte], at: int, count: int) -> long is
+            let result mut = 0L
+
+            for i in 0..count do
+                result = result | (long(int(bytes[at + i])) << (i * 8))
+            od
+
+            return result
+        si
+
+        // A 64-bit field of a section's header: 24 for where it starts, 32
+        // for its size and 48 for its alignment.
+        _header(bytes: ARRAY[ubyte], section: int, field: int) -> int =>
+            int(_read(bytes, int(_read(bytes, 40, 8)) + section * 64 + field, 8))
+
+        _size(bytes: ARRAY[ubyte], section: int) -> int => _header(bytes, section, 32)
+
+        _contents(bytes: ARRAY[ubyte], section: int) -> string is
+            let start = _header(bytes, section, 24)
+
+            return start..(start + _size(bytes, section)) |> map(i => int(bytes[i]).to_string("x2")) |> string(" ")
+        si
+
+        _constant(type: LLVM.Type, value: Value) -> string => _contents(_object_of(type, value, true), CONSTANTS)
+
+        CONSTANTS: int => 8
+        CONSTANT_ADDRESSES: int => 9
+        VARIABLES: int => 10
+        VARIABLE_ADDRESSES: int => 11
+        ZEROED: int => 12
+
+        @test()
+        write__of_integers__writes_each_at_the_width_of_its_type() is
+            are_equal("01", _constant(Types.i1, Values.boolean(true)))
+            are_equal("ff", _constant(Types.i8, Values.integer(Types.i8, bigint(-1))))
+            are_equal("ff", _constant(Types.i8, Values.integer(Types.i8, bigint(255))))
+            are_equal("34 12", _constant(Types.i16, Values.integer(Types.i16, bigint(0x1234))))
+            are_equal("fe ff ff ff", _constant(Types.i32, Values.i32(-2)))
+            are_equal("ff ff ff ff ff ff ff 7f", _constant(Types.i64, Values.i64(0x7FFF_FFFF_FFFF_FFFFL)))
+            are_equal("ff ff ff ff ff ff ff ff", _constant(Types.i64, Values.integer(Types.i64, (bigint.one << 64) - bigint.one)))
+        si
+
+        @test()
+        write__of_floating_point_values__writes_their_bits() is
+            are_equal("00 00 00 00 00 00 f8 3f", _constant(LLVM.Type.DOUBLE, Values.of_double(1.5)))
+            are_equal("00 00 c0 bf", _constant(LLVM.Type.FLOAT, Values.of_single(-1.5s)))
+            are_equal("00 3e", _constant(LLVM.Type.HALF, Values.of_half(0x3E00us)))
+        si
+
+        @test()
+        write__of_a_struct__pads_its_fields_and_its_end() is
+            let type = Types.structure([Types.i8, Types.i32, Types.i16])
+            let value = Value.AGGREGATE([Values.integer(Types.i8, bigint(1)), Values.i32(2), Values.integer(Types.i16, bigint(3))], type)
+
+            are_equal("01 00 00 00 02 00 00 00 03 00 00 00", _constant(type, value))
+        si
+
+        @test()
+        write__of_a_struct_inside_a_packed_one__pads_it_from_its_own_start() is
+            let inner = Types.structure([Types.i8, Types.i16])
+            let outer = LLVM.Type.STRUCT([Types.i8, inner], true)
+            let value = Value.AGGREGATE([Values.integer(Types.i8, bigint(1)), Values.integer(Types.i16, bigint(2))], inner)
+
+            are_equal("07 01 00 02 00", _constant(outer, Value.AGGREGATE([Values.integer(Types.i8, bigint(7)), value], outer)))
+        si
+
+        @test()
+        write__of_a_named_type__uses_the_type_it_stands_for() is
+            let module = MODULE()
+            let named = LLVM.Type.NAMED("pair")
+            let value = Value.AGGREGATE([Values.integer(Types.i8, bigint(1)), Values.i32(2)], named)
+
+            module.add_type("pair", Types.structure([Types.i8, Types.i32]))
+
+            are_equal("01 00 00 00 02 00 00 00", _contents(_object_of(module, GLOBAL_VARIABLE("data", named, value, true)), CONSTANTS))
+        si
+
+        @test()
+        write__of_an_array_of_strings_and_zeros__writes_every_byte() is
+            let type = LLVM.Type.ARRAY(2, _i8s(3))
+
+            are_equal("61 62 00 00 00 00", _constant(type, Value.AGGREGATE([Values.c_string("ab", true), Values.zero(_i8s(3))], type)))
+        si
+
+        @test()
+        write__of_an_address__leaves_a_relocation_for_it() is
+            let type = Types.structure([Types.i32, Types.pointer])
+            let bytes = _object_of(type, Value.AGGREGATE([Values.i32(1), Values.global("elsewhere")], type), true)
+            let relocation = _header(bytes, CONSTANT_ADDRESSES, 24)
+
+            are_equal("01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", _contents(bytes, CONSTANTS))
+            are_equal(24, _size(bytes, CONSTANT_ADDRESSES))
+            are_equal(8L, _read(bytes, relocation, 8))
+            are_equal(1L, _read(bytes, relocation + 8, 4))
+            are_equal(0L, _read(bytes, relocation + 16, 8))
+        si
+
+        @test()
+        write__of_a_variable__goes_in_the_section_for_its_value() is
+            let zeroed = _object_of(Types.i64, Values.i64(0L), false)
+            let initialized = _object_of(Types.i64, Values.i64(5L), false)
+            let address = _object_of(Types.pointer, Values.global("elsewhere"), false)
+
+            are_equal(8, _size(zeroed, ZEROED))
+            are_equal(0, _size(zeroed, VARIABLES))
+            are_equal(8, _size(initialized, VARIABLES))
+            are_equal(0, _size(initialized, ZEROED))
+            are_equal(8, _size(address, VARIABLES))
+            are_equal(24, _size(address, VARIABLE_ADDRESSES))
+        si
+
+        @test()
+        write__of_several_globals__aligns_each_and_the_section() is
+            let module = MODULE()
+            let object = ELF_OBJECT()
+            let writer = DATA_WRITER(module, object)
+            let aligned = GLOBAL_VARIABLE("aligned", Types.i8, Values.integer(Types.i8, bigint(2)), true)
+
+            aligned.alignment = 4
+
+            writer.write(GLOBAL_VARIABLE("first", Types.i8, Values.integer(Types.i8, bigint(1)), true))
+            writer.write(aligned)
+            writer.write(GLOBAL_VARIABLE("last", Types.i64, Values.i64(3L), true))
+
+            let bytes = object.to_array()
+
+            are_equal("01 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00", _contents(bytes, CONSTANTS))
+            are_equal(8, _header(bytes, CONSTANTS, 48))
+        si
+
+        @test()
+        undefined__with_data__is_what_neither_functions_nor_data_define() is
+            let module = MODULE()
+            let object = ELF_OBJECT()
+            let writer = DATA_WRITER(module, object)
+
+            writer.write(GLOBAL_VARIABLE("first", Types.pointer, Values.global("second"), true))
+            writer.write(GLOBAL_VARIABLE("second", Types.pointer, Values.global("elsewhere"), true))
+
+            are_equal("elsewhere", object.undefined |> string(","))
+        si
+
+        @test()
+        write__of_a_value_that_does_not_fit_its_type__throws() is
+            assert throws(() -> void is _constant(Types.i32, Values.of_double(1.0)); si).starts_with("data: a floating point value")
+            assert throws(() -> void is _constant(_i8s(2), Values.c_string("abc", false)); si).starts_with("data: 3 bytes")
+            assert throws(() -> void is _constant(Types.i64, Values.global("elsewhere")); si).starts_with("data: an address")
+        si
+
+        @test()
+        write__of_a_linkage_only_cells_use__throws() is
+            let global = GLOBAL_VARIABLE("data", Types.i8, Values.zero(Types.i8), true)
+
+            global.linkage = Linkage.WEAK
+
+            assert throws(() -> void is _object_of(MODULE(), global); si).starts_with("data: ")
+        si
+    si
+si
