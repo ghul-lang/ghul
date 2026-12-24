@@ -1,7 +1,7 @@
 # x86-64 code generator
 
 Compiles functions of the LLVM module model in `../llvm` to x86-64 machine
-code for Linux, and writes them as an ELF object. No part of LLVM is used.
+code for Linux, and writes them as an ELF object. It doesn't use any part of LLVM.
 The compiler uses LLVM unless you pass `--x86-codegen`. With that option LLVM
 still writes the program's data and links it. With `--x86-no-llvm` this
 library writes the data too, and `ghul-link` links the program.
@@ -24,7 +24,7 @@ library writes the data too, and `ghul-link` links the program.
 - `if_converter.ghul` - `IF_CONVERTER`, which the simplifier uses to replace a
   branch around a little arithmetic with conditional moves.
 - `field_values.ghul` - `FIELD_VALUES`, which the simplifier uses to read a
-  field again only where what it holds could have changed.
+  field again only if what it holds could have changed.
 - `promotion.ghul` - `PROMOTION`, which finds the `alloca`s that can be
   registers.
 - `instruction_selector.ghul` - `INSTRUCTION_SELECTOR`, an LLVM function to
