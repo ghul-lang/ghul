@@ -279,7 +279,7 @@ A check that fails in this code stops the program with status 134 instead of thr
 
 The same function still throws an exception when other code calls it, unless you mark it as well.
 
-On .NET and on wasm, in a REPL session, and with `--x86-codegen`, the compiler accepts `@no_allocate()` and doesn't check it.
+On .NET and on wasm, and in a REPL session, the compiler accepts `@no_allocate()` and doesn't check it. With `--x86-codegen`, `--x86-no-llvm` or `--x86-object`, the compiler reports an error if the program calls a function that you put `@no_allocate()` on, because only `ghul-llvm` can check it.
 
 ## functions C calls
 
