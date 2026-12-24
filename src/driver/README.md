@@ -101,6 +101,10 @@ records it, and the driver throws `LIBRARY_BODY_MISSED`, resets
 and the errors are then those of an ordinary build. The second build also gives
 the warning `unreached-body-needed`, so a test that doesn't expect it fails.
 
+The compiler ignores the option for .NET, with `--rtti` or `--rtti-roots`, and
+in a build that isn't one executable from the whole program. The driver warns
+about that, except when `@@rtti()` in a source file is the cause.
+
 `--miss-library-function <qualified name>` leaves a function out even where the
 program reaches it. It is for testing the second build.
 
