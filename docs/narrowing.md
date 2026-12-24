@@ -125,6 +125,49 @@ fi
 
 To fix the error, test the value inside the loop, or copy it into a local variable before the loop. If the loop's source is a pipe, such as `xs |> map(f)`, the functions in the pipe are part of the body.
 
+If nothing in the program can set a field, a property or a shared local to `null`, a presence fact about it lasts across every call, every store and every pass of a loop. The compiler counts every assignment in the program, including those in constructors. A type fact lasts in the same way if nothing assigns the member at all. In a library, a member that code outside the library can assign doesn't qualify. If your program sets members through reflection, no member qualifies.
+
+A function literal can run later than the code around it, when the value could have changed. A fact about a field, a property or a shared local holds inside the literal if the compiler can prove one of these:
+
+- nothing in the program can end the fact, as described above
+- the literal can't run after something that ends the fact
+
+The second is true of a literal that is used up in the expression it is written in: you call it there, or pass it to a function that calls it and doesn't keep it. A pipe is used up when a loop, `each`, a function such as `sum` or `join`, or a collection constructor such as `LIST` reads it to the end.
+
+```ghul
+class REPORT is
+    name: string? public;
+
+    clear() is name = null; si
+
+    write(items: int[]) is
+        if name? then
+            items |> each(i => write_line("{name.length} {i}"));    // fine: `each` calls it now
+
+            let later = () => name.length;                          // error: `clear` can run first
+        fi
+    si
+si
+```
+
+To fix the error, copy the value into a local variable and use the local in the literal:
+
+```ghul
+if let present = name then
+    let later = () => present.length;
+fi
+```
+
+The same rules apply to other code that runs later:
+
+| code | when a fact from before it holds |
+| --- | --- |
+| a function literal or a lazy comprehension | nothing can end the fact, or the literal is used up in its own expression |
+| a local function | nothing can end the fact |
+| the code after a `yield` or an `await` | nothing can end the fact |
+
+If a function calls its own argument, the compiler judges each call to it by what you pass. After `items |> each(i => clear())`, a fact about `name` has ended. After `items |> each(i => write_line("{i}"))`, it still holds.
+
 Testing the value again re-establishes the fact, whatever calls came before. A presence test, an unwrap `!`, a coalescing `?.`, an `isa` test and an `if let` all check the value at run time. So in `if _f? /\ mutate() then`, when the compiler cannot prove that `mutate` leaves `_f` unchanged, `_f` has its declared type `string?` in the branch. Passing `_f` where a `string` is required is an error there, `_f.length` is an error, and `_f!.length` is valid. The editor marks the call that ended the fact with a `◄` hint, which names what the call can change.
 
 The compiler decides whether a call leaves a fact unchanged member by member, after the whole program has compiled:
