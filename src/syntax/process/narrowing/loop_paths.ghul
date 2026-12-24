@@ -1,0 +1,139 @@
+namespace Syntax.Process is
+    // A `break` or a `continue`, by the loop it goes to, and the point in
+    // the walk it was reached at.
+    class LOOP_EXIT(target: Trees.Node, is_continue: bool, at: EFFECTS_MARK) is
+        at: EFFECTS_MARK public
+    si
+
+    // A stretch of a walk that control doesn't fall out of the end of, so
+    // that what it does is followed only by an exit in it.
+    class DEAD_END(from: EFFECTS_MARK, to: EFFECTS_MARK, exits: Collections.LIST[LOOP_EXIT]) is
+        from: EFFECTS_MARK public
+
+        // What comes before `at` in this stretch can go on from there, so
+        // the stretch starts after it.
+        start_after(at: EFFECTS_MARK) is
+            from = LOOP_PATHS.later(from, at)
+        si
+    si
+
+    // Which calls and stores of a loop's body can be followed by another
+    // pass of the loop. All of them are, except those in a statement list
+    // that always leaves the loop: by a `return`, a `throw`, a `break`, or
+    // a `continue` of a loop outside it.
+    class LOOP_PATHS is
+        _dead_ends: Collections.LIST[DEAD_END]
+        _exits: Collections.LIST[LOOP_EXIT]
+
+        init() is
+            _dead_ends = Collections.LIST[DEAD_END]()
+            _exits = Collections.LIST[LOOP_EXIT]()
+        si
+
+        clear() is
+            _dead_ends.clear()
+            _exits.clear()
+        si
+
+        later(a: EFFECTS_MARK, b: EFFECTS_MARK) -> EFFECTS_MARK static =>
+            EFFECTS_MARK(
+                if a.crossing > b.crossing then a.crossing else b.crossing fi,
+                if a.store > b.store then a.store else b.store fi)
+
+        _is_since(at: EFFECTS_MARK, mark: EFFECTS_MARK) -> bool static =>
+            at.crossing >= mark.crossing /\ at.store >= mark.store
+
+        exit_count: int => _exits.count
+
+        note_exit(target: Trees.Node, is_continue: bool, at: EFFECTS_MARK) is
+            _exits.add(LOOP_EXIT(target, is_continue, at))
+        si
+
+        // Control doesn't fall out of the end of what was walked between
+        // `from` and `to`.
+        note_dead_end(from: EFFECTS_MARK, to: EFFECTS_MARK) is
+            if from.crossing == to.crossing /\ from.store == to.store then
+                return
+            fi
+
+            let exits = Collections.LIST[LOOP_EXIT]()
+
+            for e in _exits do
+                if _is_since(e.at, from) then
+                    exits.add(LOOP_EXIT(e.target, e.is_continue, e.at))
+                fi
+            od
+
+            _dead_ends.add(DEAD_END(from, to, exits))
+        si
+
+        // The walk has left something that a `return` or a `throw` in it
+        // may only go to the end of, such as a function literal or the
+        // body of a `try`, so nothing in it is known to leave a loop
+        // around it.
+        forget_dead_ends_since(mark: EFFECTS_MARK) is
+            // from the last, since what is removed moves the ones after it
+            let last = _dead_ends.count - 1
+
+            for i in 0::last do
+                let index = last - i
+
+                if _is_since(_dead_ends[index].to, mark) /\ !_is_since(mark, _dead_ends[index].to) then
+                    _dead_ends.remove_at(index)
+                fi
+            od
+        si
+
+        // The stretches walked since `mark`, the start of `loop`, that no
+        // other pass of it follows.
+        last_in(loop: Trees.Node, mark: EFFECTS_MARK) -> Collections.LIST[DEAD_END] is
+            let result = Collections.LIST[DEAD_END]()
+
+            for dead_end in _dead_ends do
+                if _is_since(dead_end.from, mark) then
+                    let last = DEAD_END(dead_end.from, dead_end.to, dead_end.exits)
+
+                    for e in dead_end.exits do
+                        if e.is_continue /\ e.target == loop then
+                            last.start_after(e.at)
+                        fi
+                    od
+
+                    result.add(last)
+                fi
+            od
+
+            return result
+        si
+
+        // The walk of `loop`, which started at `mark`, is over at `end`.
+        // An exit to it leads to its next pass or the code after it. An
+        // exit from it to a loop outside can follow anything it does,
+        // because an earlier pass comes before a later one.
+        leave_loop(loop: Trees.Node, mark: EFFECTS_MARK, end: EFFECTS_MARK) is
+            for dead_end in _dead_ends do
+                if _is_since(dead_end.from, mark) then
+                    for e in dead_end.exits do
+                        if e.target == loop then
+                            dead_end.start_after(e.at)
+                        fi
+                    od
+                fi
+            od
+
+            // from the last, since what is removed moves the ones after it
+            let last = _exits.count - 1
+
+            for i in 0::last do
+                let index = last - i
+                let e = _exits[index]
+
+                if e.target == loop then
+                    _exits.remove_at(index)
+                elif _is_since(e.at, mark) then
+                    e.at = end
+                fi
+            od
+        si
+    si
+si
