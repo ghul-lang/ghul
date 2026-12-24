@@ -1717,6 +1717,8 @@ namespace IR.LLVMTarget is
 
                 _start(absent)
 
+                _note_failed_check("No value is present.")
+
                 let message = Values.Literal.STRING("Nullable object must have a value.", IoC.CONTAINER.instance.innate_symbol_lookup.get_string_type())
 
                 // Where the program has no such class, what is thrown carries
@@ -4421,6 +4423,8 @@ namespace IR.LLVMTarget is
             let call_type = LLVM.Type.FUNCTION(result_type, declared_parameters, import.is_variadic)
             let callee = strings.runtime(import.name, result_type, declared_parameters)
 
+            LLVM_NO_ALLOCATE.add(callee, function)
+
             // A small argument is extended to a register, as clang does for
             // the callee that relies on it, and the attribute saying so is
             // the call's own. A small result is not marked extended: a
@@ -5025,6 +5029,7 @@ namespace IR.LLVMTarget is
             thrower.attributes.add(LLVM.Attribute.FLAG("cold"))
             thrower.attributes.add(LLVM.Attribute.FLAG("noreturn"))
             thrower.attributes.add(LLVM.Attribute.FLAG("noinline"))
+            thrower.attributes.add(LLVM.Attribute.STRING(LLVM_NO_ALLOCATE.CHECK_FAILED, _failure_text(kind)))
 
             let entry = thrower.add_block("entry")
             let exception =
@@ -5036,6 +5041,26 @@ namespace IR.LLVMTarget is
 
             return _module.add_function(thrower)
         si
+
+        // Tells ghul-llvm that a check has failed here, ahead of the code
+        // that makes what is thrown. Where nothing can allocate it stops the
+        // program instead.
+        _note_failed_check(what: string) is
+            if let strings = _strings /\ strings.has_no_allocate then
+                _current.call(strings.check_failing, [strings.c_text(what)])
+            fi
+        si
+
+        // What a program says as it stops for a failure of `kind`.
+        _failure_text(kind: Semantic.Lookups.RuntimeException) -> string static =>
+            case kind
+            when Semantic.Lookups.RuntimeException.NULL_REFERENCE then "Null reference."
+            when Semantic.Lookups.RuntimeException.INVALID_CAST then "Invalid cast."
+            when Semantic.Lookups.RuntimeException.INDEX_OUT_OF_RANGE then "Index out of range."
+            when Semantic.Lookups.RuntimeException.DIVIDE_BY_ZERO then "Division by zero."
+            when Semantic.Lookups.RuntimeException.OVERFLOW then "Arithmetic overflow."
+            else Semantic.Lookups.RUNTIME_EXCEPTIONS.name_of(kind)
+            esac
 
         // The exception a runtime operation makes, or null where it makes
         // none.
@@ -5075,6 +5100,8 @@ namespace IR.LLVMTarget is
         // Throws a new instance of the core library's exception class for
         // `kind`, made by its constructor taking nothing.
         _throw_new(kind: Semantic.Lookups.RuntimeException) is
+            _note_failed_check(_failure_text(kind))
+
             if let constructor = IR.Program.CORE_LIBRARY.constructor(IR.Program.CORE_LIBRARY.exception_class(kind), []) then
                 if let exception = _construct(constructor, LIST[Value](), Semantic.Lookups.RUNTIME_EXCEPTIONS.name_of(kind)) then
                     _throw(exception)
@@ -7033,6 +7060,10 @@ namespace IR.LLVMTarget is
         /// catch, throws on the exception the catch caught.
         visit(thrown: Values.THROW) is
             if let exception = thrown.exception then
+                if let what = thrown.failed_check then
+                    _note_failed_check(what)
+                fi
+
                 if let value = _value_of(exception) then
                     _throw(value)
                 fi

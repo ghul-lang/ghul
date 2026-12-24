@@ -1,4 +1,6 @@
 namespace Syntax.Process is
+    use Ghul.Pipes
+
     use Logging.Logger
     use Source.LOCATION
     use Semantic.Types.Type
@@ -134,6 +136,14 @@ namespace Syntax.Process is
         // obligation), and the retry re-walks the same calls anyway.
         _crossing_log: Collections.LIST[CROSSING]
 
+        // The stores made since the body's walk began, beside the crossings.
+        _store_log: Collections.LIST[HEAP_STORE]
+
+        _loop_paths: LOOP_PATHS
+
+        // Where the walk of each open function literal began in the logs.
+        _literal_marks: Collections.LIST[EFFECTS_MARK]
+
         // The crossing-log count at the moment each condition-leaf
         // test expression was first compiled — an `isa`, a `?`, a
         // null-comparison. The condition analyzer reads it back when
@@ -147,6 +157,9 @@ namespace Syntax.Process is
         init(logger: Logger) is
             _logger = logger
             _crossing_log = Collections.LIST[CROSSING]()
+            _store_log = Collections.LIST[HEAP_STORE]()
+            _loop_paths = LOOP_PATHS()
+            _literal_marks = Collections.LIST[EFFECTS_MARK]()
             _test_site_marks = Collections.MAP[Trees.Expressions.Expression, int]()
             _current_env = NARROW_ENV()
             _declared = Collections.MAP[Symbol, Type]()
@@ -241,6 +254,7 @@ namespace Syntax.Process is
             fi
 
             _literal_impure_stack.add(false)
+            _literal_marks.add(effects_mark)
         si
 
         pop_literal_frame() -> bool is
@@ -250,6 +264,11 @@ namespace Syntax.Process is
 
             let result = stack[stack.count - 1]
             stack.remove_at(stack.count - 1)
+
+            // a `return` in the literal ends only the literal
+            _loop_paths.forget_dead_ends_since(_literal_marks[_literal_marks.count - 1])
+            _literal_marks.remove_at(_literal_marks.count - 1)
+
             return result
         si
 
@@ -285,6 +304,9 @@ namespace Syntax.Process is
             fi
 
             _crossing_log.clear()
+            _store_log.clear()
+            _loop_paths.clear()
+            _literal_marks.clear()
             _test_site_marks.clear()
 
             // Speculation baselines are balanced by the `speculate_then_*`
@@ -805,6 +827,155 @@ namespace Syntax.Process is
             return null
         si
 
+        // Log a call that no expression in the source stands for, such as
+        // the one a loop makes to its iterator, for the loop it is in.
+        note_implicit_call(location: LOCATION, callee: Semantic.Symbols.Function?) is
+            _crossing_log.add(CROSSING(location, callee))
+        si
+
+        effects_mark: EFFECTS_MARK => EFFECTS_MARK(_crossing_log.count, _store_log.count)
+
+        // A `break` or a `continue` to `target`, where it resolved to a loop.
+        note_loop_exit(target: Trees.Node?, is_continue: bool) is
+            if target? then
+                _loop_paths.note_exit(target, is_continue, effects_mark)
+            fi
+        si
+
+        loop_exit_count: int => _loop_paths.exit_count
+
+        // The walk of a statement list that began at `mark` is over.
+        note_list_end(mark: EFFECTS_MARK) is
+            if is_unreachable then
+                _loop_paths.note_dead_end(mark, effects_mark)
+            fi
+        si
+
+        // A `return` or a `throw` walked since `mark` may go no further
+        // than here.
+        forget_dead_ends_since(mark: EFFECTS_MARK) is
+            _loop_paths.forget_dead_ends_since(mark)
+        si
+
+        // What the walk of `loop` has done since `mark` that another pass
+        // of it can follow.
+        _repeated_effects_since(loop: Trees.Node, mark: EFFECTS_MARK) -> LOOP_EFFECTS is
+            let dead_ends = _loop_paths.last_in(loop, mark)
+
+            let crossings = Collections.LIST[CROSSING]()
+            let stores = Collections.LIST[HEAP_STORE]()
+
+            for i in mark.crossing.._crossing_log.count do
+                if !(dead_ends |> any(d => d.from.crossing <= i /\ i < d.to.crossing)) then
+                    crossings.add(_crossing_log[i])
+                fi
+            od
+
+            for i in mark.store.._store_log.count do
+                if !(dead_ends |> any(d => d.from.store <= i /\ i < d.to.store)) then
+                    stores.add(_store_log[i])
+                fi
+            od
+
+            return LOOP_EFFECTS(crossings, stores)
+        si
+
+        // What the walk has done since `mark`.
+        effects_since(mark: EFFECTS_MARK) -> LOOP_EFFECTS is
+            let crossings = Collections.LIST[CROSSING](_crossing_log.count - mark.crossing)
+            let stores = Collections.LIST[HEAP_STORE](_store_log.count - mark.store)
+
+            for i in mark.crossing.._crossing_log.count do
+                crossings.add(_crossing_log[i])
+            od
+
+            for i in mark.store.._store_log.count do
+                stores.add(_store_log[i])
+            od
+
+            return LOOP_EFFECTS(crossings, stores)
+        si
+
+        // End in `env`, the facts held at the start of a pass of the loop
+        // at `loop_location`, or after its last, whatever `effects`, what
+        // the loop did when it was walked, can end.
+        end_facts_at_loop(loop_location: LOCATION, env: NARROW_ENV, effects: LOOP_EFFECTS?) is
+            if !effects? then
+                return
+            fi
+
+            for store in effects.stores do
+                env.end_facts_at_store(store.member)
+            od
+
+            KILL_LEDGER.current_loop = loop_location
+
+            for crossing in effects.crossings do
+                env.note_crossing_at(crossing, _crossing_log.count)
+            od
+
+            KILL_LEDGER.current_loop = null
+        si
+
+        // The walk of `loop` has finished. Its passes start with the facts
+        // in `env`, and `repeated` is what runs on each of them. End in
+        // `env` what the loop did since `mark`, for the code after it, and
+        // return what another pass can follow, for the loop's next walk.
+        // Null when there was no fact it could end.
+        finish_loop(loop: Trees.Node, repeated: Trees.Node, env: NARROW_ENV, mark: EFFECTS_MARK) -> LOOP_EFFECTS? is
+            let targets = Collections.LIST(env.heap_fact_variables)
+
+            let result: LOOP_EFFECTS? mut = null
+
+            if targets.count > 0 then
+                let effects = _repeated_effects_since(loop, mark)
+
+                _check_loop_facts(repeated, env, targets, effects)
+                end_facts_at_loop(loop.location, env, effects_since(mark))
+
+                result = effects
+            fi
+
+            _loop_paths.leave_loop(loop, mark, effects_mark)
+
+            return result
+        si
+
+        // If the walk started a pass with a fact that what it then did can
+        // end, it is inexact: record that, so that the body is walked
+        // again with these effects known. A fact about something the loop
+        // doesn't mention can't have been relied on in it.
+        _check_loop_facts(loop: Trees.Node, env: NARROW_ENV, targets: Collections.LIST[Symbol], effects: LOOP_EFFECTS) is
+            let mentioned = NAME_MENTION_SCANNER().names_in(loop)
+
+            for store in effects.stores do
+                for target in env.facts_ended_by_store(store.member) do
+                    if mentioned.contains(target.name) then
+                        // no callee: no solve can show the store harmless
+                        KILL_LEDGER.record(
+                            KILL(store.location.file_name, CROSSING(store.location, null), target, null, env.is_non_null(target), false)
+                        )
+                    fi
+                od
+            od
+
+            for target in targets do
+                if !mentioned.contains(target.name) then
+                    continue
+                fi
+
+                for crossing in effects.crossings do
+                    if env.narrowed_type_of(target)? then
+                        KILL_LEDGER.record(KILL(crossing.location.file_name, crossing, target, null, false, false))
+                    fi
+
+                    if env.is_non_null(target) then
+                        KILL_LEDGER.record(KILL(crossing.location.file_name, crossing, target, null, true, false))
+                    fi
+                od
+            od
+        si
+
         adopt_crossings_since(env: NARROW_ENV, mark: int) is
             adopt_crossings_between(env, mark, _crossing_log.count)
         si
@@ -852,6 +1023,7 @@ namespace Syntax.Process is
         // handled by the assignment transfer. Local facts are
         // unaffected.
         on_heap_store(location: LOCATION) is
+            _store_log.add(HEAP_STORE(location, null))
             _drop_property_facts(location, "a store here may change it")
         si
 
@@ -1144,10 +1316,12 @@ namespace Syntax.Process is
         // the written receiver may alias whatever receiver a fact was
         // established on, so `other.f = e` must invalidate a fact
         // proven on `self`'s bare `f` just as `f = e` would.
-        on_member_store(member: Symbol?) is
+        on_member_store(location: LOCATION, member: Symbol?) is
             if !member? then
                 return
             fi
+
+            _store_log.add(HEAP_STORE(location, member))
 
             _heap_epoch = _heap_epoch + 1
             _mark_literal_impure()
