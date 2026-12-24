@@ -1,8 +1,10 @@
 # x86-64 code generator
 
 Compiles functions of the LLVM module model in `../llvm` to x86-64 machine
-code for Linux, and writes them as an ELF object. No part of LLVM is used.
-The compiler uses LLVM unless you pass `--x86-codegen`.
+code for Linux, and writes them as an ELF object. It doesn't use any part of LLVM.
+The compiler uses LLVM unless you pass `--x86-codegen`. With that option LLVM
+still writes the program's data and links it. With `--x86-no-llvm` this
+library writes the data too, and `ghul-link` links the program.
 
 ## The files
 
@@ -22,7 +24,7 @@ The compiler uses LLVM unless you pass `--x86-codegen`.
 - `if_converter.ghul` - `IF_CONVERTER`, which the simplifier uses to replace a
   branch around a little arithmetic with conditional moves.
 - `field_values.ghul` - `FIELD_VALUES`, which the simplifier uses to read a
-  field again only where what it holds could have changed.
+  field again only if what it holds could have changed.
 - `promotion.ghul` - `PROMOTION`, which finds the `alloca`s that can be
   registers.
 - `instruction_selector.ghul` - `INSTRUCTION_SELECTOR`, an LLVM function to
@@ -33,6 +35,8 @@ The compiler uses LLVM unless you pass `--x86-codegen`.
   memory, to tell whether a mistake is in the other allocator or elsewhere.
 - `emitter.ghul` - `EMITTER`, the prologue, the frame and the encoding.
 - `code_generator.ghul` - `CODE_GENERATOR`, which runs those for a function.
+- `data_writer.ghul` - `DATA_WRITER`, a module's globals as bytes and the
+  addresses the linker fills in.
 - `elf_object.ghul` - `ELF_OBJECT`, the object file and its unwind tables.
 
 ## How code is generated
@@ -89,6 +93,8 @@ together and lists them in `<output>.x86.log`.
   llvm with this generator, using the native compiler in `hosts/llvm/`.
 - `ghul-test --config x86-optimised integration-tests` does the same with
   inlining and simplification.
+- `ghul-test --config x86-no-llvm integration-tests` does the same again with
+  the data and the link done without LLVM. The weekly run does this.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
   second function left to LLVM. This tests the calls between the two.
 

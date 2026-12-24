@@ -5,8 +5,8 @@ namespace X86 is
 
     use Ghul.Pipes
 
-    /// A relocatable ELF object for x86-64 Linux, holding functions and the
-    /// tables that let an exception unwind through them.
+    /// A relocatable ELF object for x86-64 Linux, holding functions, the
+    /// tables that let an exception unwind through them, and data.
     ///
     /// Every function must open with `push rbp; mov rbp, rsp` and keep `rbp`
     /// until it returns, which is all the unwind tables describe.
@@ -15,12 +15,20 @@ namespace X86 is
         _functions: LIST[COMPILED_FUNCTION]
         _defined: SET[string]
         _relocations: LIST[RELOCATION]
+        _data: LIST[DATA_SYMBOL]
+        _constants: DATA_SECTION
+        _variables: DATA_SECTION
+        _zeroed: DATA_SECTION
 
         init() is
             _text = BYTE_BUFFER()
             _functions = LIST[COMPILED_FUNCTION]()
             _defined = SET[string]()
             _relocations = LIST[RELOCATION]()
+            _data = LIST[DATA_SYMBOL]()
+            _constants = DATA_SECTION(CONSTANTS)
+            _variables = DATA_SECTION(VARIABLES)
+            _zeroed = DATA_SECTION(ZEROED)
         si
 
         /// How many functions the object holds.
@@ -29,10 +37,16 @@ namespace X86 is
         /// The size of the functions' instructions in bytes.
         text_size: int => _text.length
 
-        /// The symbols the functions refer to and the object doesn't
+        /// The symbols the functions and data refer to and the object doesn't
         /// define, each once.
         undefined: Collections.Iterable[string] =>
-            _relocations |> map(r => r.symbol) |> cat(_personalities) |> filter(s => !_defined.contains(s)) |> SET()
+            _relocations |>
+                map(r => r.symbol) |>
+                cat(_personalities) |>
+                cat(_constants.addresses |> map(a => a.symbol)) |>
+                cat(_variables.addresses |> map(a => a.symbol)) |>
+                filter(s => !_defined.contains(s)) |>
+                SET()
 
         _personalities: Collections.Iterable[string] =>
             _functions |> filter(f => f.personality?) |> map(f => f.personality!) |> SET()
@@ -44,9 +58,7 @@ namespace X86 is
         /// - assembler: its instructions, with their labels resolved
         /// - machine: the function they were made from, for its personality and the registers it saves
         add_function(name: string, is_local: bool, assembler: ASSEMBLER, machine: MACHINE_FUNCTION) is
-            if !_defined.add(name) then
-                throw Ghul.ArgumentException("{name} is already defined")
-            fi
+            _define(name)
 
             _text.align(assembler.alignment, 0xCC)
 
@@ -58,6 +70,43 @@ namespace X86 is
 
             _text.write(assembler.code)
             _functions.add(COMPILED_FUNCTION(name, is_local, start, assembler.code.length, machine.personality, machine.saved, assembler.handlers |> LIST()))
+        si
+
+        /// Adds a constant or a variable. Throws if the object already has a
+        /// symbol of that name.
+        /// - name: its symbol
+        /// - is_local: whether only this object can refer to it
+        /// - is_constant: whether the program never writes it
+        /// - alignment: what its address must be a multiple of
+        /// - contents: its initial value, with 8 zero bytes for each address
+        /// - addresses: where in the contents an address goes, and of what
+        add_data(name: string, is_local: bool, is_constant: bool, alignment: int, contents: BYTE_BUFFER, addresses: Collections.List[(offset: int, symbol: string)]) is
+            _define(name)
+
+            let section =
+                if is_constant then _constants
+                elif addresses.count == 0 /\ contents.is_zero then _zeroed
+                else _variables
+                fi
+
+            let start = section.reserve(alignment, contents.length)
+
+            if section != _zeroed then
+                section.contents.align(alignment, 0)
+                section.contents.write(contents)
+            fi
+
+            for (offset, symbol) in addresses do
+                section.addresses.add((offset = start + offset, symbol = symbol))
+            od
+
+            _data.add(DATA_SYMBOL(name, is_local, section.index, start, contents.length))
+        si
+
+        _define(name: string) is
+            if !_defined.add(name) then
+                throw Ghul.ArgumentException("{name} is already defined")
+            fi
         si
 
         /// The object file's contents.
@@ -80,6 +129,12 @@ namespace X86 is
                     _symbol(symbols, strings.length, if want_local then LOCAL_FUNCTION else GLOBAL_FUNCTION fi, TEXT, f.offset, f.size)
                     strings.write_c_string(f.name)
                 od
+
+                for d in _data |> filter(d => d.is_local == want_local) do
+                    indices[d.name] = symbols.length / SYMBOL_SIZE
+                    _symbol(symbols, strings.length, if want_local then LOCAL_OBJECT else GLOBAL_OBJECT fi, d.section, d.offset, d.size)
+                    strings.write_c_string(d.name)
+                od
             od
 
             for name in undefined do
@@ -97,7 +152,7 @@ namespace X86 is
 
             let (frames, frame_relocations, handlers) = _unwind_tables(indices)
 
-            let first_global = 3 + (_functions |> count(f => f.is_local))
+            let first_global = 3 + (_functions |> count(f => f.is_local)) + (_data |> count(d => d.is_local))
 
             let sections = [
                 SECTION("", 0, 0, null, 0, 0, 0, 0),
@@ -108,11 +163,27 @@ namespace X86 is
                 SECTION(".symtab", SYMBOL_TABLE, 0, symbols, STRINGS, first_global, 8, SYMBOL_SIZE),
                 SECTION(".strtab", STRING_TABLE, 0, strings, 0, 0, 1, 0),
                 SECTION(".gcc_except_table", PROGRAM_BITS, ALLOCATED, handlers, 0, 0, 4, 0),
+                SECTION(".rodata", PROGRAM_BITS, ALLOCATED, _constants.contents, 0, 0, _constants.alignment, 0),
+                SECTION(".rela.rodata", RELOCATIONS, LINKED_INFO, _address_relocations(_constants, indices), SYMBOLS, CONSTANTS, 8, RELOCATION_SIZE),
+                SECTION(".data", PROGRAM_BITS, ALLOCATED | WRITABLE, _variables.contents, 0, 0, _variables.alignment, 0),
+                SECTION(".rela.data", RELOCATIONS, LINKED_INFO, _address_relocations(_variables, indices), SYMBOLS, VARIABLES, 8, RELOCATION_SIZE),
+                SECTION(".bss", NO_BITS, ALLOCATED | WRITABLE, null, 0, 0, _zeroed.alignment, 0),
                 SECTION(".note.GNU-stack", PROGRAM_BITS, 0, BYTE_BUFFER(), 0, 0, 1, 0),
                 SECTION(".shstrtab", STRING_TABLE, 0, null, 0, 0, 1, 0)
             ]
 
             return _file(sections)
+        si
+
+        // Each is the 64-bit address of a symbol.
+        _address_relocations(section: DATA_SECTION, indices: MAP[string, int]) -> BYTE_BUFFER is
+            let result = BYTE_BUFFER()
+
+            for (offset, symbol) in section.addresses do
+                _relocation(result, offset, indices[symbol], ADDRESS, 0)
+            od
+
+            return result
         si
 
         _file(sections: ARRAY[SECTION]) -> ARRAY[ubyte] is
@@ -141,7 +212,7 @@ namespace X86 is
                 headers.write_64(long(section.flags))
                 headers.write_64(0L)
                 headers.write_64(if i == 0 then 0L else long(HEADER_SIZE + body.length) fi)
-                headers.write_64(long(contents?.length ?? 0))
+                headers.write_64(long(if i == ZEROED then _zeroed.size else contents?.length ?? 0 fi))
                 headers.write_32(section.link)
                 headers.write_32(section.info)
                 headers.write_64(long(section.alignment))
@@ -343,6 +414,9 @@ namespace X86 is
         SYMBOLS: int static => 5
         STRINGS: int static => 6
         HANDLERS: int static => 7
+        CONSTANTS: int static => 8
+        VARIABLES: int static => 10
+        ZEROED: int static => 12
 
         // The indices of the symbols that stand for sections.
         TEXT_SYMBOL: int static => 1
@@ -352,7 +426,9 @@ namespace X86 is
         SYMBOL_TABLE: int static => 2
         STRING_TABLE: int static => 3
         RELOCATIONS: int static => 4
+        NO_BITS: int static => 8
 
+        WRITABLE: int static => 1
         ALLOCATED: int static => 2
         EXECUTABLE: int static => 4
         LINKED_INFO: int static => 0x40
@@ -361,6 +437,42 @@ namespace X86 is
         LOCAL_FUNCTION: int static => 0x02
         GLOBAL_FUNCTION: int static => 0x12
         GLOBAL_UNTYPED: int static => 0x10
+        LOCAL_OBJECT: int static => 0x01
+        GLOBAL_OBJECT: int static => 0x11
+
+        // The relocation for a symbol's 64-bit address, R_X86_64_64.
+        ADDRESS: int static => 1
+    si
+
+    // A constant or a variable, and where it is in its section.
+    class DATA_SYMBOL(name: string public, is_local: bool public, section: int public, offset: int public, size: int public)
+
+    // A section of data, at `index` in the object. `size` is the section's
+    // size even if its contents, being all zeros, aren't in the file.
+    class DATA_SECTION(index: int public) is
+        contents: BYTE_BUFFER
+        addresses: LIST[(offset: int, symbol: string)]
+        alignment: int
+        size: int
+
+        init(..) is
+            contents = BYTE_BUFFER()
+            addresses = LIST[(offset: int, symbol: string)]()
+            alignment = 1
+        si
+
+        // Makes room for `count` bytes, and returns where they start.
+        reserve(alignment: int, count: int) -> int is
+            let start = (size + alignment - 1) / alignment * alignment
+
+            size = start + count
+
+            if alignment > self.alignment then
+                self.alignment = alignment
+            fi
+
+            return start
+        si
     si
 
     // Where a function is in the object, and which of its calls have

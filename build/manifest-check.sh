@@ -20,6 +20,8 @@ trap 'rm -rf "$work"' EXIT
 
 cd "$root"
 
+build/ghul-link.sh > /dev/null
+
 echo "checking ghul-project.json with $(dotnet ghul --version | head -n 1)"
 
 dotnet ghul project response-file --output "$work/manifest.rsp" --source-globs "$work/globs.txt"
