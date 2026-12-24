@@ -8,6 +8,9 @@
 # Each is compiled as C and as C++, by every one of gcc, clang and g++ the
 # machine has.
 #
+# Then it checks that an object written without LLVM (--x86-object) has a
+# function that a library source exports, though nothing in the build calls it.
+#
 # Usage: build/llvm-objects.sh <compiler> [scenario...]
 #
 # <compiler> is the compiler to test, a ghul.dll run with dotnet or a native
@@ -107,5 +110,32 @@ for scenario in "${scenarios[@]}"; do
         fi
     done
 done
+
+# What links such an object can call the function, which the compiler can't know.
+check_library_export() {
+    local work="$scratch/library-export"
+    mkdir -p "$work/lib"
+
+    printf '%s\n' 'namespace Lib is' '    @export("lib_answer")' '    answer() -> int => 42' 'si' > "$work/lib/lib.ghul"
+    printf '%s\n' 'IO.Std.write_line("program")' > "$work/main.ghul"
+
+    if ! "${compiler[@]}" --target llvm --x86-object --reached-library-bodies -o "$work/program.o" "@$scratch/libraries.rsp" \
+        --library-source "lib@1.0.0=$work/lib" "$work/lib/lib.ghul" "$work/main.ghul" > "$work/compile" 2>&1; then
+        fail "a library's export did not build" "$work/compile"
+        return
+    fi
+
+    nm --defined-only "$work/program.o" > "$work/symbols"
+
+    if grep -q ' T lib_answer$' "$work/symbols"; then
+        echo "ok: an object has what a library exports"
+    else
+        fail "the object doesn't have lib_answer, which a library exports" "$work/compile"
+    fi
+}
+
+if [ $# -eq 0 ]; then
+    check_library_export
+fi
 
 [ "$failures" -eq 0 ]
