@@ -1,0 +1,119 @@
+namespace X86.UnitTests is
+    use X86
+
+    use Ghul.Pipes
+
+    use LLVM.FUNCTION
+    use LLVM.GLOBAL_VARIABLE
+    use LLVM.Linkage
+    use LLVM.MODULE
+    use LLVM.Types
+    use LLVM.Value
+    use LLVM.Values
+
+    use Assertions
+
+    class REACHABILITY_TESTS is
+        init() is si
+
+        _function(module: MODULE, name: string, linkage: Linkage, calls: ARRAY[string]) -> FUNCTION is
+            let function = module.add_function(FUNCTION(name, LLVM.Type.VOID, []))
+            let entry = function.add_block("entry")
+
+            function.linkage = linkage
+
+            for callee in calls do
+                entry.call(Types.function(LLVM.Type.VOID, []), Values.global(callee), [])
+            od
+
+            entry.return_void()
+
+            return function
+        si
+
+        _table(module: MODULE, name: string, linkage: Linkage, holds: string) is
+            let type = Types.structure([Types.i32, LLVM.Type.ARRAY(1, Types.pointer)])
+            let slots = Value.AGGREGATE([Values.global(holds)], LLVM.Type.ARRAY(1, Types.pointer))
+
+            module.add_global(GLOBAL_VARIABLE(name, type, Value.AGGREGATE([Values.i32(1), slots], type), true)).linkage = linkage
+        si
+
+        _names_after_removal(module: MODULE) -> string is
+            REACHABILITY.remove_unreached(module)
+
+            return (module.functions |> map(f => f.name)) ++ (module.globals |> map(g => g.name)) |> string(" ")
+        si
+
+        @test()
+        remove_unreached__keeps_what_a_visible_function_calls_and_drops_the_rest() is
+            let module = MODULE()
+
+            _function(module, "start", Linkage.EXTERNAL, ["used"])
+            _function(module, "used", Linkage.INTERNAL, ["also_used"])
+            _function(module, "also_used", Linkage.INTERNAL, [])
+            _function(module, "unused", Linkage.INTERNAL, ["used"])
+
+            are_equal("start used also_used", _names_after_removal(module))
+            assert !module.function_named("unused")?
+        si
+
+        @test()
+        remove_unreached__of_functions_that_only_call_each_other__drops_them() is
+            let module = MODULE()
+
+            _function(module, "start", Linkage.EXTERNAL, [])
+            _function(module, "one", Linkage.INTERNAL, ["other"])
+            _function(module, "other", Linkage.INTERNAL, ["one"])
+
+            are_equal("start", _names_after_removal(module))
+        si
+
+        @test()
+        remove_unreached__keeps_a_function_only_a_reached_table_holds() is
+            let module = MODULE()
+            let start = module.add_function(FUNCTION("start", LLVM.Type.VOID, []))
+            let entry = start.add_block("entry")
+            let object = entry.alloca(Types.pointer, 8)
+
+            entry.store(Values.global("table"), object, 8)
+            entry.return_void()
+
+            _function(module, "dispatched", Linkage.INTERNAL, [])
+            _table(module, "table", Linkage.INTERNAL, "dispatched")
+
+            are_equal("start dispatched table", _names_after_removal(module))
+        si
+
+        @test()
+        remove_unreached__drops_a_visible_table_nothing_refers_to_and_what_it_holds() is
+            let module = MODULE()
+
+            _function(module, "start", Linkage.EXTERNAL, [])
+            _function(module, "dispatched", Linkage.INTERNAL, [])
+            _table(module, "table", Linkage.EXTERNAL, "dispatched")
+
+            are_equal("start", _names_after_removal(module))
+        si
+
+        @test()
+        remove_unreached__keeps_a_global_the_runtime_can_look_for() is
+            let module = MODULE()
+
+            _function(module, "held", Linkage.INTERNAL, [])
+            _table(module, "$ghul_table", Linkage.EXTERNAL, "held")
+
+            are_equal("held $ghul_table", _names_after_removal(module))
+        si
+
+        @test()
+        remove_unreached__keeps_a_personality_and_drops_unused_declarations() is
+            let module = MODULE()
+
+            module.add_function(FUNCTION("personality", Types.i32, []))
+            module.add_function(FUNCTION("never_called", Types.i32, []))
+            _function(module, "start", Linkage.EXTERNAL, []).personality = Values.global("personality")
+
+            are_equal("personality start", _names_after_removal(module))
+        si
+    si
+si

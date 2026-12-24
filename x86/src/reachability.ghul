@@ -1,0 +1,169 @@
+namespace X86 is
+    use Collections.LIST
+    use Collections.SET
+
+    use LLVM.Operation
+    use LLVM.Value
+
+    /// Finds the functions and globals of a module that a program can use.
+    ///
+    /// The search starts from what the rest of the link can refer to by name,
+    /// and follows every reference in functions' instructions and globals'
+    /// initializers. A function that only a dispatch table names is reached
+    /// if the table is.
+    class REACHABILITY is
+        _module: LLVM.MODULE
+        _reached: SET[string]
+        _pending: LIST[string]
+
+        init(module: LLVM.MODULE) is
+            _module = module
+            _reached = SET[string]()
+            _pending = LIST[string]()
+        si
+
+        /// Removes from `module` the functions and globals nothing can reach.
+        ///
+        /// A visible function is always kept, and so is a visible global
+        /// whose name starts with `$ghul_`: the runtime can hold a weak
+        /// reference to one, which would be null if it were missing. Any
+        /// other reference to something removed fails the link.
+        remove_unreached(module: LLVM.MODULE) static is
+            let reachability = REACHABILITY(module)
+
+            reachability._search()
+            module.retain(name => reachability._reached.contains(name))
+        si
+
+        _search() is
+            for function in _module.functions do
+                if !function.is_declaration /\ _is_visible(function.linkage) then
+                    _reach(function.name)
+                fi
+            od
+
+            for global in _module.globals do
+                if _is_visible(global.linkage) /\ global.name.starts_with("$ghul_") then
+                    _reach(global.name)
+                fi
+            od
+
+            while _pending.count > 0 do
+                let name = _pending[_pending.count - 1]
+
+                _pending.remove_at(_pending.count - 1)
+
+                if let function = _module.function_named(name) then
+                    _visit(function)
+                elif let global = _module.global_named(name) then
+                    _visit(global.initializer)
+                fi
+            od
+        si
+
+        _is_visible(linkage: LLVM.Linkage) -> bool => linkage != LLVM.Linkage.INTERNAL /\ linkage != LLVM.Linkage.PRIVATE
+
+        _reach(name: string) is
+            if _reached.add(name) then
+                _pending.add(name)
+            fi
+        si
+
+        _visit(function: LLVM.FUNCTION) is
+            _visit(function.personality)
+
+            for block in function.blocks do
+                for instruction in block.instructions do
+                    _visit(instruction.operation)
+                od
+            od
+        si
+
+        _visit(value: Value?) is
+            if !value? then
+                return
+            fi
+
+            case value
+            when global: Value.GLOBAL then _reach(global.name)
+            when aggregate: Value.AGGREGATE then
+                for element in aggregate.elements do
+                    _visit(element)
+                od
+            else
+            esac
+        si
+
+        // Every operation is listed, so that one added later can't be missed.
+        _visit(operation: Operation) is
+            case operation
+            when o: Operation.ALLOCA then _visit(o.count)
+            when o: Operation.LOAD then _visit(o.pointer)
+            when o: Operation.STORE then
+                _visit(o.value)
+                _visit(o.pointer)
+            when o: Operation.COMPARE_EXCHANGE then
+                _visit(o.pointer)
+                _visit(o.expected)
+                _visit(o.replacement)
+            when o: Operation.READ_MODIFY_WRITE then
+                _visit(o.pointer)
+                _visit(o.value)
+            when o: Operation.GET_ELEMENT_POINTER then
+                _visit(o.pointer)
+
+                for index in o.indices do
+                    _visit(index)
+                od
+            when o: Operation.BINARY then
+                _visit(o.left)
+                _visit(o.right)
+            when o: Operation.NEGATE then _visit(o.operand)
+            when o: Operation.INTEGER_COMPARE then
+                _visit(o.left)
+                _visit(o.right)
+            when o: Operation.FLOAT_COMPARE then
+                _visit(o.left)
+                _visit(o.right)
+            when o: Operation.CONVERT then _visit(o.value)
+            when o: Operation.SELECT then
+                _visit(o.condition)
+                _visit(o.if_true)
+                _visit(o.if_false)
+            when o: Operation.CALL then
+                _visit(o.callee)
+
+                for argument in o.arguments do
+                    _visit(argument.value)
+                od
+            when o: Operation.INVOKE then
+                _visit(o.callee)
+
+                for argument in o.arguments do
+                    _visit(argument.value)
+                od
+            when o: Operation.EXTRACT_VALUE then _visit(o.aggregate)
+            when o: Operation.INSERT_VALUE then
+                _visit(o.aggregate)
+                _visit(o.element)
+            when o: Operation.RETURN then _visit(o.value)
+            when o: Operation.CONDITIONAL_BRANCH then _visit(o.condition)
+            when o: Operation.SWITCH then
+                _visit(o.value)
+
+                for `case in o.cases do
+                    _visit(`case.value)
+                od
+            when o: Operation.LANDING_PAD then
+                for caught in o.catches do
+                    _visit(caught)
+                od
+            when o: Operation.RESUME then _visit(o.value)
+            when o: Operation.DEBUG_DECLARE then _visit(o.address)
+            when _: Operation.BRANCH then
+            when _: Operation.FENCE then
+            when _: Operation.UNREACHABLE then
+            esac
+        si
+    si
+si
