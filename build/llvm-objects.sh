@@ -134,8 +134,37 @@ check_library_export() {
     fi
 }
 
+# The warning is a line of its own, which an integration test doesn't compare.
+check_reached_bodies_warning() {
+    local work="$scratch/reached-warning"
+    mkdir -p "$work"
+
+    printf '%s\n' 'IO.Std.write_line("program")' > "$work/main.ghul"
+
+    local with
+    for with in "" "--rtti"; do
+        # shellcheck disable=SC2086
+        if ! "${compiler[@]}" --target llvm --x86-object --reached-library-bodies $with -o "$work/program.o" \
+            "@$scratch/libraries.rsp" "$work/main.ghul" > "$work/compile" 2>&1; then
+            fail "a program with --reached-library-bodies $with did not build" "$work/compile"
+            return
+        fi
+
+        grep 'has no effect with' "$work/compile" > "$work/warning${with:+-with-rtti}" || true
+    done
+
+    if [ -s "$work/warning" ]; then
+        fail "--reached-library-bodies warned although it has an effect" "$work/warning"
+    elif grep -qx 'warning: --reached-library-bodies has no effect with --rtti' "$work/warning-with-rtti"; then
+        echo "ok: --reached-library-bodies with --rtti gives a warning"
+    else
+        fail "--reached-library-bodies with --rtti gave no warning" "$work/compile"
+    fi
+}
+
 if [ $# -eq 0 ]; then
     check_library_export
+    check_reached_bodies_warning
 fi
 
 [ "$failures" -eq 0 ]
