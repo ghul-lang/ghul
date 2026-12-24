@@ -26,12 +26,9 @@ namespace Syntax.Process is
         _try_flow_stack: Collections.LIST[TRY_FLOW_FRAME]
         _loop_kept_stack: Collections.LIST[NARROW_ENV]
 
-        // Heap epoch captured at each pre_do, compared at visit_do:
-        // the kept environment was snapshot before the loop's
-        // condition and body walked, so a kill during either means
-        // its heap facts cannot be restored after the loop.
-        _loop_epoch_stack: Collections.LIST[int]
-        _loop_mark_stack: Collections.LIST[int]
+        // Where each open loop's walk began in the flow's logs, taken at
+        // pre_do for visit_do to read what the loop did.
+        _loop_mark_stack: Collections.LIST[EFFECTS_MARK]
 
         // Settles loop-expression result types from break contributions
         // (see LOOP_RESULT_SETTLER). The makers are wired to the
@@ -59,8 +56,7 @@ namespace Syntax.Process is
             _visitor = visitor
             _try_flow_stack = try_flow_stack
             _loop_kept_stack = loop_kept_stack
-            _loop_epoch_stack = Collections.LIST[int]()
-            _loop_mark_stack = Collections.LIST[int]()
+            _loop_mark_stack = Collections.LIST[EFFECTS_MARK]()
             _settler = LOOP_RESULT_SETTLER(
                 (t: Semantic.Types.Type) => Semantic.OPTIONAL_CARRIER.of(t, innate_symbol_lookup)
             )
@@ -121,6 +117,8 @@ namespace Syntax.Process is
             let frame = TRY_FLOW_FRAME(_flow.current_env.copy())
             _try_flow_stack.add(frame)
 
+            let mark = _flow.effects_mark
+
             // Drive the walk so the finally body gets an entry
             // environment of its own. It runs on every path out of
             // the try — completing, returning, or throwing — so it
@@ -137,6 +135,11 @@ namespace Syntax.Process is
                 if !_flow.is_unreachable then
                     frame.can_complete = true
                 fi
+            fi
+
+            // a catch can go on from anywhere in the body
+            if `try.catches.count > 0 then
+                _flow.forget_dead_ends_since(mark)
             fi
 
             for c in `try.catches do
@@ -170,7 +173,14 @@ namespace Syntax.Process is
                     frame.entry.with_only_assigned_and_kept_locals(
                         v => v.name? /\ !written.wrote(v)))
 
+                let exit_count = _flow.loop_exit_count
+
                 finally_body.walk(_visitor)
+
+                // an exit in the finally replaces the one that ran it
+                if _flow.loop_exit_count != exit_count then
+                    _flow.forget_dead_ends_since(mark)
+                fi
 
                 if _flow.is_unreachable then
                     frame.finally_diverges = true
@@ -299,9 +309,11 @@ namespace Syntax.Process is
             // drops any narrow on a variable the loop writes so
             // back-edge invariance is preserved.
             let kept = loop_kept_env(`do)
+
+            _flow.end_facts_at_loop(`do.location, kept, `do.loop_effects)
+
             _loop_kept_stack.add(kept)
-            _loop_epoch_stack.add(_flow.heap_epoch)
-            _loop_mark_stack.add(_flow.crossing_mark)
+            _loop_mark_stack.add(_flow.effects_mark)
 
             _flow.set_env(kept)
 
@@ -349,29 +361,16 @@ namespace Syntax.Process is
                 let kept = _loop_kept_stack[_loop_kept_stack.count - 1]
                 _loop_kept_stack.remove_at(_loop_kept_stack.count - 1)
 
-                let epoch = _loop_epoch_stack[_loop_epoch_stack.count - 1]
-                _loop_epoch_stack.remove_at(_loop_epoch_stack.count - 1)
-
                 let mark = _loop_mark_stack[_loop_mark_stack.count - 1]
                 _loop_mark_stack.remove_at(_loop_mark_stack.count - 1)
+
+                `do.loop_effects = _flow.finish_loop(`do, `do, kept, mark)
 
                 if !`do.condition? /\ !`do.binding? /\ !_loop_body_has_break(`do.body) then
                     // An unconditional loop with no `break` cannot
                     // be exited — control never falls through it.
                     _flow.set_unreachable()
                 else
-                    // The kept environment was snapshot before the
-                    // loop walked; the assignment kill-set covers
-                    // direct writes but not member stores inside the
-                    // loop, so a store during the walk drops its heap
-                    // facts before restoration, and the loop's calls
-                    // attach as crossings.
-                    if _flow.heap_killed_since(epoch) then
-                        kept.drop_heap_facts()
-                    else
-                        _flow.adopt_crossings_since(kept, mark)
-                    fi
-
                     _flow.set_env(kept)
                 fi
             fi
