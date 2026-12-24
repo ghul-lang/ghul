@@ -1,0 +1,103 @@
+namespace X86.UnitTests is
+    use X86
+
+    use Collections.LIST
+
+    use Ghul.Pipes
+
+    use LLVM.FUNCTION
+    use LLVM.GLOBAL_VARIABLE
+    use LLVM.MODULE
+    use LLVM.Types
+    use LLVM.Value
+    use LLVM.Values
+
+    use Assertions
+
+    class COLLECTOR_SUPPORT_TESTS is
+        init() is si
+
+        // The globals in the table, each with its size in words.
+        _table(module: MODULE) -> string is
+            module.add_function(FUNCTION(COLLECTOR_SUPPORT.ROOT_TABLE, Types.i64, []))
+            module.add_function(FUNCTION(COLLECTOR_SUPPORT.ROOT_COUNT, Types.i64, []))
+
+            COLLECTOR_SUPPORT.define(module)
+
+            let text = LIST[string]()
+
+            if let table: Value.AGGREGATE = module.global_named("$ghul_root_globals")!.initializer then
+                for element in table.elements do
+                    if
+                        let row: Value.AGGREGATE = element,
+                            global: Value.GLOBAL = row.elements[0],
+                            words: Value.INTEGER = row.elements[1]
+                    then
+                        text.add("{global.name}:{words.value}")
+                    fi
+                od
+            fi
+
+            return text |> string(" ")
+        si
+
+        _add(module: MODULE, name: string, type: LLVM.Type, is_constant: bool) is
+            module.add_global(GLOBAL_VARIABLE(name, type, Values.zero(type), is_constant))
+        si
+
+        @test()
+        define__lists_the_variables_that_can_hold_a_reference() is
+            let module = MODULE()
+
+            module.add_type("box", Types.structure([Types.i32, Types.pointer]))
+
+            _add(module, "reference", Types.pointer, false)
+            _add(module, "number", Types.i64, false)
+            _add(module, "constant", Types.pointer, true)
+            _add(module, "boxes", LLVM.Type.ARRAY(3, LLVM.Type.NAMED("box")), false)
+            _add(module, "tail", Types.structure([Types.pointer, Types.i8]), false)
+            module.add_global(GLOBAL_VARIABLE("elsewhere", Types.pointer, null, false))
+
+            are_equal("reference:1 boxes:6 tail:2", _table(module))
+        si
+
+        @test()
+        define__leaves_alone_a_function_that_has_a_body() is
+            let module = MODULE()
+            let function = module.add_function(FUNCTION(COLLECTOR_SUPPORT.STACK_LOW, Types.i64, []))
+
+            function.add_block("entry").return_value(Values.i64(7L))
+
+            COLLECTOR_SUPPORT.define(module)
+
+            are_equal(1, function.blocks.count)
+            are_equal(1, function.blocks[0].instructions.count)
+        si
+
+        // How many bytes of code a function is that calls `callee`.
+        _size_calling(callee: string) -> int is
+            let module = MODULE()
+            let object = ELF_OBJECT()
+
+            module.add_function(FUNCTION(callee, Types.i64, []))
+
+            let caller = module.add_function(FUNCTION("f", LLVM.Type.VOID, []))
+            let entry = caller.add_block("entry")
+
+            entry.call(Types.function(Types.i64, []), Values.global(callee), [])
+            entry.return_void()
+
+            CODE_GENERATOR(module, object).compile(caller)
+
+            return object.text_size
+        si
+
+        @test()
+        compile__of_a_function_that_scans_the_stack__saves_every_register_a_call_preserves() is
+            // Pushing rbx is 1 byte and r12 to r15 are 2 each, loading each
+            // back is 4, and an odd number of them takes 7 more to align the
+            // stack.
+            are_equal(_size_calling("other") + 9 + 20 + 7, _size_calling(COLLECTOR_SUPPORT.STACK_LOW))
+        si
+    si
+si

@@ -1,0 +1,187 @@
+namespace X86.UnitTests is
+    use X86
+
+    use Ghul.Pipes
+
+    use LLVM.FUNCTION
+    use LLVM.Linkage
+    use LLVM.MODULE
+    use LLVM.Operation
+    use LLVM.PARAMETER
+    use LLVM.Types
+    use LLVM.Value
+    use LLVM.Values
+
+    use Assertions
+
+    class NO_ALLOCATE_TESTS is
+        init() is si
+
+        _nothing: LLVM.Type => Types.function(LLVM.Type.VOID, [])
+
+        _mark(function: FUNCTION, name: string, value: string?) -> FUNCTION is
+            function.attributes.add(LLVM.Attribute.STRING(name, value))
+
+            return function
+        si
+
+        _function(module: MODULE, name: string, calls: ARRAY[string]) -> FUNCTION is
+            let function = module.add_function(FUNCTION(name, LLVM.Type.VOID, []))
+            let entry = function.add_block("entry")
+
+            function.linkage = Linkage.INTERNAL
+
+            for callee in calls do
+                entry.call(_nothing, Values.global(callee), [])
+            od
+
+            entry.return_void()
+
+            return function
+        si
+
+        _marked(module: MODULE, name: string, calls: ARRAY[string]) -> FUNCTION =>
+            _mark(_function(module, name, calls), NO_ALLOCATE.MARK, null)
+
+        _problems(module: MODULE) -> string => NO_ALLOCATE.apply(module) |> string("; ")
+
+        // The functions a function calls, and `stop` where a block can't be
+        // passed.
+        _calls(function: FUNCTION) -> string =>
+            function.blocks |>
+                flat_map(b => b.instructions) |>
+                map(i =>
+                    case i.operation
+                    when call: Operation.CALL then if let global: Value.GLOBAL = call.callee then global.name else "pointer" fi
+                    when _: Operation.UNREACHABLE then "end"
+                    else ""
+                    esac) |>
+                filter(n => n !~ "") |>
+                string(" ")
+
+        @test()
+        apply__of_a_call_that_can_allocate__names_the_calls_that_lead_to_it() is
+            let module = MODULE()
+
+            module.add_function(FUNCTION("$ghul_alloc", LLVM.Type.VOID, []))
+            _marked(module, "marked", ["one"])
+            _function(module, "one", ["two"])
+            _function(module, "two", ["$ghul_alloc"])
+
+            are_equal("marked must not allocate, but calls one, which calls two, which calls $ghul_alloc", _problems(module))
+        si
+
+        @test()
+        apply__of_a_throw__is_a_problem() is
+            let module = MODULE()
+
+            _marked(module, "marked", ["$ghul_throw"])
+
+            are_equal("marked must not allocate, but throws an exception", _problems(module))
+        si
+
+        @test()
+        apply__of_a_call_through_a_pointer__is_a_problem() is
+            let module = MODULE()
+            let function = _mark(module.add_function(FUNCTION("marked", LLVM.Type.VOID, [PARAMETER(Types.pointer, "f")])), NO_ALLOCATE.MARK, null)
+            let entry = function.add_block("entry")
+
+            entry.call(_nothing, function.parameter(0), [])
+            entry.return_void()
+
+            are_equal("marked must not allocate, but makes a call through a pointer", _problems(module))
+        si
+
+        @test()
+        apply__of_a_check_inside_a_try__is_a_problem() is
+            let module = MODULE()
+            let function = _marked(module, "marked", [])
+
+            _mark(_function(module, "fail", []), NO_ALLOCATE.CHECK_FAILED, "Overflow.")
+            function.clear_body()
+            function.add_block("entry").invoke(_nothing, Values.global("fail"), [], function.add_block("after"), function.add_block("caught"))
+
+            for block in function.blocks |> skip(1) do
+                block.unreachable()
+            od
+
+            are_equal("marked must not allocate, but has a check inside a try, and stops the program if the check fails", _problems(module))
+        si
+
+        @test()
+        apply__of_allowed_and_marked_declarations__finds_no_problem() is
+            let module = MODULE()
+
+            _mark(module.add_function(FUNCTION("pthread_self", LLVM.Type.VOID, [])), NO_ALLOCATE.MARK, null)
+            _marked(module, "marked", ["munmap", "pthread_self", "llvm.trap", "$ghul_stack_low"])
+
+            are_equal("", _problems(module))
+        si
+
+        @test()
+        apply__of_a_failed_check__stops_the_program_only_in_marked_code() is
+            let module = MODULE()
+
+            _mark(_function(module, "fail", ["$ghul_alloc"]), NO_ALLOCATE.CHECK_FAILED, "Overflow.")
+            _marked(module, "marked", ["shared"])
+            _function(module, "ordinary", ["shared"])
+            _function(module, "shared", ["fail"])
+
+            are_equal("", _problems(module))
+            are_equal("shared$no_allocate", _calls(module.function_named("marked")!))
+            are_equal("shared", _calls(module.function_named("ordinary")!))
+            are_equal("$ghul_stop end", _calls(module.function_named("shared$no_allocate")!))
+            are_equal("fail", _calls(module.function_named("shared")!))
+            assert NO_ALLOCATE.is_marked(module.function_named("shared$no_allocate")!)
+        si
+
+        @test()
+        apply__of_code_that_says_a_check_failed__stops_there_or_leaves_it_out() is
+            let module = MODULE()
+            let what = Values.null_pointer
+
+            for name in ["marked", "ordinary"] do
+                let function = module.add_function(FUNCTION(name, LLVM.Type.VOID, []))
+                let entry = function.add_block("entry")
+
+                entry.call(Types.function(LLVM.Type.VOID, [Types.pointer]), Values.global(NO_ALLOCATE.CHECK_FAILING), [what])
+                entry.call(_nothing, Values.global("$ghul_alloc"), [])
+                entry.return_void()
+            od
+
+            module.add_function(FUNCTION(NO_ALLOCATE.CHECK_FAILING, LLVM.Type.VOID, [PARAMETER(Types.pointer, "what")]))
+            _mark(module.function_named("marked")!, NO_ALLOCATE.MARK, null)
+
+            are_equal("", _problems(module))
+            are_equal("$ghul_stop end", _calls(module.function_named("marked")!))
+            are_equal("$ghul_alloc", _calls(module.function_named("ordinary")!))
+        si
+
+        @test()
+        apply__of_a_module_with_nothing_marked__still_leaves_out_what_says_a_check_failed() is
+            let module = MODULE()
+            let entry = module.add_function(FUNCTION("ordinary", LLVM.Type.VOID, [])).add_block("entry")
+
+            entry.call(Types.function(LLVM.Type.VOID, [Types.pointer]), Values.global(NO_ALLOCATE.CHECK_FAILING), [Values.null_pointer])
+            entry.return_void()
+            module.add_function(FUNCTION(NO_ALLOCATE.CHECK_FAILING, LLVM.Type.VOID, [PARAMETER(Types.pointer, "what")]))
+
+            are_equal("", _problems(module))
+            are_equal("", _calls(module.function_named("ordinary")!))
+        si
+
+        @test()
+        inline__of_a_marked_function__only_goes_into_marked_ones() is
+            let module = MODULE()
+
+            _marked(module, "small", [])
+            _marked(module, "marked", ["small"])
+            _function(module, "ordinary", ["small"])
+
+            INLINER(module).run()
+
+            are_equal("", _calls(module.function_named("marked")!))
+            are_equal("small", _calls(module.function_named("ordinary")!))
+        si
+    si
+si

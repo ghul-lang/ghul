@@ -11,20 +11,20 @@ namespace X86 is
     /// Every function must open with `push rbp; mov rbp, rsp` and keep `rbp`
     /// until it returns, which is all the unwind tables describe.
     class ELF_OBJECT is
-        _text: BYTE_BUFFER
+        _text: CODE_SECTION
+        _no_allocate: CODE_SECTION
         _functions: LIST[COMPILED_FUNCTION]
         _defined: SET[string]
-        _relocations: LIST[RELOCATION]
         _data: LIST[DATA_SYMBOL]
         _constants: DATA_SECTION
         _variables: DATA_SECTION
         _zeroed: DATA_SECTION
 
         init() is
-            _text = BYTE_BUFFER()
+            _text = CODE_SECTION(TEXT, TEXT_SYMBOL)
+            _no_allocate = CODE_SECTION(NO_ALLOCATE_TEXT, NO_ALLOCATE_SYMBOL)
             _functions = LIST[COMPILED_FUNCTION]()
             _defined = SET[string]()
-            _relocations = LIST[RELOCATION]()
             _data = LIST[DATA_SYMBOL]()
             _constants = DATA_SECTION(CONSTANTS)
             _variables = DATA_SECTION(VARIABLES)
@@ -35,12 +35,13 @@ namespace X86 is
         function_count: int => _functions.count
 
         /// The size of the functions' instructions in bytes.
-        text_size: int => _text.length
+        text_size: int => _text.contents.length + _no_allocate.contents.length
 
         /// The symbols the functions and data refer to and the object doesn't
         /// define, each once.
         undefined: Collections.Iterable[string] =>
-            _relocations |>
+            _text.relocations |>
+                cat(_no_allocate.relocations) |>
                 map(r => r.symbol) |>
                 cat(_personalities) |>
                 cat(_constants.addresses |> map(a => a.symbol)) |>
@@ -55,21 +56,24 @@ namespace X86 is
         /// name.
         /// - name: the function's symbol
         /// - is_local: whether only this object can refer to it
+        /// - is_no_allocate: whether it must not allocate, which has the runtime end the program if it faults
         /// - assembler: its instructions, with their labels resolved
         /// - machine: the function they were made from, for its personality and the registers it saves
-        add_function(name: string, is_local: bool, assembler: ASSEMBLER, machine: MACHINE_FUNCTION) is
+        add_function(name: string, is_local: bool, is_no_allocate: bool, assembler: ASSEMBLER, machine: MACHINE_FUNCTION) is
             _define(name)
 
-            _text.align(assembler.alignment, 0xCC)
+            let section = if is_no_allocate then _no_allocate else _text fi
 
-            let start = _text.length
+            section.contents.align(assembler.alignment, 0xCC)
+
+            let start = section.contents.length
 
             for r in assembler.relocations do
-                _relocations.add(RELOCATION(start + r.offset, r.kind, r.symbol))
+                section.relocations.add(RELOCATION(start + r.offset, r.kind, r.symbol))
             od
 
-            _text.write(assembler.code)
-            _functions.add(COMPILED_FUNCTION(name, is_local, start, assembler.code.length, machine.personality, machine.saved, assembler.handlers |> LIST()))
+            section.contents.write(assembler.code)
+            _functions.add(COMPILED_FUNCTION(name, is_local, section, start, assembler.code.length, machine.personality, machine.saved, assembler.handlers |> LIST()))
         si
 
         /// Adds a constant or a variable. Throws if the object already has a
@@ -122,11 +126,12 @@ namespace X86 is
             _symbol(symbols, 0, 0, 0, 0, 0)
             _symbol(symbols, 0, SECTION_SYMBOL, TEXT, 0, 0)
             _symbol(symbols, 0, SECTION_SYMBOL, HANDLERS, 0, 0)
+            _symbol(symbols, 0, SECTION_SYMBOL, NO_ALLOCATE_TEXT, 0, 0)
 
             for want_local in [true, false] do
                 for f in _functions |> filter(f => f.is_local == want_local) do
                     indices[f.name] = symbols.length / SYMBOL_SIZE
-                    _symbol(symbols, strings.length, if want_local then LOCAL_FUNCTION else GLOBAL_FUNCTION fi, TEXT, f.offset, f.size)
+                    _symbol(symbols, strings.length, if want_local then LOCAL_FUNCTION else GLOBAL_FUNCTION fi, f.section.index, f.offset, f.size)
                     strings.write_c_string(f.name)
                 od
 
@@ -143,21 +148,14 @@ namespace X86 is
                 strings.write_c_string(name)
             od
 
-            let text_relocations = BYTE_BUFFER()
-
-            // Each distance is measured from the end of its 4-byte field.
-            for r in _relocations do
-                _relocation(text_relocations, r.offset, indices[r.symbol], cast int(r.kind), -4)
-            od
-
             let (frames, frame_relocations, handlers) = _unwind_tables(indices)
 
-            let first_global = 3 + (_functions |> count(f => f.is_local)) + (_data |> count(d => d.is_local))
+            let first_global = 4 + (_functions |> count(f => f.is_local)) + (_data |> count(d => d.is_local))
 
             let sections = [
                 SECTION("", 0, 0, null, 0, 0, 0, 0),
-                SECTION(".text", PROGRAM_BITS, ALLOCATED | EXECUTABLE, _text, 0, 0, EMITTER.LOOP_ALIGNMENT, 0),
-                SECTION(".rela.text", RELOCATIONS, LINKED_INFO, text_relocations, SYMBOLS, TEXT, 8, RELOCATION_SIZE),
+                SECTION(".text", PROGRAM_BITS, ALLOCATED | EXECUTABLE, _text.contents, 0, 0, EMITTER.LOOP_ALIGNMENT, 0),
+                SECTION(".rela.text", RELOCATIONS, LINKED_INFO, _code_relocations(_text, indices), SYMBOLS, TEXT, 8, RELOCATION_SIZE),
                 SECTION(".eh_frame", PROGRAM_BITS, ALLOCATED, frames, 0, 0, 8, 0),
                 SECTION(".rela.eh_frame", RELOCATIONS, LINKED_INFO, frame_relocations, SYMBOLS, FRAMES, 8, RELOCATION_SIZE),
                 SECTION(".symtab", SYMBOL_TABLE, 0, symbols, STRINGS, first_global, 8, SYMBOL_SIZE),
@@ -168,11 +166,25 @@ namespace X86 is
                 SECTION(".data", PROGRAM_BITS, ALLOCATED | WRITABLE, _variables.contents, 0, 0, _variables.alignment, 0),
                 SECTION(".rela.data", RELOCATIONS, LINKED_INFO, _address_relocations(_variables, indices), SYMBOLS, VARIABLES, 8, RELOCATION_SIZE),
                 SECTION(".bss", NO_BITS, ALLOCATED | WRITABLE, null, 0, 0, _zeroed.alignment, 0),
+                // Its name is what the runtime finds its bounds by.
+                SECTION("ghul_no_allocate", PROGRAM_BITS, ALLOCATED | EXECUTABLE, _no_allocate.contents, 0, 0, EMITTER.LOOP_ALIGNMENT, 0),
+                SECTION(".rela.ghul_no_allocate", RELOCATIONS, LINKED_INFO, _code_relocations(_no_allocate, indices), SYMBOLS, NO_ALLOCATE_TEXT, 8, RELOCATION_SIZE),
                 SECTION(".note.GNU-stack", PROGRAM_BITS, 0, BYTE_BUFFER(), 0, 0, 1, 0),
                 SECTION(".shstrtab", STRING_TABLE, 0, null, 0, 0, 1, 0)
             ]
 
             return _file(sections)
+        si
+
+        // Each is a distance measured from the end of its 4-byte field.
+        _code_relocations(section: CODE_SECTION, indices: MAP[string, int]) -> BYTE_BUFFER is
+            let result = BYTE_BUFFER()
+
+            for r in section.relocations do
+                _relocation(result, r.offset, indices[r.symbol], cast int(r.kind), -4)
+            od
+
+            return result
         si
 
         // Each is the 64-bit address of a symbol.
@@ -279,7 +291,7 @@ namespace X86 is
 
                 let start = frames.length
 
-                _relocation(relocations, start + 8, TEXT_SYMBOL, cast int(RelocationKind.PC_RELATIVE), f.offset)
+                _relocation(relocations, start + 8, f.section.symbol, cast int(RelocationKind.PC_RELATIVE), f.offset)
 
                 if f.personality? then
                     handlers.align(4, 0)
@@ -417,10 +429,12 @@ namespace X86 is
         CONSTANTS: int static => 8
         VARIABLES: int static => 10
         ZEROED: int static => 12
+        NO_ALLOCATE_TEXT: int static => 13
 
         // The indices of the symbols that stand for sections.
         TEXT_SYMBOL: int static => 1
         HANDLERS_SYMBOL: int static => 2
+        NO_ALLOCATE_SYMBOL: int static => 3
 
         PROGRAM_BITS: int static => 1
         SYMBOL_TABLE: int static => 2
@@ -442,6 +456,18 @@ namespace X86 is
 
         // The relocation for a symbol's 64-bit address, R_X86_64_64.
         ADDRESS: int static => 1
+    si
+
+    // A section of functions, at `index` in the object. `symbol` is the index
+    // of the symbol that stands for it.
+    class CODE_SECTION(index: int public, symbol: int public) is
+        contents: BYTE_BUFFER
+        relocations: LIST[RELOCATION]
+
+        init(..) is
+            contents = BYTE_BUFFER()
+            relocations = LIST[RELOCATION]()
+        si
     si
 
     // A constant or a variable, and where it is in its section.
@@ -480,6 +506,7 @@ namespace X86 is
     class COMPILED_FUNCTION(
         name: string public,
         is_local: bool public,
+        section: CODE_SECTION public,
         offset: int public,
         size: int public,
         personality: string? public,

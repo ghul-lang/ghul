@@ -17,6 +17,10 @@ library writes the data too, and `ghul-link` links the program.
   instructions, blocks and the parts of the stack frame.
 - `reachability.ghul` - `REACHABILITY`, which removes the functions and globals
   nothing in the program can reach from an LLVM module.
+- `no_allocate.ghul` - `NO_ALLOCATE`, which checks functions marked
+  `@no_allocate()`, and has them stop the program if a check fails.
+- `collector_support.ghul` - `COLLECTOR_SUPPORT`, the functions through which
+  the core library's collector finds the program's globals and stack.
 - `inliner.ghul` - `INLINER`, which replaces calls to small functions with
   their bodies, throughout an LLVM module.
 - `simplifier.ghul` - `SIMPLIFIER`, which removes locals whose value is
@@ -49,6 +53,11 @@ allocator only has to understand registers, not instructions.
 `REACHABILITY` runs before anything else, and again after inlining, when the
 module no longer calls some of its functions.
 
+`NO_ALLOCATE` runs before inlining. A function called from both marked code
+and other code is copied, so that a failed check stops the program in one copy
+and throws in the other. Marked code goes in a section of its own, `ghul_no_allocate`,
+which the runtime uses to detect a fault in it.
+
 With `--optimise 1` or more, `INLINER` and `SIMPLIFIER` first rework the LLVM
 functions. They run before any function is compiled, so with `--x86-alternate`
 LLVM gets the reworked functions too.
@@ -73,7 +82,9 @@ A call whose exceptions the function handles names its handler's block, and
 search.
 
 A pointer live across a call is on the stack or in a register the callee
-keeps, and the conservative collector scans both. Every function keeps a
+keeps, and both collectors scan the stack. A function that calls
+`$ghul_stack_low`, as the core library's collector does, saves every register
+a call preserves, so those are on the stack too. Every function keeps a
 frame pointer and saves registers straight after setting it, so one fixed
 description per function is enough for an exception to unwind through it.
 
@@ -95,6 +106,9 @@ together and lists them in `<output>.x86.log`.
   inlining and simplification.
 - `ghul-test --config x86-no-llvm integration-tests` does the same again with
   the data and the link done without LLVM. The weekly run does this.
+- `ghul-test --config x86-collector collector-tests` runs the collector tests
+  built that way with the core library's own collector. Run them again with
+  `COLLECT_EVERY=1`. The weekly run does both.
 - `ghul-test --config x86-alternate integration-tests` does the same with every
   second function left to LLVM. This tests the calls between the two.
 
