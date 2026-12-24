@@ -34,7 +34,8 @@
 # A native compiler then builds every cell again through one --fork-server for
 # the scenario, which has to write the same module for each, from its snapshot.
 # With no scenarios named, a server is also given a cell that does not compile,
-# and has a library file changed while it runs.
+# has a library file changed while it runs, and is given a program that uses
+# reflection.
 #
 # With GHUL_CELLS_CAPTURE set, a scenario that runs writes what it printed as
 # its run.expected, to be read before it is committed.
@@ -164,11 +165,38 @@ check_fork_server_recovers() {
     echo "ok: fork server"
 }
 
+# Builds a program that turns reflection on, with @@rtti(), through a fork
+# server that has already left library functions out. Reflection needs them, so
+# the build has to be made cold from the start, not found wanting at its end.
+check_fork_server_reflects() {
+    local work="$scratch/reflects"
+    mkdir -p "$work"
+
+    printf '%s\n' '@@rtti()' 'IO.Std.write_line("reflects")' > "$work/reflects.ghul"
+    printf '%s\n' --target llvm --reached-library-bodies --llvm-output "$work/reflects.ll" --llvm-no-link \
+        -o "$work/reflects.out" "@$scratch/libraries.rsp" "$work/reflects.ghul" > "$work/reflects.rsp"
+
+    echo "$work/reflects.rsp" | "${compiler[@]}" --fork-server --target llvm --reached-library-bodies --llvm-no-link \
+        -o "$work/server.out" "@$scratch/libraries.rsp" > "$work/server.log" 2>&1
+
+    if ! grep -q "build-done 0" "$work/server.log" || grep -q "unreached-body-needed" "$work/server.log"; then
+        echo "FAILED: fork server: a program with @@rtti()" >&2
+        tail -20 "$work/server.log" | sed 's/^/    /' >&2
+        return 1
+    fi
+
+    echo "ok: fork server, a program with @@rtti()"
+}
+
 failures=0
 
 if [ ${#scenarios[@]} -eq 0 ]; then
     if [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server_recovers; then
         failures=1
+    fi
+
+    if [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server_reflects; then
+        failures=$((failures + 1))
     fi
 
     for dir in "$root"/cell-tests/*/; do
