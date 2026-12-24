@@ -94,7 +94,8 @@ served from the snapshot and those compiled cold.
 ## Leaving out library bodies
 
 `--reached-library-bodies` compiles only the library functions a program
-reaches. If the backend then needs one that was left out, `Semantic.BODY_USES`
+reaches. Every function that a library marks with `@export` counts as reached,
+because foreign code can call it. If the backend then needs one that was left out, `Semantic.BODY_USES`
 records it, and the driver throws `LIBRARY_BODY_MISSED`, resets
 `Compiler.BUILD_STATE` and makes the build again without the flag. The output
 and the errors are then those of an ordinary build. The second build also gives
