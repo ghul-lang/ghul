@@ -4,15 +4,34 @@ Scripts required for local and CI builds. Most of these scripts are internal to 
 ## `bootstrap.sh`
 Bootstraps the compiler by compiling it with itself, then checks that the result reproduces itself: it runs three pack-and-install passes and compares the assemblies passes 2 and 3 produced byte for byte, which must be identical. Where those differ it runs a fourth pass and compares that with pass 3 instead, since a source change that fixes the compiler's own emission reaches the fixed point a pass later. That is a fair comparison only because emission is deterministic — the module version id is a hash of the content and the PE stamp comes from the same hash, so nothing carries the clock, and every pass stamps the same assembly version. Must be run with the working directory set to the root of the repo.
 
-## `random-programs.sh`
-Builds random programs from `tools/inference-fuzz` for native, unoptimized and optimized, and checks that both print the same. A nightly run (`nightly-checks.yml`) tests 400 new ones each night. Its arguments are the first seed, how many programs, and a directory for the ones that differ: each gets a subdirectory named after its seed, holding the program and both outputs. The script's header lists what it needs in place.
+## Checks to run before a runtime release
+No CI run includes the three below. Run them by hand, before a release of ghul-runtime or after a change to what the compiler writes into a library, to the optimized native target or to its warnings.
+
+### `rebuilt-runtime-tests.sh`
+Builds ghul-runtime from a checkout with a published compiler, and runs the .NET and cross-assembly tests with it. CI tests a compiler with a released runtime, which an older compiler built, so a fault in what a compiler writes into a library would otherwise first show in the next runtime release. `runtime-package.sh` builds the package.
 
 ```sh
+build/rebuilt-runtime-tests.sh ../ghul-runtime 97.22.7
+```
+
+### `random-programs.sh`
+Builds random programs from `tools/inference-fuzz` for native, unoptimized and optimized, and checks that both print the same. Its arguments are the first seed, how many programs, and a directory for the ones that differ: each gets a subdirectory named after its seed, holding the program and both outputs. Use seeds that no one has tested yet, since a seed always gives the same program.
+
+It needs the native compiler in `hosts/llvm/ghul`, ghul-runtime's source in `libraries/ghul-runtime`, and ghul-llvm and ghul-test:
+
+```sh
+export PATH="$(dirname "$(build/ghul-llvm.sh ~/.cache/ghul-llvm-bin)"):$PATH"
+export GHUL_TEST="$(build/fetch-ghul-test.sh)"
+build/random-programs.sh 1 400 different-programs
 build/random-programs.sh 77 1 different-programs    # one program again, from the seed a run reported
 ```
 
-## `compare-diagnostics.sh`
-Type-checks every program in the directories it is given with two compilers, and writes a Markdown list of the diagnostics that differ. The same nightly run compares the newest release with the previous night's, over the Rosetta Code tasks and ghul.dev's examples. A difference isn't a failure: read the list in the run's summary.
+### `compare-diagnostics.sh`
+Type-checks every program in the directories it is given with two compilers, and writes a Markdown list of the diagnostics that differ. A difference isn't a failure: read the list. Each compiler is a directory with `ghul-compiler` and the `ghul-runtime.dll` it compiles against, as in the `ghul-compiler` directory of a release's `ghul-compiler-linux-x64.tar.gz`.
+
+```sh
+build/compare-diagnostics.sh 97.22.6/ghul-compiler 97.22.7/ghul-compiler report.md ../ghul-rosetta-code/tasks ../ghul-dev/examples
+```
 
 ## `compare-output.sh`
 Checks that a change leaves the compiler's output byte-identical. It publishes the compiler from the working tree and from a base commit (`origin/main` unless `--base` names another), compiles a set of integration tests with each, in release and with `--debug`, and compiles the compiler's own source with each. Every assembly and PDB is compared byte for byte, along with whether each compilation succeeded. It prints `identical`, or each difference followed by where the outputs were kept.

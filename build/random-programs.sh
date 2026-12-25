@@ -97,7 +97,7 @@ echo "$compared programs to compare; the compiler rejected ${#rejected[@]}${reje
 
 # A compiler that rejects most of them would leave nothing to compare.
 if [ $((compared * 10)) -lt $((count * 9)) ]; then
-    echo "::error::only $compared of $count random programs could be built"
+    echo "error: only $compared of $count random programs could be built"
     exit 1
 fi
 
@@ -135,9 +135,9 @@ run ci-native-all again "${#different[@]}"
 
 for seed in "${different[@]}"; do
     if [ ! -e "$(output_of "$seed")/failed" ]; then
-        echo "::error::random program $seed prints something else when it is optimized"
+        echo "error: random program $seed prints something else when it is optimized"
     else
-        echo "::error::random program $seed is unsteady: two unoptimized runs print different things"
+        echo "error: random program $seed is unsteady: two unoptimized runs print different things"
     fi
 
     diff -a "$kept/$seed/unoptimized.out" "$kept/$seed/optimized.out" | head -n 20 || true

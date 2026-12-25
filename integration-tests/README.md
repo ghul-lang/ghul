@@ -222,9 +222,7 @@ test for wasm that doesn't leave it out, by `host-wasm-all`, with the latest
 released compiler, and runs `collector-tests/`. It also builds every test for llvm
 and wasm with `--reached-library-bodies`, by `reached-llvm` and `reached-wasm`. Both are skipped when nothing they use has changed since the
 last run, if that one passed. The compiler's own x86-64 code generator is tested
-once a week, by `weekly-x86.yml`. A third nightly workflow (`nightly-checks.yml`)
-builds the .NET and cross-assembly tests with a runtime that the latest released
-compiler built from ghul-runtime's `main`.
+once a week, by `weekly-x86.yml`.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target

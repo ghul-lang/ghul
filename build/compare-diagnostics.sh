@@ -19,6 +19,9 @@
 
 set -euo pipefail
 
+# sort and comm have to agree on an order, which they don't in every locale.
+export LC_ALL=C.UTF-8
+
 if [ $# -lt 4 ]; then
     echo "usage: build/compare-diagnostics.sh <old> <new> <report> <directory>..." >&2
     exit 2
@@ -28,6 +31,11 @@ old=$(cd "$1" && pwd)
 new=$(cd "$2" && pwd)
 report=$3
 shift 3
+
+for compiler in "$old" "$new"; do
+    [ -f "$compiler/ghul-compiler" ] && [ -f "$compiler/ghul-runtime.dll" ] \
+        || { echo "$compiler doesn't hold a ghul-compiler and a ghul-runtime.dll" >&2; exit 1; }
+done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -55,6 +63,8 @@ check() {
 
     grep -aE ': (error|warn|info|exception)' <<<"$output" | sort | sed "s|^|$3: |" > "$2" || true
 
+    [ $((${2##*/} % 200)) -ne 0 ] || echo "${2##*/} programs checked" >&2
+
     # 0 and 1 are a verdict on the program; anything else is a crash or a
     # timeout, which is a difference worth listing in itself.
     [ "$status" -le 1 ] || echo "$3: the compiler ended with status $status" >> "$2"
@@ -63,6 +73,7 @@ export -f check
 
 for side in old new; do
     mkdir "$work/$side"
+    echo "== ${!side}: $programs programs" >&2
     nl -ba -w1 -s' ' "$work/programs" \
         | xargs -P "$(nproc)" -L 1 bash -c 'check "$0" "$1/$2" "$3"' "${!side}" "$work/$side"
     find "$work/$side" -type f -exec cat {} + | sort > "$work/$side.txt"
