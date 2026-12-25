@@ -88,4 +88,6 @@ checks the values it printed.
 ## Not in CI
 
 A development tool, like the oracle. Nothing builds it as part of a normal
-build, and no scheduled run drives it yet.
+build, and no scheduled run drives it. `build/random-programs.sh` uses
+`generate`: it builds the programs for native with and without optimization and
+checks that both print the same.

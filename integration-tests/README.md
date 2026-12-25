@@ -78,6 +78,7 @@ A `test.json` may also override the keys of the run's configuration, such as `co
 | `fail.expected` | If present, the build is expected to fail. The contents are ignored. |
 | `err.expected` | Expected compiler error output. |
 | `warn.expected` | Expected compiler warning output. |
+| `info.expected` | Expected compiler info messages. |
 | `run.expected` | Expected stdout from running the compiled binary. |
 | `il.expected` | Expected IL disassembly output. |
 | `il.item` | If present, scopes the IL disassembly to one type or member (`Namespace.TYPE` or `Namespace.TYPE::member`). Without it the whole assembly is disassembled. |
@@ -291,7 +292,7 @@ ghul apply to them cleanly.
 ## Expectation comparison workflow
 
 1. The runner invokes the compiler with the options the test's `test.json` asks for and the test sources. Compiler output goes to `compiler.out`.
-2. Error and warning lines are `grep`ed into `err.grep` and `warn.grep`, sorted into `err.sort` and `warn.sort`, then compared to the `*.expected` files.
+2. Error, warning and info lines are `grep`ed into `err.grep`, `warn.grep` and `info.grep`, sorted into `err.sort`, `warn.sort` and `info.sort`, then compared to the `*.expected` files.
 3. If compilation succeeds the test binary is executed and its output compared to `run.expected`.
 4. If `il.expected` exists the generated `il.out` file is diffed as well.
 5. Any mismatch leaves the test directory marked with a `failed` file and unified diffs describing the differences.
