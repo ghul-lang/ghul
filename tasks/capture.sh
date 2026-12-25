@@ -15,8 +15,8 @@ fi
 # An empty expectation file asserts exactly what no file at all asserts: the
 # runner diffs the produced output against /dev/null when the expectation is
 # missing, so either way the test demands empty output. Promoting an empty
-# result adds a file that can never change a test's outcome, and err.sort and
-# warn.sort are produced for every test whether or not anything was written to
+# result adds a file that can never change a test's outcome, and err.sort,
+# warn.sort and info.sort are produced for every test whether or not anything was written to
 # them. Drop empty results instead, clearing any expectation the test has
 # outgrown.
 #
@@ -64,6 +64,7 @@ differs() {
 any_differs() {
     differs $CASE/err.sort $CASE/err.expected ||
     differs $CASE/warn.sort $CASE/warn.expected ||
+    differs $CASE/info.sort $CASE/info.expected ||
     differs $CASE/il.out $CASE/il.expected ||
     differs $CASE/format.out $CASE/format.expected ||
     differs $CASE/run.out $CASE/run.expected
@@ -78,6 +79,7 @@ if [ -d $CASE ] ; then
 
     promote $CASE/err.sort $CASE/err.expected
     promote $CASE/warn.sort $CASE/warn.expected
+    promote $CASE/info.sort $CASE/info.expected
     promote $CASE/il.out $CASE/il.expected
     promote $CASE/format.out $CASE/format.expected
 

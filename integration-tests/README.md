@@ -78,6 +78,7 @@ A `test.json` may also override the keys of the run's configuration, such as `co
 | `fail.expected` | If present, the build is expected to fail. The contents are ignored. |
 | `err.expected` | Expected compiler error output. |
 | `warn.expected` | Expected compiler warning output. |
+| `info.expected` | Expected compiler info messages. |
 | `run.expected` | Expected stdout from running the compiled binary. |
 | `il.expected` | Expected IL disassembly output. |
 | `il.item` | If present, scopes the IL disassembly to one type or member (`Namespace.TYPE` or `Namespace.TYPE::member`). Without it the whole assembly is disassembled. |
@@ -221,7 +222,9 @@ test for wasm that doesn't leave it out, by `host-wasm-all`, with the latest
 released compiler, and runs `collector-tests/`. It also builds every test for llvm
 and wasm with `--reached-library-bodies`, by `reached-llvm` and `reached-wasm`. Both are skipped when nothing they use has changed since the
 last run, if that one passed. The compiler's own x86-64 code generator is tested
-once a week, by `weekly-x86.yml`.
+once a week, by `weekly-x86.yml`. A third nightly workflow (`nightly-checks.yml`)
+builds the .NET and cross-assembly tests with a runtime that the latest released
+compiler built from ghul-runtime's `main`.
 
 `build/wasm-validate.sh` and `build/llvm-validate.sh` hand every module the
 compiler writes for their target to an engine. They select tests by the target
@@ -291,7 +294,7 @@ ghul apply to them cleanly.
 ## Expectation comparison workflow
 
 1. The runner invokes the compiler with the options the test's `test.json` asks for and the test sources. Compiler output goes to `compiler.out`.
-2. Error and warning lines are `grep`ed into `err.grep` and `warn.grep`, sorted into `err.sort` and `warn.sort`, then compared to the `*.expected` files.
+2. Error, warning and info lines are `grep`ed into `err.grep`, `warn.grep` and `info.grep`, sorted into `err.sort`, `warn.sort` and `info.sort`, then compared to the `*.expected` files.
 3. If compilation succeeds the test binary is executed and its output compared to `run.expected`.
 4. If `il.expected` exists the generated `il.out` file is diffed as well.
 5. Any mismatch leaves the test directory marked with a `failed` file and unified diffs describing the differences.

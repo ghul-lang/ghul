@@ -85,7 +85,9 @@ a different type, not a different rendering. A `=` says only that the
 program compiled to the intended types and ran without crashing; nothing
 checks the values it printed.
 
-## Not in CI
+## In CI
 
-A development tool, like the oracle. Nothing builds it as part of a normal
-build, and no scheduled run drives it yet.
+`build/random-programs.sh` uses `generate` in a nightly run
+(`.github/workflows/nightly-checks.yml`). It builds the programs for native with
+and without optimization and checks that both print the same. No CI run uses
+`fuzz` or `shrink`, and no pull request builds the tool.
