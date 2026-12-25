@@ -203,6 +203,8 @@ A pipe declares its own `to_string`, which writes its elements in brackets, the 
 
 A sequence of octal digits after a `\` is the old way to write a character code (`"\33"` for an escape character). It still works, and has the same meaning, but it is deprecated. It takes as many digits as follow it, so it also takes any digits after it that were meant as text. The compiler reports a `deprecated-octal-escape` warning for it. Write `\u` instead.
 
+Any other letter, or an `8` or `9`, after a `\` is that character. It is usually meant as an escape from another language, so the compiler reports an `unrecognized-escape` warning for it. The warning gives the `\u` escape to write in place of `\a`, `\b`, `\e`, `\f` or `\v`. To keep the backslash, for example in a regular expression, double it: `"\\d"`. The compiler doesn't warn about punctuation after a `\`.
+
 ## functions
 
 A bare name in call position (`foo(args)`) normally resolves to the nearest enclosing declaration of that name, as any other reference does. When that declaration cannot be called (a local variable, field or property that doesn't hold a function), and an enclosing scope has a function or a function-typed value with the same name, the call goes to that function instead. The compiler reports a `shadowed-non-callable` warning at the call site:
