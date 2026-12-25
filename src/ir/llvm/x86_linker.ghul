@@ -24,16 +24,20 @@ namespace IR.LLVMTarget is
         _THREADS: string static => "libghul-scan.a"
 
         /// Links `object` into the executable `output`, throwing
-        /// `LinkFailedException` if it can't.
+        /// `LinkFailedException` if it can't. Returns what other code could
+        /// refer to in it, each with the address it is loaded at.
         ///
         /// - object: the contents of an object holding the program's code and data
         /// - output: the file to write
-        link(object: ARRAY[ubyte], output: string) static is
+        link(object: ARRAY[ubyte], output: string) -> Collections.Iterable[(name: string, address: long)] static is
             let flags = IoC.CONTAINER.instance.build_flags
             let runtime = if flags.want_x86_no_runtime then null else _runtime_directory fi
 
             try
                 let linker = Link.LINKER(true, flags.x86_base ?? long(Link.BASE))
+
+                // A later cell can call what nothing in the first one does.
+                linker.keeps_everything = flags.want_x86_cell
 
                 if runtime? then
                     for name in _START_FILES do
@@ -73,11 +77,9 @@ namespace IR.LLVMTarget is
                     od
                 fi
 
-                let executable = linker.finish()
+                _write(linker.finish(), output)
 
-                // Writing over a program that is running fails.
-                File.delete(output)
-                File.write_all_bytes(output, executable)
+                return linker.definitions
             catch failed: Link.LinkException
                 let message = _with_undefined_named(failed.message)
 
@@ -90,6 +92,55 @@ namespace IR.LLVMTarget is
                 fi
 
                 throw LinkFailedException("the link failed: {message}")
+            yrt
+        si
+
+        /// Links `object`, a cell that is loaded into a session, into `output`,
+        /// throwing `LinkFailedException` if it can't. It refers to what is
+        /// loaded by its address. Returns what later cells could refer to.
+        ///
+        /// - object: the contents of an object holding what the cell adds
+        /// - undefined: what the object refers to and doesn't define
+        /// - loaded: what the earlier cells define
+        /// - output: the file to write
+        link_cell(
+            object: ARRAY[ubyte],
+            undefined: Collections.Iterable[string],
+            loaded: CELL_SYMBOLS,
+            output: string
+        ) -> Collections.Iterable[(name: string, address: long)] static is
+            try
+                let linker = Link.LINKER(true, IoC.CONTAINER.instance.build_flags.x86_base!)
+
+                linker.entry = X86.COLLECTOR_SUPPORT.ADDITION_START
+                linker.keeps_everything = true
+                linker.add("the cell", object)
+
+                for name in undefined do
+                    if let address = loaded.address_of(name) then
+                        linker.define(name, address)
+                    fi
+                od
+
+                _write(linker.finish(), output)
+
+                return linker.definitions
+            catch failed: Link.LinkException
+                let message = _with_undefined_named(failed.message)
+
+                if message.contains(X86.COLLECTOR_SUPPORT.ADD_ROOTS) then
+                    throw LinkFailedException("the link failed: a cell that is loaded into a program needs ghul-runtime 64.6.0 or later")
+                fi
+
+                throw LinkFailedException("the link failed: {message}")
+            yrt
+        si
+
+        _write(executable: ARRAY[ubyte], output: string) static is
+            try
+                // Writing over a program that is running fails.
+                File.delete(output)
+                File.write_all_bytes(output, executable)
             catch failed: IO.IOException
                 throw LinkFailedException("can't write {output}: {failed.message}")
             yrt

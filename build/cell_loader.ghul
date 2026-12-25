@@ -1,0 +1,109 @@
+// The first cell of a session whose cells the compiler links itself, for
+// build/x86-cells.sh. It loads each executable it is given into its own memory,
+// at the addresses the executable was linked for, and runs it, as an operating
+// system that holds a session in one process would.
+use default
+use Ghul.Interop.read
+
+@extern("", "mmap")
+map_memory(address: word, length: word, protection: int, flags: int, descriptor: int, offset: long) -> word
+
+@extern("", "mprotect")
+protect_memory(address: word, length: word, protection: int) -> int
+
+// Gives the unwinder the record of one function.
+@extern("", "__register_frame")
+register_frame(record: word)
+
+// Calls the function at the first address with the second.
+@extern("", "$ghul_run_finalizer")
+call_address(function: word, argument: word)
+
+// A cell can call only the C functions that are loaded with this one. These are
+// the ones that the scenarios call and nothing else here does.
+@extern("", "usleep")
+sleep(microseconds: uint) -> int
+
+@extern("", "time")
+time(result: word) -> long
+
+@extern("", "$ghul_host_exit")
+end_program(status: int)
+
+copy_bytes(from: ARRAY[ubyte], start: int, count: int, to: word) is
+    for i in 0..count do
+        Ghul.Interop.write[ubyte](to, i, from[start + i])
+    od
+si
+
+// Gives the unwinder every function in an unwind table, which a length of zero
+// ends. A record starts with its length, then its distance from the header it
+// uses, or zero if it is a header itself.
+add_unwind_table(table: word) is
+    let at mut = table
+
+    while read[int](at, 0) != 0 do
+        if read[int](at, 4) != 0 then
+            register_frame(at)
+        fi
+
+        at = at + word(read[int](at, 0) + 4)
+    od
+si
+
+// Loads the executable at `path`, and returns where it starts.
+load_cell(path: string) -> word is
+    let bytes = IO.File.read_all_bytes(path)
+    let file = Ghul.Interop.elements(bytes)
+    let headers = file + read[word](file, 32)
+
+    for i in 0..int(read[ushort](file, 56)) do
+        let header = headers + word(i * 56)
+        let kind = read[int](header, 0)
+        let address = read[word](header, 16)
+
+        // A cell with no variables has an empty segment for them.
+        if kind == 1 /\ read[long](header, 40) > 0L then
+            let first = address & \4095w
+            let length = ((address + read[word](header, 40) + 4095w) & \4095w) - first
+
+            // Private memory at this address and no other: it fails if any of
+            // it is taken.
+            if map_memory(first, length, 3, 0x100022, -1, 0L) != first then
+                throw Ghul.InvalidOperationException("{path}: the memory at {long(first):X} is taken")
+            fi
+
+            copy_bytes(bytes, int(read[long](header, 8)), int(read[long](header, 32)), address)
+
+            // The flags are read, write and run from the highest bit down here,
+            // and from the lowest up for the system.
+            let flags = read[int](header, 4)
+
+            if protect_memory(first, length, ((flags >> 2) & 1) | (flags & 2) | ((flags & 1) << 2)) != 0 then
+                throw Ghul.InvalidOperationException("{path}: can't protect its memory")
+            fi
+        elif kind == 0x6474_E550 then
+            // The index holds the distance to the table it is of.
+            add_unwind_table(address + 4w + word(read[int](address, 4)))
+        fi
+    od
+
+    return read[word](file, 24)
+si
+
+if Ghul.ENVIRONMENT.instance.arguments.count == 0 then
+    write_line("usage: cell_loader <cell>...")
+    sleep(0u)
+    time(0w)
+    end_program(2)
+fi
+
+// Many more tables of globals than the cells have, so that the collector has to
+// make room for them.
+for i in 0..5000 do
+    Ghul.Internal.Collector.add_roots(0w, 0L)
+od
+
+for path in Ghul.ENVIRONMENT.instance.arguments do
+    call_address(load_cell(path), 0w)
+od

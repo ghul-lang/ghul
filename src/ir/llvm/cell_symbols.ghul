@@ -1,4 +1,5 @@
 namespace IR.LLVMTarget is
+    use Collections.MAP
     use Collections.SET
 
     /// The functions and globals the earlier cells of a session define that
@@ -10,12 +11,23 @@ namespace IR.LLVMTarget is
     /// a file named for the cell, and reads what the builds of the earlier
     /// cells wrote there. A cell whose file is missing is taken to define
     /// nothing, and what it defines is defined again.
+    ///
+    /// Where the compiler links each cell itself, the file is beside the cell
+    /// and has everything it defines that another can refer to, each with the
+    /// address it is loaded at.
     class CELL_SYMBOLS is
         _names: SET[string]
+        _addresses: MAP[string, long]
 
         init() is
             _names = SET[string]()
+            _addresses = MAP[string, long]()
         si
+
+        /// Where `name` is loaded, or null if no earlier cell that was linked
+        /// defines it.
+        address_of(name: string) -> long? =>
+            if _addresses.contains_key(name) then _addresses[name] else null fi
 
         /// Whether an earlier cell defines `name`.
         contains(name: string) -> bool => _names.contains(name)
@@ -32,13 +44,53 @@ namespace IR.LLVMTarget is
 
             for i in 0..flags.previous_cells do
                 if let path = _path_for(flags.session_cell_names[i]) /\ IO.File.exists(path) then
-                    for name in IO.File.read_all_lines(path) do
-                        result._names.add(name)
+                    for line in IO.File.read_all_lines(path) do
+                        if flags.want_x86_cell then
+                            result._add_address(line, path)
+                        else
+                            result._names.add(line)
+                        fi
                     od
                 fi
             od
 
             return result
+        si
+
+        // A line is an address, as 16 hexadecimal digits, a space and a
+        // name. The first cell to define a name is the one that is used.
+        _add_address(line: string, path: string) is
+            let address mut = 0L
+
+            if line.length < 18 \/ line[16] != ' ' then
+                throw _not_addresses(path)
+            fi
+
+            for i in 0..16 do
+                let digit = "0123456789ABCDEF".index_of(line[i])
+
+                if digit < 0 then
+                    throw _not_addresses(path)
+                fi
+
+                address = (address << 4) | long(digit)
+            od
+
+            let name = line.substring(17)
+
+            if _names.add(name) then
+                _addresses[name] = address
+            fi
+        si
+
+        _not_addresses(path: string) -> LinkFailedException static =>
+            LinkFailedException("{path} doesn't have the addresses of a cell's definitions: build that cell again")
+
+        /// Records where the cell that was linked has what it defines.
+        ///
+        /// - definitions: each name another cell can refer to, and its address
+        write_addresses(definitions: Collections.Iterable[(name: string, address: long)]) static is
+            write(definitions |> Ghul.Pipes.map(d => "{d.address:X16} {d.name}"))
         si
 
         /// Records that the cell being built defines `names`.
@@ -55,9 +107,10 @@ namespace IR.LLVMTarget is
         si
 
         // The file the cell called `cell` is recorded in, beside the IR this
-        // build keeps, or null where it keeps none.
+        // build keeps or the cell it links, or null where it keeps none.
         _path_for(cell: string) -> string? static is
-            let output = IoC.CONTAINER.instance.build_flags.llvm_output
+            let flags = IoC.CONTAINER.instance.build_flags
+            let output = if flags.want_x86_cell then flags.x86_cell_output else flags.llvm_output fi
 
             if !output? then
                 return null
