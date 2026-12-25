@@ -1,0 +1,109 @@
+namespace IR is
+    use Collections.LIST
+
+    use Semantic.Symbols.Classy
+    use Semantic.Symbols.Function
+    use Semantic.Types.Type
+
+    /// Which functions writing a value in a string can call.
+    class TEXT_FUNCTIONS is
+        init() is si
+
+        /// The functions that writing a value of `type` in a string can call,
+        /// or null where they can't be told. A value with no `to_string` of its
+        /// own is written by the one it inherits: the properties read and the
+        /// sequence iterated to write it aren't among them.
+        ///
+        /// - type: the value's type
+        /// - is_formatted: whether the value is written under a format
+        functions(type: Type, is_formatted: bool) -> Collections.List[Function]? static is
+            let result = LIST[Function]()
+
+            return if _add(type, is_formatted, result) then result else null fi
+        si
+
+        // Adds the functions for `type` to `into`, or returns false where
+        // they can't be told.
+        _add(type: Type, is_formatted: bool, into: LIST[Function]) -> bool static is
+            // an optional is written as the value it holds, or as `null`
+            let written = if type.is_optional then type.optional_inner_type ?? type else type fi
+
+            if !written.is_settled then
+                return false
+            fi
+
+            // written as its type, which calls nothing
+            if written.is_function \/ written.is_action then
+                return true
+            fi
+
+            if !is_formatted then
+                if written.is_value_tuple \/ isa Semantic.Types.TUPLE(written) \/ isa Semantic.Types.ARRAY(written) then
+                    return _add_all(written.arguments, into)
+                fi
+
+                if let collection = _collection_of(written) then
+                    // a class that derives from it can have its own
+                    // `to_string` or iterator
+                    return !_has_implementors(collection) /\ _add_all(written.arguments, into)
+                fi
+            fi
+
+            let functions = INTERPOLATION_CALLS.functions_for(written, is_formatted)
+
+            if !functions[0]? then
+                return false
+            fi
+
+            for function in functions do
+                if function? then
+                    into.add(function)
+                fi
+            od
+
+            // .NET writes a formattable value this way with or without a
+            // format. A type from another language does so by the same code as
+            // its `to_string()`, given no format and no provider.
+            if let function = INTERPOLATION_CALLS.formattable_function(written) /\ _is_from_ghul(function) then
+                into.add(function)
+            fi
+
+            return true
+        si
+
+        _add_all(types: Collections.Iterable[Type], into: LIST[Function]) -> bool static is
+            for type in types do
+                if !_add(type, false, into) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _is_from_ghul(function: Function) -> bool static =>
+            if let classy: Classy = function.owner?.unspecialized_symbol then classy.is_declared_in_ghul else !function.is_reflected fi
+
+        // The library's collection class that `type` is, or null. Writing a
+        // value of one runs no code but what writes its elements.
+        _collection_of(type: Type) -> Classy? static is
+            for classy in IoC.CONTAINER.instance.innate_symbol_lookup.get_collection_classes() do
+                if classy == type.symbol.root_unspecialized_symbol then
+                    return classy
+                fi
+            od
+
+            return null
+        si
+
+        _has_implementors(classy: Classy) -> bool static is
+            if let implementors = classy.implementors then
+                for i in implementors do
+                    return true
+                od
+            fi
+
+            return false
+        si
+    si
+si
