@@ -1,0 +1,131 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+    use Symbol = Semantic.Symbols.Symbol
+    use LOCATION = Source.LOCATION
+
+    // From where a function literal or a lazy comprehension is written to
+    // the last point it can run at. Inside it, the walk starts from the
+    // facts in force where it is written, so each of those has to hold for
+    // all of this.
+    //
+    // The end is known only where every expression the literal passes
+    // through is a call that keeps nothing, and the last one's result can't
+    // hold a function: the literal can't run after that call.
+    class LITERAL_RUN(location: LOCATION, walk: int, start: EFFECTS_MARK, stores: Collections.LIST[HEAP_STORE]) is
+        // The calls the literal, or something that holds it, was given to.
+        steps: Collections.LIST[LITERAL_STEP]
+
+        // Everything done from the start to the end, the literal's own body
+        // included. Null where the end isn't known.
+        effects: LOOP_EFFECTS? public
+
+        // A later walk of the same literal in the same body replaced this.
+        is_superseded: bool public
+
+        // The local variables that a loop around the literal assigns but
+        // doesn't declare: a later pass can assign one before the literal
+        // that this pass made runs.
+        _loop_stores: Collections.SET[Symbol]
+
+        init(..) is
+            steps = Collections.LIST[LITERAL_STEP]()
+            _loop_stores = Collections.SET[Symbol]()
+        si
+
+        // Add a call it was given to, in place of what an earlier attempt
+        // at the same call recorded.
+        add_step(call: Trees.Node, callee: Function) is
+            for i in 0..steps.count do
+                if steps[i].call == call then
+                    steps[i] = LITERAL_STEP(call, callee)
+                    return
+                fi
+            od
+
+            steps.add(LITERAL_STEP(call, callee))
+        si
+
+        // The walk of a loop at `loop_location` has finished, and `from` is
+        // where it began.
+        note_loop(loop_location: LOCATION, from: EFFECTS_MARK) is
+            if from.store > start.store then
+                return
+            fi
+
+            for i in from.store..start.store do
+                if let member = stores[i].member /\ !_is_within(member.location, loop_location) then
+                    _loop_stores.add(member)
+                fi
+            od
+        si
+
+        // Whether the local variable `v`, which nothing but the function
+        // that declares it assigns, is assigned while the literal can still
+        // run.
+        is_assigned_later(v: Symbol) -> bool is
+            if let done = effects then
+                for store in done.stores do
+                    if store.member? /\ store.member == v then
+                        return true
+                    fi
+                od
+
+                return false
+            fi
+
+            if _loop_stores.contains(v) then
+                return true
+            fi
+
+            for i in start.store..stores.count do
+                let member = stores[i].member
+
+                if member? /\ member == v then
+                    return true
+                fi
+            od
+
+            return false
+        si
+
+        _is_within(location: LOCATION, outer: LOCATION) -> bool static =>
+            location.file_name =~ outer.file_name /\ outer.start <= location.start /\ location.end <= outer.end
+    si
+
+    struct LITERAL_STEP(call: Trees.Node, callee: Function)
+
+    // What the walks of one literal found. It outlives the clearing between
+    // the walks of one solve, as LOOP_STATE does and for the same reason:
+    // where the literal ends is known only after its body has been walked.
+    struct LITERAL_STATE is
+        // The run the current walk is building, or built.
+        run: LITERAL_RUN? public
+
+        // The run the last walk of the whole body built.
+        previous: LITERAL_RUN? public
+
+        init() is
+        si
+
+        // A walk of the literal starts, the walk of its body numbered
+        // `walk`.
+        start(walk: int) is
+            if let last = run then
+                if last.walk == walk then
+                    last.is_superseded = true
+                else
+                    previous = last
+                fi
+            fi
+
+            run = null
+        si
+
+        clear() is
+            if !KILL_LEDGER.in_descent then
+                run = null
+                previous = null
+            fi
+        si
+    si
+si

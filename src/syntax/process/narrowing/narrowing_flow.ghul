@@ -141,6 +141,13 @@ namespace Syntax.Process is
 
         _loop_paths: LOOP_PATHS
 
+        // Counts the walks of bodies, so that what one walk recorded can be
+        // told from what another did.
+        walk: int
+
+        // The runs of literals the body's walk has started.
+        _literal_runs: Collections.LIST[LITERAL_RUN]
+
         // Where the walk of each open function literal began in the logs.
         _literal_marks: Collections.LIST[EFFECTS_MARK]
 
@@ -159,6 +166,7 @@ namespace Syntax.Process is
             _crossing_log = Collections.LIST[CROSSING]()
             _store_log = Collections.LIST[HEAP_STORE]()
             _loop_paths = LOOP_PATHS()
+            _literal_runs = Collections.LIST[LITERAL_RUN]()
             _literal_marks = Collections.LIST[EFFECTS_MARK]()
             _test_site_marks = Collections.MAP[Trees.Expressions.Expression, int]()
             _current_env = NARROW_ENV()
@@ -304,7 +312,10 @@ namespace Syntax.Process is
             fi
 
             _crossing_log.clear()
-            _store_log.clear()
+            // the runs of literals keep the last walk's stores
+            _store_log = Collections.LIST[HEAP_STORE]()
+            _literal_runs = Collections.LIST[LITERAL_RUN]()
+            walk = walk + 1
             _loop_paths.clear()
             _literal_marks.clear()
             _test_site_marks.clear()
@@ -458,6 +469,10 @@ namespace Syntax.Process is
             // them, so the hint can name the killed view.
             let killed_narrow = _current_env.narrowed_type_of(v)
             let killed_presence = _current_env.is_non_null(v)
+
+            if isa Semantic.Symbols.Variable(v) then
+                _store_log.add(HEAP_STORE(location, v))
+            fi
 
             _assignment_transfer(v)
 
@@ -668,9 +683,14 @@ namespace Syntax.Process is
         // logged so controlled walks can attach it to environments
         // derived from snapshots taken before the call ran.
         on_call_of(location: LOCATION, callee: Semantic.Symbols.Function?) is
+            on_call_of(location, callee, null)
+        si
+
+        // The same, for a call that gives functions to its callee.
+        on_call_of(location: LOCATION, callee: Semantic.Symbols.Function?, given: GIVEN_FUNCTIONS?) is
             _mark_literal_impure()
 
-            let crossing = CROSSING(location, callee)
+            let crossing = CROSSING(location, callee, given)
 
             if KILL_LEDGER.can_kill_in_walk then
                 _apply_relations(crossing)
@@ -778,7 +798,7 @@ namespace Syntax.Process is
             fi
 
             let callee = crossing.callee
-            let reason = if callee? then "the call to '{callee.name}()' may change it" else "a call here may change it" fi
+            let reason = if crossing.is_suspension then "other code can run here and change it" elif callee? then "the call to '{callee.name}()' may change it" else "a call here may change it" fi
 
             if details.count == 1 then
                 _logger.inlay(crossing.location, "narrowing-killed", "◄", "{details[0]}\n\n{reason}")
@@ -880,6 +900,54 @@ namespace Syntax.Process is
             return LOOP_EFFECTS(crossings, stores)
         si
 
+        // Start following a function literal written at `location`.
+        start_literal_run(location: LOCATION) -> LITERAL_RUN is
+            let result = LITERAL_RUN(location, walk, effects_mark, _store_log)
+
+            _literal_runs.add(result)
+
+            return result
+        si
+
+        // End one fact, and return what it said the type was if it was
+        // about the type.
+        end_fact(target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> Type? is
+            let result: Type? mut = null
+
+            if target? then
+                if is_presence then
+                    _current_env.drop_non_null(target)
+                else
+                    result = _current_env.narrowed_type_of(target)
+                    _current_env.drop_narrow(target)
+
+                    if let declared = declared_type_of(target) then
+                        _set_symbol_type(target, declared)
+                    fi
+                fi
+            elif path? then
+                result = _current_env.narrowed_type_of_path(path)
+                _current_env.drop_path(path)
+            fi
+
+            return result
+        si
+
+        // The function stops here and is resumed later, after any other code
+        // may have run.
+        on_suspend(location: LOCATION) is
+            let crossing = CROSSING(location, null)
+
+            crossing.is_suspension = true
+
+            if KILL_LEDGER.can_kill_in_walk then
+                _apply_relations(crossing)
+            fi
+
+            _current_env.note_crossing(crossing)
+            _crossing_log.add(crossing)
+        si
+
         // What the walk has done since `mark`.
         effects_since(mark: EFFECTS_MARK) -> LOOP_EFFECTS is
             let crossings = Collections.LIST[CROSSING](_crossing_log.count - mark.crossing)
@@ -936,6 +1004,10 @@ namespace Syntax.Process is
                 result = effects
             fi
 
+            for run in _literal_runs do
+                run.note_loop(loop.location, mark)
+            od
+
             _loop_paths.leave_loop(loop, mark, effects_mark)
 
             return result
@@ -950,11 +1022,18 @@ namespace Syntax.Process is
 
             for store in effects.stores do
                 for target in env.facts_ended_by_store(store.member) do
-                    if mentioned.contains(target.name) then
-                        // no callee: no solve can show the store harmless
-                        KILL_LEDGER.record(
-                            KILL(store.location.file_name, CROSSING(store.location, null), target, null, env.is_non_null(target), false)
-                        )
+                    if !mentioned.contains(target.name) then
+                        continue
+                    fi
+
+                    // Two facts, since a store that can't end the one can
+                    // end the other: it can leave a value of another type.
+                    if env.narrowed_type_of(target)? then
+                        KILL_LEDGER.record(KILL(store.location.file_name, CROSSING(store.location, null), target, null, false, false))
+                    fi
+
+                    if env.is_non_null(target) then
+                        KILL_LEDGER.record(KILL(store.location.file_name, CROSSING(store.location, null), target, null, true, false))
                     fi
                 od
             od

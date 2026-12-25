@@ -30,6 +30,8 @@ namespace Syntax.Process is
         read_unbounded: Collections.SET[int]
         reads_elements: Collections.SET[int]
         writes_elements: Collections.SET[int]
+        stores: MEMBER_STORES
+        argument_calls: ARGUMENT_CALLS
         complete: bool
 
         init(
@@ -43,6 +45,8 @@ namespace Syntax.Process is
             read_unbounded: Collections.SET[Function],
             reads_elements: Collections.SET[Function],
             writes_elements: Collections.SET[Function],
+            stores: MEMBER_STORES,
+            argument_calls: ARGUMENT_CALLS,
             complete: bool
         ) is
             self.write_sets = _ids_of(write_sets)
@@ -55,6 +59,8 @@ namespace Syntax.Process is
             self.read_unbounded = _ids_of(read_unbounded)
             self.reads_elements = _ids_of(reads_elements)
             self.writes_elements = _ids_of(writes_elements)
+            self.stores = stores
+            self.argument_calls = argument_calls
             self.complete = complete
         si
 
@@ -132,6 +138,8 @@ namespace Syntax.Process is
             read_unbounded: Collections.SET[Function],
             reads_elements: Collections.SET[Function],
             writes_elements: Collections.SET[Function],
+            stores: MEMBER_STORES,
+            argument_calls: ARGUMENT_CALLS,
             complete: bool
         ) static is
             if !complete /\ is_complete then
@@ -147,6 +155,8 @@ namespace Syntax.Process is
                 null_sets, null_unbounded,
                 store_free, constructs_store_free,
                 read_sets, read_unbounded, reads_elements, writes_elements,
+                stores,
+                argument_calls,
                 complete)
 
             if Semantic.LIBRARY_VIEW.is_active then
@@ -159,6 +169,29 @@ namespace Syntax.Process is
         clear() static is
             _program_relations = null
             _library_relations = null
+        si
+
+        // Whether the relations prove that all `callee` can do to anything
+        // that already exists is what the functions it is given do: it
+        // calls one of them, and stores nothing itself.
+        only_runs_arguments(callee: Function) -> bool static is
+            let relations = _relations
+            let root = _root_of(callee)
+
+            if !relations? \/ !root? then
+                return false
+            fi
+
+            let writes: Collections.SET[int] mut
+
+            return
+                relations.write_sets.try_get_value(root.id, writes ref) /\
+                // it is in its own set, for what it calls through its parameter
+                (writes.count == 0 \/ (writes.count == 1 /\ writes.contains(root.id))) /\
+                !relations.write_unbounded.contains(root.id) /\
+                calls_arguments(root) /\
+                !parameters_called_by(root)? /\
+                !may_write_elements(root)
         si
 
         _root_of(callee: Function?) -> Function? static =>
@@ -219,9 +252,10 @@ namespace Syntax.Process is
                 fi
 
                 // an import: a store-free or receiver-interior one
-                // writes no ghul member; anything else could
+                // writes no ghul member, and neither does one that only
+                // calls what it is given; anything else could
                 return
-                    (!_trusted_leaf(root) /\ !root.writes_only_receiver_interior) \/
+                    (!root.runs_only_arguments /\ !_trusted_leaf(root) /\ !root.writes_only_receiver_interior) \/
                     _any_overrider(root, overrider => _may_touch(overrider, member_id, writes))
             fi
 
@@ -231,6 +265,36 @@ namespace Syntax.Process is
 
             return sets[root.id].contains(member_id)
         si
+
+        // Whether nothing the program does can end this fact, once it
+        // holds. See MEMBER_STORES.is_lasting.
+        is_lasting(target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool static =>
+            if let relations = _relations then relations.stores.is_lasting(target, path, is_presence) else false fi
+
+        // Whether calling `callee` can call a function that call gives it.
+        calls_arguments(callee: Function) -> bool static is
+            let root = _root_of(callee)
+
+            return root? /\ !root.is_declared_pure /\ (root.runs_only_arguments \/ _argument_calls.calls_arguments(root))
+        si
+
+        // The functions whose own parameters calling `callee` can call,
+        // other than `callee` itself. See ARGUMENT_CALLS.
+        parameters_called_by(callee: Function) -> Collections.Iterable[Function]? static =>
+            if let root = _root_of(callee) then _argument_calls.parameters_called_by(root) else null fi
+
+        // Every function `owner` can be given to call, or null where that
+        // isn't known.
+        functions_given_to(owner: Function) -> Collections.Iterable[Function]? static =>
+            _argument_calls.functions_given_to(owner)
+
+        // The functions that reading a sequence can run, or null where they
+        // aren't all known. See SEQUENCE_FUNCTIONS.
+        sequence_functions: Collections.Iterable[Function]? static =>
+            _argument_calls.sequence_functions
+
+        _argument_calls: ARGUMENT_CALLS static =>
+            if let relations = _relations then relations.argument_calls else ARGUMENT_CALLS.unknown() fi
 
         // Does `callee` provably store nothing at all - member writes,
         // element writes, and everything reachable included? The
@@ -259,6 +323,22 @@ namespace Syntax.Process is
             fi
 
             return false
+        si
+
+        // Whether calling `callee` can store a function, or something that
+        // could hold one, where it outlives the call.
+        may_store_function(callee: Function?) -> bool static is
+            if let relations = _relations /\ !may_write_elements(callee) then
+                for member in relations.stores.function_holders do
+                    if may_write(callee, member) then
+                        return true
+                    fi
+                od
+
+                return false
+            fi
+
+            return true
         si
 
         // Whether `callee` keeps a promise to store nothing that its
@@ -398,7 +478,7 @@ namespace Syntax.Process is
                 return false
             fi
 
-            return !_trusted_leaf(root) \/ _any_overrider(root, overrider => may_write_elements(overrider))
+            return (!root.runs_only_arguments /\ !_trusted_leaf(root)) \/ _any_overrider(root, overrider => may_write_elements(overrider))
         si
     si
 si

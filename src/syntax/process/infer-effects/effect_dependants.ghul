@@ -15,10 +15,23 @@ namespace Syntax.Process is
         // through an unwalked target.
         _through_unwalked: Collections.MutableMap[Function, Collections.MutableList[Function]]
 
+        // The functions that can call each value they are given, themselves
+        // or by passing it on. Only the store-free relation judges a
+        // function by what it is given; a caller's row has what it gives.
+        _given_to: Collections.MutableMap[Function, Collections.MutableList[Function]]
+
+        // The functions that call a parameter of theirs. See
+        // EFFECT_SOLVERS.forwarding_invokers.
+        forwarding_invokers: Collections.SET[Function]
+
         init(
             facts: Collections.MutableMap[Function, STORE_FREE_FACTS],
-            param_invokers: Collections.SET[Function]
+            solvers: EFFECT_SOLVERS
         ) is
+            forwarding_invokers = solvers.forwarding_invokers
+            let param_invokers = solvers.param_invokers
+
+            _given_to = Collections.MAP[Function, Collections.MutableList[Function]]()
             _dependants = Collections.MAP[Function, Collections.MutableList[Function]]()
             _through_unwalked = Collections.MAP[Function, Collections.MutableList[Function]]()
 
@@ -31,14 +44,30 @@ namespace Syntax.Process is
                     _add(callee, function, facts)
                 od
 
-                if param_invokers.contains(function) then
+                if forwarding_invokers.contains(function) then
                     let passed = EFFECT_FACTS.passed_functions_for(function)
 
                     if passed? then
                         for value in passed do
-                            _add(value, function, facts)
+                            _give(value, function, facts)
                         od
                     fi
+                fi
+
+                if let record = EFFECT_FACTS.record_for(function) then
+                    if record.reads_sequences then
+                        if let functions = solvers.sequence_functions then
+                            for value in functions do
+                                _add(value, function, facts)
+                            od
+                        fi
+                    fi
+
+                    for pass in record.passes do
+                        if EFFECT_SOLVERS.calls_arguments(pass.callee, param_invokers) then
+                            _add(pass.value, function, facts)
+                        fi
+                    od
                 fi
 
                 let overriders = function.reached_overriders
@@ -78,6 +107,22 @@ namespace Syntax.Process is
             fi
         si
 
+        _give(
+            value: Function,
+            function: Function,
+            facts: Collections.MutableMap[Function, STORE_FREE_FACTS]
+        ) is
+            _add_edge(_given_to, value, function)
+
+            if let overriders = value.reached_overriders /\ !facts.contains_key(value) then
+                for symbol in overriders do
+                    if let overrider: Function = symbol then
+                        _add_edge(_given_to, overrider, function)
+                    fi
+                od
+            fi
+        si
+
         _add_edge(
             map: Collections.MutableMap[Function, Collections.MutableList[Function]],
             target: Function,
@@ -98,6 +143,11 @@ namespace Syntax.Process is
 
             return null
         si
+
+        // The functions the store-free relation judges by `target` because
+        // they are given it.
+        given_to(target: Function) -> Collections.Iterable[Function]? =>
+            if _given_to.contains_key(target) then _given_to[target] else null fi
 
         // Every row that takes in what `target` does: those that absorb
         // it directly, and those that call something not walked here that

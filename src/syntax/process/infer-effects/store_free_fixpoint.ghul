@@ -13,12 +13,29 @@ namespace Syntax.Process is
     // reached is store-free. Mutual recursion between clean bodies is
     // never seeded, so it correctly ends up store-free.
     class STORE_FREE_FIXPOINT is
-        init() is si
+        // The functions judged by what they are given to call.
+        _forwarding_invokers: Collections.SET[Function]
+
+        _ignores_captured_calls: bool
+
+        init() is
+            _forwarding_invokers = Collections.SET[Function]()
+        si
+
+        // The same relation with calls to function values taken from the
+        // scope around them left out.
+        ignoring_captured_calls() -> STORE_FREE_FIXPOINT static is
+            let result = STORE_FREE_FIXPOINT()
+
+            result._ignores_captured_calls = true
+
+            return result
+        si
 
         solve(
             facts: Collections.MutableMap[Function, STORE_FREE_FACTS]
         ) -> (unsafe: Collections.SET[Function], construction_unsafe: Collections.SET[Function]) =>
-            solve(facts, EFFECT_DEPENDANTS(facts, EFFECT_SOLVERS(facts).param_invokers))
+            solve(facts, EFFECT_DEPENDANTS(facts, EFFECT_SOLVERS(facts)))
 
         solve(
             facts: Collections.MutableMap[Function, STORE_FREE_FACTS],
@@ -45,6 +62,8 @@ namespace Syntax.Process is
             // depend on its callee's construction bit.
             let construction_unsafe = Collections.SET[Function]()
 
+            _forwarding_invokers = dependants.forwarding_invokers
+
             let judged = Collections.LIST[Function]()
 
             for function in facts.keys do
@@ -62,7 +81,9 @@ namespace Syntax.Process is
 
                 judged.add(function)
 
-                let shadowed = is_openly_dispatchable(function)
+                let shadowed =
+                    is_openly_dispatchable(function) \/
+                    (facts[function].calls_captured_value /\ !_ignores_captured_calls)
 
                 if facts[function].is_disqualified \/ shadowed then
                     unsafe.add(function)
@@ -87,7 +108,7 @@ namespace Syntax.Process is
                 let next = Collections.SET[Function]()
 
                 for target in dirty do
-                    for functions in [dependants.dependants_of(target), dependants.dependants_through_unwalked(target)] do
+                    for functions in [dependants.dependants_of(target), dependants.dependants_through_unwalked(target), dependants.given_to(target)] do
                         if !functions? then
                             continue
                         fi
@@ -179,7 +200,12 @@ namespace Syntax.Process is
             // stores.
             let record = EFFECT_FACTS.record_for(function)
 
-            if record? /\ record.invokes_function_param then
+            // reading a sequence at least moves its iterator on
+            if record? /\ record.reads_sequences then
+                return false
+            fi
+
+            if _forwarding_invokers.contains(function) then
                 if EFFECT_FACTS.is_passed_opaque(function) then
                     return false
                 fi

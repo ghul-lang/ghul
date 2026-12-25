@@ -271,12 +271,114 @@ namespace Syntax.Process is
         // fact alone: the question the walk asks at every call a heap
         // fact is live across, and the ledger re-asks after each solve.
         crossing_discharged(crossing: CROSSING, target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool static is
-            let callee = crossing.callee
+            if EFFECTS.is_lasting(target, path, is_presence) then
+                return true
+            fi
 
-            if !callee? then
+            if !crossing.is_known then
                 return false
             fi
 
+            let callee = crossing.callee
+
+            if callee? /\ !_callee_discharged(crossing, callee, target, path, is_presence) then
+                return false
+            fi
+
+            let seen = Collections.SET[int]()
+
+            if callee? /\ !_parameters_discharged(crossing, callee, target, path, is_presence, seen) then
+                return false
+            fi
+
+            if let given = crossing.given /\ (!callee? \/ EFFECTS.calls_arguments(callee)) then
+                if given.is_unknown then
+                    return false
+                fi
+
+                for function in given.functions do
+                    if !_given_discharged(crossing, function, target, path, is_presence, seen) then
+                        return false
+                    fi
+                od
+
+                for owner in given.parameters_of do
+                    if !_given_to_discharged(crossing, owner, target, path, is_presence, seen) then
+                        return false
+                    fi
+                od
+            fi
+
+            return true
+        si
+
+        // Whether `function`, which the call can call because it was given
+        // it, leaves the fact alone. One that calls a function it is given
+        // itself could be given any.
+        _given_discharged(crossing: CROSSING, function: Function, target: Symbol?, path: ACCESS_PATH?, is_presence: bool, seen: Collections.SET[int]) -> bool static =>
+            // what a compiler-made wrapper calls isn't recorded
+            (!isa Semantic.Symbols.Closure(function) \/ EFFECTS.knows(function)) /\
+            !EFFECTS.calls_arguments(function) /\
+            _callee_discharged(crossing, function, target, path, is_presence) /\
+            _parameters_discharged(crossing, function, target, path, is_presence, seen)
+
+        // The same of every function that `callee` can call by calling a
+        // parameter of an enclosing function.
+        _parameters_discharged(crossing: CROSSING, callee: Function, target: Symbol?, path: ACCESS_PATH?, is_presence: bool, seen: Collections.SET[int]) -> bool static is
+            if let owners = EFFECTS.parameters_called_by(callee) then
+                for owner in owners do
+                    if !_given_to_discharged(crossing, owner, target, path, is_presence, seen) then
+                        return false
+                    fi
+                od
+            fi
+
+            return true
+        si
+
+        // The same of every function that callers give `owner`.
+        _given_to_discharged(crossing: CROSSING, owner: Function, target: Symbol?, path: ACCESS_PATH?, is_presence: bool, seen: Collections.SET[int]) -> bool static is
+            if !seen.add(owner.root_specialized_from.id) then
+                return true
+            fi
+
+            let functions = EFFECTS.functions_given_to(owner)
+
+            if !functions? then
+                return false
+            fi
+
+            for function in functions do
+                if !_given_discharged(crossing, function, target, path, is_presence, seen) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        // Whether every function that reading a sequence can run leaves the
+        // fact alone. What a generator calls that it was given is among them.
+        _sequences_discharged(crossing: CROSSING, target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool static is
+            if let functions = EFFECTS.sequence_functions then
+                for function in functions do
+                    if
+                        (isa Semantic.Symbols.Closure(function) /\ !EFFECTS.knows(function)) \/
+                        !_callee_discharged(crossing, function, target, path, is_presence)
+                    then
+                        return false
+                    fi
+                od
+
+                return true
+            fi
+
+            return false
+        si
+
+        // Whether `callee`'s own effects, leaving out what it does by
+        // calling a function it is given, leave the fact alone.
+        _callee_discharged(crossing: CROSSING, callee: Function, target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool static is
             _trace_this = false
 
             if let want = Driver.COMPILER_ENVIRONMENT.crossing_trace then
@@ -292,6 +394,13 @@ namespace Syntax.Process is
 
             if callee.is_store_free \/ EFFECTS.is_store_free(callee) then
                 return true
+            fi
+
+            if callee.runs_only_arguments then
+                return
+                    !callee.reads_given_sequence \/
+                    !(crossing.given?.gives_sequence ?? false) \/
+                    _sequences_discharged(crossing, target, path, is_presence)
             fi
 
             // A constructor that writes only its own fresh receiver's
@@ -357,6 +466,91 @@ namespace Syntax.Process is
             fi
 
             return false
+        si
+
+        // A local variable that only the function declaring it assigns, so
+        // no call can change it.
+        is_reassignable_local(v: Symbol) -> bool static is
+            if let variable: Semantic.Symbols.Variable = v then
+                return variable.is_mutable_marked /\ !NARROW_ENV.is_heap_fact(v)
+            fi
+
+            return false
+        si
+
+        // Whether the fact holds for as long as the literal that `run`
+        // follows can run.
+        run_discharged(run: LITERAL_RUN, target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool static is
+            let root = if target? then target else path?.root fi
+
+            if root? /\ is_reassignable_local(root) then
+                if run.is_assigned_later(root) then
+                    return false
+                elif target? then
+                    return true
+                fi
+            fi
+
+            if EFFECTS.is_lasting(target, path, is_presence) then
+                return true
+            fi
+
+            let effects = run.effects
+
+            if !effects? then
+                _trace_run(run, "no end; {run.steps.count} steps")
+                return false
+            fi
+
+            for step in run.steps do
+                if _may_keep_function(step.callee) then
+                    _trace_run(run, "kept by {step.callee.qualified_name}: elements {EFFECTS.may_write_elements(step.callee)}")
+                    return false
+                fi
+            od
+
+            for store in effects.stores do
+                if _is_ended_by_store(store.member, target, path) then
+                    return false
+                fi
+            od
+
+            for crossing in effects.crossings do
+                if !crossing_discharged(crossing, target, path, is_presence) then
+                    _trace_run(run, "ended by the call at {crossing.location} to {crossing.callee?.qualified_name}")
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _trace_run(run: LITERAL_RUN, reason: string) static is
+            if let want = Driver.COMPILER_ENVIRONMENT.crossing_trace /\ "{run.location}".contains(want) then
+                IO.Std.error.write_line("literal {run.location} {reason}")
+            fi
+        si
+
+        // Whether `callee` could store a function it is given where
+        // something can call it after it returns.
+        _may_keep_function(callee: Function) -> bool static =>
+            !callee.runs_only_arguments /\
+            !EFFECTS.is_store_free(callee) /\
+            !(callee.is_constructor /\ EFFECTS.constructs_store_free(callee)) /\
+            EFFECTS.may_store_function(callee)
+
+        // Whether a store to `member`, or to something unknown where it's
+        // null, can end the fact.
+        _is_ended_by_store(member: Symbol?, target: Symbol?, path: ACCESS_PATH?) -> bool static is
+            if target? then
+                return if member? then member.root_specialized_from == target.root_specialized_from else isa Semantic.Symbols.Property(target) fi
+            fi
+
+            if path? then
+                return if member? then path.root == member \/ path.contains_member(member) else path.has_getter_hop fi
+            fi
+
+            return true
         si
     si
 si

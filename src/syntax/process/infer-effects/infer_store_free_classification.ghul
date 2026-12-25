@@ -73,12 +73,22 @@ namespace Syntax.Process is
                     return true
                 fi
 
-                if carrier.read_iterator? then
-                    _add_callee(carrier.read_iterator)
+                // what a sequence of unknown type runs is worked out for
+                // the whole program: see SEQUENCE_FUNCTIONS
+                let is_unknown = _is_declared_in_trait(move_next)
+
+                if let read_iterator = carrier.read_iterator /\ !(is_unknown /\ _is_declared_in_trait(read_iterator)) then
+                    _add_callee(read_iterator)
                 fi
 
-                _add_callee(move_next)
-                _add_callee(read_current)
+                if is_unknown /\ _current_record? then
+                    _current_record.reads_sequences = true
+                    _current_record.reads_elements = true
+                    _current_record.writes_elements = true
+                else
+                    _add_callee(move_next)
+                    _add_callee(read_current)
+                fi
 
                 return true
             fi
@@ -95,6 +105,9 @@ namespace Syntax.Process is
 
             return false
         si
+
+        _is_declared_in_trait(function: Function) -> bool static =>
+            if let owner: Semantic.Symbols.Classy = function.root_specialized_from.owner?.unspecialized_symbol then owner.is_trait else false fi
 
         // A fused loop never builds the pipe objects: it iterates the
         // pinned built-in source directly and runs each map/filter
@@ -211,9 +224,29 @@ namespace Syntax.Process is
                     return true
                 fi
 
+                if let owner = FUNCTION_VALUES.parameter_owner_of(call.from) then
+                    _note_parameter_use(owner)
+
+                    if _is_current(owner) then
+                        if let record = _current_record then
+                            record.invokes_function_param = true
+                        fi
+                    elif let facts = _current then
+                        // the enclosing function's callers say what runs
+                        facts.calls_captured_value = true
+                    fi
+
+                    return true
+                fi
+
                 if isa IR.Values.Load.LOCAL_ARGUMENT(call.from) then
-                    if _current_record? then
-                        _current_record.invokes_function_param = true
+                    if let facts = _current then
+                        facts.calls_captured_value = true
+                    fi
+
+                    if let record = _current_record then
+                        record.own_unbounded = true
+                        record.writes_unbounded = true
                     fi
 
                     return true
@@ -248,17 +281,42 @@ namespace Syntax.Process is
                 return
             fi
 
+            if
+                let record = _current_record /\
+                    callee.reads_given_sequence /\
+                    arguments |> any(argument => SEQUENCE_FUNCTIONS.can_be_read(argument.type))
+            then
+                record.reads_sequences = true
+            fi
+
+            // The library only stores this way to an object it is making.
+            if
+                let current = _current_function /\
+                    Semantic.Symbols.STORE_FREE_IMPORTS.can_store_to_any_member(callee) /\
+                    !IoC.CONTAINER.instance.build_flags.unit_of(current.location).is_library
+            then
+                _note_unseen_stores(current.location)
+            fi
+
             let from_file = if let current = _current_function then current.location.file_name else "" fi
+            let callee_root = cast Function?(callee.root_specialized_from)
 
             for argument in arguments do
                 let fn = function_value_of(argument)
 
                 if fn? then
                     EFFECT_FACTS.note_passed_function(callee, fn, from_file)
+
+                    if let record = _current_record, target = callee_root, value = cast Function?(fn.root_specialized_from) then
+                        record.passes.add((callee = target, value = value))
+                    fi
+
                     continue
                 fi
 
-                if isa IR.Values.Load.LOCAL_ARGUMENT(argument) then
+                let parameter_owner = FUNCTION_VALUES.parameter_owner_of(argument)
+
+                if parameter_owner? /\ _is_current(parameter_owner) then
                     let argument_type = argument.type
 
                     if argument_type? /\ argument_type.is_function /\ !argument_type.is_pure_function then
@@ -277,10 +335,39 @@ namespace Syntax.Process is
                 let argument_type = argument.type
 
                 if argument_type? /\ argument_type.is_function /\ !argument_type.is_pure_function then
+                    if parameter_owner? then
+                        // the enclosing function's callers say what it is
+                        _note_parameter_use(parameter_owner)
+
+                        if let facts = _current then
+                            facts.calls_captured_value = true
+                        fi
+
+                        if let record = _current_record, target = callee_root then
+                            record.forwards_params_of.add((owner = parameter_owner, callee = target))
+                        fi
+
+                        continue
+                    fi
+
                     EFFECT_FACTS.note_passed_opaque(callee, from_file)
+
+                    if let record = _current_record, target = callee_root then
+                        record.passes_opaque_to.add(target)
+                    fi
+
                     NARROWING_STUDY.note_opaque_shape("{argument.get_type().name} -> {callee.name}")
                 fi
             od
+        si
+
+        _is_current(function: Function) -> bool =>
+            _current_function? /\ _current_function.root_specialized_from == function
+
+        _note_parameter_use(owner: Function) is
+            if let record = _current_record then
+                record.uses_params_of.add(owner)
+            fi
         si
 
         // `_disqualify` with the reason recorded for the study, so the

@@ -95,9 +95,31 @@ namespace Syntax.Process is
         visit(function: Expressions.FUNCTION) is si
 
         _study_walk_lambda(function: Expressions.FUNCTION) is
-            let symbol = function_value_of(function.value)
+            _walk_as(function_value_of(function.value), function, function.body, function.location, "lambda")
+        si
 
+        // The clauses and element of a lazy comprehension run when something
+        // reads it, so they are walked as the generator literal it owns.
+        pre(comprehension: Expressions.COMPREHENSION) -> bool is
+            let is_deferred = _resolved_mode /\ comprehension.is_lazy
+
+            if is_deferred then
+                _walk_as(
+                    if let generator: Semantic.Symbols.Closure = comprehension.scope then generator else null fi,
+                    comprehension,
+                    comprehension.first,
+                    comprehension.location,
+                    "comprehension")
+            fi
+
+            return super.pre(comprehension) \/ is_deferred
+        si
+
+        // Walk `body` with what it does recorded against `symbol`, the
+        // function that runs it, and not against the enclosing one.
+        _walk_as(symbol: Function?, owner: ScopeCarrier, body: Trees.Node, location: Source.LOCATION, role: string) is
             if !symbol? then
+                _note_unseen_stores(location)
                 return
             fi
 
@@ -117,12 +139,12 @@ namespace Syntax.Process is
             _current = facts
             _current_function = root
 
-            EFFECT_FACTS.note_function(root, root.name, "", "{function.location}", "lambda")
+            EFFECT_FACTS.note_function(root, root.name, "", "{location}", role)
             _current_record = EFFECT_FACTS.record_for(root)
 
-            enter_scope(function)
-            function.body.walk(self)
-            leave_scope(function)
+            enter_scope(owner)
+            body.walk(self)
+            leave_scope(owner)
 
             _current = saved_facts
             _current_function = saved_function
@@ -209,13 +231,22 @@ namespace Syntax.Process is
 
             _study_rhs_nulling = !rhs_type? \/ rhs_type.is_optional
 
+            // The parts of a destructured value aren't looked at one by
+            // one, and a type argument can be an optional type.
+            _rhs_maybe_nulling =
+                _study_rhs_nulling \/
+                rhs_type!.is_type_variable \/
+                isa Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION(assign.left)
+
             _classify_assignment_target(assign.left)
 
             _study_rhs_nulling = false
+            _rhs_maybe_nulling = false
         si
 
 
         _study_rhs_nulling: bool
+        _rhs_maybe_nulling: bool
 
         // Flag the current function as assigning a possibly-absent
         // value to member-or-wider storage. A constructor's writes to

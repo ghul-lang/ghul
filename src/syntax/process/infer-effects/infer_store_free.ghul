@@ -30,6 +30,11 @@ namespace Syntax.Process is
         // that object is known to be fresh.
         is_construction_disqualified: bool public
 
+        // The body calls a function value it takes from the scope around
+        // it, which can do anything. Kept apart from the bits above because
+        // the check of what reaches a pure function-typed slot lets it by.
+        calls_captured_value: bool public
+
         // Statically-bounded callees. The function is store-free
         // only if every one of them proves store-free too.
         callees: Collections.MutableList[Function]
@@ -71,6 +76,7 @@ namespace Syntax.Process is
 
             result.is_disqualified = is_disqualified
             result.is_construction_disqualified = is_construction_disqualified
+            result.calls_captured_value = calls_captured_value
 
             for callee in callees do
                 if !Semantic.LIBRARY_VIEW.is_visible(callee) then
@@ -129,6 +135,9 @@ namespace Syntax.Process is
     // classifies conservatively.
     class INFER_STORE_FREE: DefaultVisitor is
         _facts: Collections.MutableMap[Function, STORE_FREE_FACTS]
+        // The files whose last walk left some body out.
+        _unfinished_files: Collections.SET[string]
+
         _current: STORE_FREE_FACTS?
         _current_function: Function?
 
@@ -164,6 +173,7 @@ namespace Syntax.Process is
 
         start_run() is
             _facts = Collections.MAP[Function, STORE_FREE_FACTS]()
+            _unfinished_files = Collections.SET[string]()
             _solved_over_facts = false
             _last_solution = null
             _last_library_solution = null
@@ -201,6 +211,7 @@ namespace Syntax.Process is
                 _facts.remove(function)
             od
 
+            _unfinished_files.remove(file_name)
             EFFECT_FACTS.drop_file(file_name)
             function_values.drop_file(file_name)
 
@@ -221,6 +232,8 @@ namespace Syntax.Process is
         apply(root: Trees.Node) is
             let mark = mark_scope_stack()
 
+            _walked_file = root.location.file_name
+
             MONOTONE_MEMOISER.clear_file(root.location.file_name)
 
             _last_walk_failed = false
@@ -232,11 +245,30 @@ namespace Syntax.Process is
                 release_scope_stack(mark)
 
                 _last_walk_failed = true
+                _unfinished_files.add(root.location.file_name)
             yrt
 
             _current = null
             _current_function = null
             _current_record = null
+        si
+
+        // The file `apply` last started on. A synthesised function's own
+        // location isn't in it.
+        _walked_file: string?
+
+        // Something at `location` can store what no function's record says,
+        // so nothing can be concluded from the stores that are recorded.
+        _note_unseen_stores(location: Source.LOCATION) is
+            if !_resolved_mode \/ !EFFECT_FACTS.collecting then
+                return
+            fi
+
+            _unfinished_files.add(_walked_file ?? location.file_name)
+
+            if Driver.COMPILER_ENVIRONMENT.effects_timing then
+                IO.Std.error.write_line("effects: stores at {location} belong to no function")
+            fi
         si
 
         // Whether the most recent apply abandoned its walk on an
@@ -324,6 +356,33 @@ namespace Syntax.Process is
             _solve(complete, changed)
         si
 
+        // What the functions walked store between them.
+        _member_stores() -> MEMBER_STORES =>
+            MEMBER_STORES.of(_facts.keys, _is_open, _unfinished_files.count == 0)
+
+        // Whether code outside what is solved can call into it.
+        _is_open: bool is
+            let flags = IoC.CONTAINER.instance.build_flags
+
+            return
+                Semantic.LIBRARY_VIEW.is_active \/
+                flags.want_library \/
+                flags.want_object \/
+                flags.want_session \/
+                flags.want_cells \/
+                flags.want_cell_link
+        si
+
+        // What a call that is given functions can run, for judging one call
+        // at a time.
+        _argument_calls(solvers: EFFECT_SOLVERS) -> ARGUMENT_CALLS =>
+            ARGUMENT_CALLS.of(
+                solvers.param_invokers,
+                solvers.markers,
+                solvers.parameter_sources,
+                solvers.sequence_functions,
+                _is_open \/ _unfinished_files.count > 0)
+
         _in_libraries(functions: Collections.SET[Function]) -> Collections.SET[Function] is
             let result = Collections.SET[Function]()
 
@@ -334,6 +393,32 @@ namespace Syntax.Process is
             od
 
             return result
+        si
+
+        _store_free_but_for_captured_calls: Collections.SET[Function]?
+
+        // Whether calls to function values taken from the scope around them
+        // are all that keeps `function` from being store-free. Solved when
+        // first asked for, since few programs ask.
+        is_store_free_but_for_captured_calls(function: Function) -> bool is
+            let root = cast Function(function.root_specialized_from)
+
+            if let known = _store_free_but_for_captured_calls then
+                return known.contains(root)
+            fi
+
+            let unsafe = STORE_FREE_FIXPOINT.ignoring_captured_calls().solve(_facts).unsafe
+            let result = Collections.SET[Function]()
+
+            for candidate in _facts.keys do
+                if !unsafe.contains(candidate) then
+                    result.add(candidate)
+                fi
+            od
+
+            _store_free_but_for_captured_calls = result
+
+            return result.contains(root)
         si
 
         // The facts of the libraries' own functions, without the program's
@@ -362,8 +447,10 @@ namespace Syntax.Process is
                 return
             fi
 
+            _store_free_but_for_captured_calls = null
+
             try
-                let study = EFFECT_SOLVERS(_facts)
+                let study = EFFECT_SOLVERS(_facts, _is_open)
 
                 let sw = Time.Stopwatch.start_new()
 
@@ -390,6 +477,8 @@ namespace Syntax.Process is
                     store_free,
                     solved.constructs_store_free,
                     reads.sets, reads.unbounded, reads.reads_elements, reads.writes_elements,
+                    _member_stores(),
+                    _argument_calls(study),
                     complete)
 
                 let t_i = sw.elapsed_milliseconds
@@ -404,7 +493,8 @@ namespace Syntax.Process is
                     writes.sets, writes.unbounded,
                     nulls.sets, nulls.unbounded,
                     store_free, solved.constructs_store_free,
-                    reads.sets, reads.unbounded, reads.reads_elements, reads.writes_elements)
+                    reads.sets, reads.unbounded, reads.reads_elements, reads.writes_elements,
+                    study.sequence_functions)
 
                 _last_solution = if complete then solution else null fi
 
@@ -453,7 +543,7 @@ namespace Syntax.Process is
         // Measurement only: solve everything again from scratch and
         // report every row the seeded solve got differently.
         _verify_seeded_solve(seeded: EFFECT_SOLUTION) is
-            let fresh = EFFECT_SOLVERS(_facts)
+            let fresh = EFFECT_SOLVERS(_facts, _is_open)
             let writes = fresh.write_sets(false, false)
             let nulls = fresh.may_null_sets(false, false)
             let solved = fresh.solve()

@@ -1,0 +1,283 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+    use Symbol = Semantic.Symbols.Symbol
+
+    // What the whole program stores, whichever function does it: the
+    // members and shared local variables something assigns, and those
+    // something assigns a value that may be absent. A member nothing sets
+    // to null keeps its value once it has one, so its presence outlives
+    // any call and holds in a function that runs later, whoever runs it.
+    //
+    // A constructor's stores count like any other's, because a
+    // constructor can be run again on an object that already exists.
+    class MEMBER_STORES is
+        _nulled: Collections.SET[int]
+        _assigned: Collections.SET[int]
+
+        _assigned_members: Collections.LIST[Symbol]
+        _function_holders: Collections.LIST[Symbol]?
+
+        // The members and shared local variables assigned anywhere whose
+        // type lets them hold a function.
+        function_holders: Collections.LIST[Symbol] is
+            if let known = _function_holders then
+                return known
+            fi
+
+            let result = Collections.LIST[Symbol]()
+            let held = HELD_FUNCTIONS(IoC.CONTAINER.instance.innate_symbol_lookup)
+
+            for member in _assigned_members do
+                let type = member.type
+
+                if held.can_hold(type) \/ (type? /\ type.is_type_variable) then
+                    result.add(member)
+                fi
+            od
+
+            _function_holders = result
+
+            return result
+        si
+
+        // A possibly absent value was stored somewhere the walk couldn't
+        // resolve, so any member can be the one.
+        _any_nulled: bool
+
+        // The same for a value of any kind.
+        _any_assigned: bool
+
+        // Code outside this compilation can assign what is public here.
+        _is_open: bool
+
+        init(is_open: bool) is
+            _nulled = Collections.SET[int]()
+            _assigned = Collections.SET[int]()
+            _assigned_members = Collections.LIST[Symbol]()
+            _is_open = is_open
+        si
+
+        // What is known where nothing has been solved: anything can be
+        // stored anywhere.
+        unknown() -> MEMBER_STORES static is
+            let result = MEMBER_STORES(true)
+
+            result.add_unresolved(true)
+
+            return result
+        si
+
+        // The stores of every function in `functions`.
+        //
+        // - functions: the functions the program runs
+        // - is_open: whether code outside them can store to a public member
+        // - is_whole: whether every body was walked to its end
+        of(functions: Collections.Iterable[Function], is_open: bool, is_whole: bool) -> MEMBER_STORES static is
+            let result = MEMBER_STORES(is_open)
+
+            if !is_whole then
+                result.add_unresolved(true)
+            fi
+
+            for function in functions do
+                if let record = EFFECT_FACTS.record_for(function) then
+                    result._add_record(record)
+                else
+                    result.add_unresolved(true)
+                fi
+            od
+
+            return result
+        si
+
+        _add_record(record: FUNCTION_EFFECT_FACTS) is
+            // The accessor of an auto-property stores what the assignment
+            // to the property was given, and that assignment is recorded.
+            if record.for_auto_property then
+                return
+            fi
+
+            for member in record.writes do
+                _note_assigned(member)
+            od
+
+            for member in record.local_writes do
+                _note_assigned(member)
+            od
+
+            for member in record.nulling_writes do
+                _nulled.add(member.id)
+            od
+
+            for member in record.maybe_nulling_writes do
+                _nulled.add(member.id)
+            od
+
+            if record.stores_unresolved then
+                add_unresolved(record.nulling_unbounded)
+            fi
+        si
+
+        // Record a store to `member`, of a possibly absent value where
+        // `is_nulling`.
+        add(member: Symbol, is_nulling: bool) is
+            _note_assigned(member.root_specialized_from)
+
+            if is_nulling then
+                _nulled.add(member.root_specialized_from.id)
+            fi
+        si
+
+        _note_assigned(member: Symbol) is
+            if _assigned.add(member.id) then
+                _assigned_members.add(member)
+            fi
+        si
+
+        // Record a store to something unknown.
+        add_unresolved(is_nulling: bool) is
+            _any_assigned = true
+            _any_nulled = _any_nulled \/ is_nulling
+        si
+
+        // Whether nothing sets `member` to null, once it has a value.
+        is_never_nulled(member: Symbol) -> bool =>
+            !_any_nulled /\ _all_storage_of(member, storage => !_nulled.contains(storage.id))
+
+        // Whether nothing assigns `member` at all.
+        is_never_assigned(member: Symbol) -> bool =>
+            !_any_assigned /\ _all_storage_of(member, storage => !_assigned.contains(storage.id))
+
+        // Whether a fact about the value `target` or `path` names holds for
+        // as long as the program runs: nothing can end it.
+        //
+        // - target: the member or variable the fact is about, or null
+        // - path: the path it is about, where `target` is null
+        // - is_presence: whether the fact is that there is a value, rather
+        //   than what type it has
+        is_lasting(target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool is
+            if target? then
+                return if is_presence then is_never_nulled(target) else is_never_assigned(target) fi
+            fi
+
+            if !path? then
+                return false
+            fi
+
+            if !_is_fixed_root(path.root) then
+                return false
+            fi
+
+            let members = path.members
+
+            for i in 0..members.count do
+                let is_last = i == members.count - 1
+
+                if is_last /\ is_presence then
+                    return is_never_nulled(members[i])
+                elif !is_never_assigned(members[i]) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        // A local variable only its own function assigns is dealt with
+        // where it is assigned, as an immutable one has no assignment.
+        _is_fixed_root(root: Symbol) -> bool =>
+            if
+                (isa Semantic.Symbols.LOCAL_VARIABLE(root) \/ isa Semantic.Symbols.LOCAL_ARGUMENT(root)) /\
+                !NARROW_ENV.is_closure_assigned(root)
+            then
+                true
+            else
+                is_never_assigned(root)
+            fi
+
+        // Whether `condition` holds of everything a read of `member` can
+        // read: the member, and for a property every one that overrides
+        // it or that it overrides, since a store through any of them can
+        // reach the same object. False where that isn't all known, or
+        // isn't storage.
+        _all_storage_of(member: Symbol, condition: (Symbol) -> bool) -> bool is
+            let root = member.root_specialized_from
+
+            if let property: Semantic.Symbols.Property = root then
+                let seen = Collections.SET[Symbol]()
+
+                return _all_properties(property, seen, condition)
+            fi
+
+            return _is_known_storage(root) /\ condition(root)
+        si
+
+        _all_properties(property: Semantic.Symbols.Property, seen: Collections.SET[Symbol], condition: (Symbol) -> bool) -> bool is
+            if seen.contains(property) then
+                return true
+            fi
+
+            seen.add(property)
+
+            if !property.is_auto \/ !_is_known_storage(property) \/ !condition(property) then
+                return false
+            fi
+
+            if let getter = property.read_function /\ STORE_FREE_FIXPOINT().is_openly_dispatchable(getter) then
+                return false
+            fi
+
+            for related in [property.overriders, property.overridees] do
+                if !related? then
+                    continue
+                fi
+
+                for symbol in related do
+                    if let other: Semantic.Symbols.Property = symbol.root_specialized_from then
+                        if !_all_properties(other, seen, condition) then
+                            return false
+                        fi
+                    else
+                        return false
+                    fi
+                od
+            od
+
+            return true
+        si
+
+        // Whether every store to `symbol` is one the walk records. A struct
+        // is replaced whole by a store to the variable that holds it, which
+        // names none of its members, and a variant can be a struct.
+        _is_known_storage(symbol: Symbol) -> bool is
+            if symbol.location.is_reflected \/ symbol.location.is_internal then
+                return false
+            fi
+
+            if isa Semantic.Symbols.LOCAL_VARIABLE(symbol) \/ isa Semantic.Symbols.LOCAL_ARGUMENT(symbol) then
+                return true
+            fi
+
+            let owner = symbol.owner
+
+            if let classy: Semantic.Symbols.Classy = owner then
+                if !isa Semantic.Symbols.CLASS(classy) /\ !isa Semantic.Symbols.TRAIT(classy) then
+                    return false
+                fi
+
+                return !_is_open \/ (!classy.is_open /\ !classy.open_to_a_later_cell /\ !_is_assignable_elsewhere(symbol))
+            fi
+
+            return !_is_open
+        si
+
+        _is_assignable_elsewhere(symbol: Symbol) -> bool =>
+            if let property: Semantic.Symbols.Property = symbol then
+                property.is_assignable /\ !property.is_private
+            elif let `field: Semantic.Symbols.Field = symbol then
+                `field.is_publicly_assignable
+            else
+                true
+            fi
+    si
+si

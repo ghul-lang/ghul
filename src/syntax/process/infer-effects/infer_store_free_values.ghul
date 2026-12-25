@@ -41,6 +41,57 @@ namespace Syntax.Process is
             if !_is_local_target(reference.left) then
                 _disqualify()
             fi
+
+            _note_stored_by_reference(reference.left)
+        si
+
+        // Whatever is given a reference can store anything through it.
+        _note_stored_by_reference(target: Trees.Expressions.Expression?) is
+            let record = _current_record
+
+            if !record? \/ !target? then
+                return
+            fi
+
+            if let symbol = _storage_named_by(target) then
+                record.local_writes.add(symbol.root_specialized_from)
+                record.maybe_nulling_writes.add(symbol.root_specialized_from)
+            elif !_is_element(target) then
+                record.stores_unresolved = true
+                record.nulling_unbounded = true
+            fi
+        si
+
+        _is_element(target: Trees.Expressions.Expression) -> bool is
+            if isa Trees.Expressions.INDEX(target) then
+                return true
+            fi
+
+            if let ambiguous: Trees.Expressions.AMBIGUOUS_EXPRESSION = target then
+                return ambiguous.result == Trees.Expressions.AmbiguousExpressionResult.INDEX
+            fi
+
+            return false
+        si
+
+        // The variable or member `target` names, or null where that can't
+        // be told.
+        _storage_named_by(target: Trees.Expressions.Expression) -> Symbol? is
+            if let identifier: Trees.Expressions.IDENTIFIER = target then
+                return try_find(identifier.identifier)
+            fi
+
+            if let member: Trees.Expressions.MEMBER = target then
+                if isa Trees.Expressions.SELF(member.left) then
+                    if let context = current_instance_context then
+                        return context.find_member(member.identifier.name)
+                    fi
+                fi
+
+                return _typer.try_type(member.left)?.find_member(member.identifier.name)
+            fi
+
+            return null
         si
 
         // Record, for the study, which member symbol a store targets.
@@ -49,11 +100,17 @@ namespace Syntax.Process is
         // that symbol, anything else marks the writes unboundable.
         _study_note_store(target: Trees.Expressions.Expression?) is
             if !_current_record? then
+                if target? then
+                    _note_unseen_stores(target.location)
+                fi
+
                 return
             fi
 
             if !target? then
                 _current_record.writes_unbounded = true
+                _current_record.stores_unresolved = true
+                _current_record.nulling_unbounded = true
                 return
             fi
 
@@ -75,6 +132,8 @@ namespace Syntax.Process is
                         _study_note_nulling_member(symbol, false)
                         _study_add_write(symbol)
                     fi
+
+                    _note_local_write(symbol)
 
                     return
                 fi
@@ -146,6 +205,13 @@ namespace Syntax.Process is
                 return
             fi
 
+            // A store through a reference: whatever it refers to is
+            // recorded where the reference was taken.
+            if isa Trees.Expressions.UNWRAP(target) then
+                _current_record.writes_unbounded = true
+                return
+            fi
+
             // a target shape the walk does not model
             _study_note_nulling(false)
             _study_note_nulling_member(null, false)
@@ -161,6 +227,7 @@ namespace Syntax.Process is
             fi
 
             _current_record.writes_unbounded = true
+            _current_record.stores_unresolved = true
 
             if _current_record.unbounded_reason =~ "" then
                 _current_record.unbounded_reason = reason
@@ -174,10 +241,25 @@ namespace Syntax.Process is
 
             if !symbol? then
                 _current_record.writes_unbounded = true
+                _current_record.stores_unresolved = true
                 return
             fi
 
             _current_record.writes.add(symbol.root_specialized_from)
+            _note_maybe_nulling(symbol)
+        si
+
+        _note_local_write(symbol: Symbol) is
+            if let record = _current_record then
+                record.local_writes.add(symbol)
+                _note_maybe_nulling(symbol)
+            fi
+        si
+
+        _note_maybe_nulling(symbol: Symbol) is
+            if _current_record? /\ _rhs_maybe_nulling then
+                _current_record.maybe_nulling_writes.add(symbol.root_specialized_from)
+            fi
         si
 
         // ==== calls ====

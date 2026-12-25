@@ -1,0 +1,164 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+
+    // The functions that reading a sequence of unknown type can run. The
+    // library's own functions over sequences run nothing else that can
+    // change what a program declares.
+    class SEQUENCE_FUNCTIONS is
+        // The unspecialized Iterator and Iterable, and which classes are
+        // known to implement either.
+        _traits: Collections.LIST[Semantic.Symbols.Symbol]
+        _is_sequence: Collections.MAP[Semantic.Symbols.Symbol, bool]
+        _held: HELD_FUNCTIONS
+        _runtime: Collections.LIST[Source.SOURCE_LIBRARY]
+        _is_in_runtime: Collections.MAP[string, bool]
+
+        init() is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+            _traits = Collections.LIST[Semantic.Symbols.Symbol]()
+            _is_sequence = Collections.MAP[Semantic.Symbols.Symbol, bool]()
+
+            for type in [lookup.get_unspecialized_iterator_type(), lookup.find_unspecialized_iterable_type()] do
+                if let symbol = type?.symbol then
+                    _traits.add(symbol.unspecialized_symbol)
+                fi
+            od
+
+            _held = HELD_FUNCTIONS(lookup)
+            _runtime = Collections.LIST[Source.SOURCE_LIBRARY]()
+            _is_in_runtime = Collections.MAP[string, bool]()
+
+            for type in [lookup.get_unspecialized_pipe_type(), lookup.find_unspecialized_iterable_type()] do
+                if let symbol = type?.symbol then
+                    if let library = IoC.CONTAINER.instance.build_flags.unit_of(symbol.location).library then
+                        _runtime.add(library)
+                    fi
+                fi
+            od
+        si
+
+        // Whether a value of `type` can be a sequence that runs one of these
+        // functions when it is read. An array or a string can't.
+        can_be_read(type: Semantic.Types.Type?) -> bool static is
+            if !type? \/ type.is_error \/ type.is_inferred then
+                return true
+            fi
+
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+            return !(
+                type.is_value_type \/
+                type.is_function \/
+                (isa Semantic.Types.ARRAY(type) /\ !type.is_optional) \/
+                type.matches(lookup.get_string_type())
+            )
+        si
+
+        // Those among `functions`: the members of iterators, generators,
+        // lazy comprehensions, and the functions given to something that can
+        // keep one, as a pipe does. Null where one of those can't be named.
+        find_in(functions: Collections.Iterable[Function]) -> Collections.LIST[Function]? is
+            let result = Collections.SET[Function]()
+
+            for function in functions do
+                let record = EFFECT_FACTS.record_for(function)
+
+                if
+                    _is_sequence_member(function) \/
+                    Semantic.Symbols.state_machine_for(function)?
+                then
+                    if !_is_runtime(function) then
+                        result.add(function)
+                    fi
+                fi
+
+                if !record? \/ (record.passes.count == 0 /\ record.passes_opaque_to.count == 0) \/ _is_runtime(function) then
+                    continue
+                fi
+
+                for callee in record.passes_opaque_to do
+                    if _can_keep(callee) then
+                        return null
+                    fi
+                od
+
+                for pass in record.passes do
+                    if _can_keep(pass.callee) then
+                        result.add(pass.value)
+                    fi
+                od
+            od
+
+            return Collections.LIST[Function](result)
+        si
+
+        // Whether `function` is one that reading a sequence calls on a class
+        // that is one: an override, or a member of a trait that has no
+        // edge to it.
+        _is_sequence_member(function: Function) -> bool is
+            if
+                !function.has_overridees /\
+                !(function.name =~ "move_next" \/ function.name =~ "dispose")
+            then
+                return false
+            fi
+
+            if let owner: Semantic.Symbols.Classy = function.owner then
+                return !owner.is_trait /\ _implements_sequence(owner)
+            fi
+
+            return false
+        si
+
+        _implements_sequence(owner: Semantic.Symbols.Classy) -> bool is
+            let symbol = owner.unspecialized_symbol
+            let known: bool mut
+
+            if _is_sequence.try_get_value(symbol, known ref) then
+                return known
+            fi
+
+            let result mut = _traits.contains(symbol)
+
+            _is_sequence[symbol] = result
+
+            for ancestor in owner.ancestors do
+                if let classy: Semantic.Symbols.Classy = ancestor.symbol?.unspecialized_symbol then
+                    result = _implements_sequence(classy) \/ result
+                fi
+            od
+
+            _is_sequence[symbol] = result
+
+            return result
+        si
+
+        // Whether `callee` could keep a function it is given, or return
+        // something that does.
+        _can_keep(callee: Function) -> bool =>
+            !callee.runs_only_arguments /\
+            !(callee.is_declared_pure /\ !callee.is_constructor /\ !_held.can_hold(callee.unspecialized_return_type ?? callee.return_type))
+
+        _is_runtime(function: Function) -> bool is
+            let location = function.location
+
+            if location.is_internal \/ location.is_reflected then
+                return true
+            fi
+
+            let known: bool mut
+
+            if _is_in_runtime.try_get_value(location.file_name, known ref) then
+                return known
+            fi
+
+            let library = IoC.CONTAINER.instance.build_flags.unit_of(location).library
+            let result = library? /\ _runtime.contains(library)
+
+            _is_in_runtime[location.file_name] = result
+
+            return result
+        si
+    si
+si

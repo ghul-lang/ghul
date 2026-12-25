@@ -1,0 +1,149 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+
+    // What calls run by calling the functions they are given. A function's
+    // solved effects don't include those, so a call is judged by its
+    // callee's effects and by those of each function the call gives it.
+    //
+    // Where the call gives a parameter of the function it is written in,
+    // the functions are those that function's own callers give it. They are
+    // known only if every caller is: none is outside what was solved, and
+    // the function is never itself used as a value, which could be called
+    // from anywhere.
+    class ARGUMENT_CALLS(_is_open: bool) is
+        // Functions that can call one they are given.
+        _invokers: Collections.SET[int]
+
+        // For each function whose calls can reach a parameter of another
+        // function, those functions.
+        _parameters: Collections.MAP[int, Collections.LIST[Function]]
+
+        // The functions given to each function whose callers are known.
+        _given: Collections.MAP[int, Collections.LIST[Function]]
+
+        // For each function that is passed a parameter of another, the
+        // functions whose parameters those are.
+        _parameter_sources: Collections.Map[Function, Collections.SET[Function]]
+
+        // The functions that reading a sequence can run, or null where they
+        // aren't all known.
+        sequence_functions: Collections.LIST[Function]?
+
+        init(..) is
+            _invokers = Collections.SET[int]()
+            _parameters = Collections.MAP[int, Collections.LIST[Function]]()
+            _given = Collections.MAP[int, Collections.LIST[Function]]()
+            _parameter_sources = Collections.MAP[Function, Collections.SET[Function]]()
+        si
+
+        // Before anything is solved.
+        unknown() -> ARGUMENT_CALLS static => ARGUMENT_CALLS(true)
+
+        of(
+            invokers: Collections.SET[Function],
+            markers: Collections.Map[Function, Collections.SET[Function]],
+            parameter_sources: Collections.Map[Function, Collections.SET[Function]],
+            sequence_functions: Collections.LIST[Function]?,
+            is_open: bool
+        ) -> ARGUMENT_CALLS static is
+            let result = ARGUMENT_CALLS(is_open)
+
+            result.sequence_functions = sequence_functions
+            result._parameter_sources = parameter_sources
+
+            for function in invokers do
+                result._invokers.add(function.id)
+            od
+
+            for entry in markers do
+                let owners = Collections.LIST[Function]()
+
+                for owner in entry.value do
+                    if owner != entry.key then
+                        owners.add(owner)
+                        result._note_given(owner)
+                    fi
+                od
+
+                if owners.count > 0 then
+                    result._parameters[entry.key.id] = owners
+                fi
+            od
+
+            for function in invokers do
+                result._note_given(function)
+            od
+
+            return result
+        si
+
+        // A function that is passed on another's parameter is given what
+        // that other's callers give it, so those are followed back.
+        _note_given(owner: Function) is
+            if _is_open \/ _given.contains_key(owner.id) then
+                return
+            fi
+
+            let functions = Collections.SET[Function]()
+            let seen = Collections.SET[Function]()
+            let pending = Collections.LIST[Function]()
+
+            seen.add(owner)
+            pending.add(owner)
+
+            let i mut = 0
+
+            while i < pending.count do
+                let current = pending[i]
+                i = i + 1
+
+                if !_are_callers_known(current) then
+                    return
+                fi
+
+                if let given = EFFECT_FACTS.passed_functions_for(current) then
+                    functions.union_with(given)
+                fi
+
+                if _parameter_sources.contains_key(current) then
+                    for source in _parameter_sources[current] do
+                        if seen.add(source) then
+                            pending.add(source)
+                        fi
+                    od
+                fi
+            od
+
+            _given[owner.id] = Collections.LIST[Function](functions)
+        si
+
+        _are_callers_known(function: Function) -> bool static =>
+            !function.has_overridees /\
+            !isa Semantic.Symbols.Closure(function) /\
+            !Semantic.FUNCTION_USES.is_used_as_value(function) /\
+            !EFFECT_FACTS.is_passed_opaque(function)
+
+        // Whether `root` can call a function it is given.
+        calls_arguments(root: Function) -> bool is
+            if _invokers.contains(root.id) then
+                return true
+            fi
+
+            if let overriders = root.reached_overriders then
+                for symbol in overriders do
+                    if let overrider: Function = symbol /\ _invokers.contains(overrider.id) then
+                        return true
+                    fi
+                od
+            fi
+
+            return false
+        si
+
+        parameters_called_by(root: Function) -> Collections.Iterable[Function]? =>
+            if _parameters.contains_key(root.id) then _parameters[root.id] else null fi
+
+        functions_given_to(owner: Function) -> Collections.Iterable[Function]? =>
+            if _given.contains_key(owner.id) then _given[owner.id] else null fi
+    si
+si
