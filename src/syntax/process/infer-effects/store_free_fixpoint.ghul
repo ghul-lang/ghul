@@ -1,4 +1,6 @@
 namespace Syntax.Process is
+    use Ghul.Pipes
+
     use Function = Semantic.Symbols.Function
     use Semantic.Symbols.STORE_FREE_IMPORTS
 
@@ -16,10 +18,15 @@ namespace Syntax.Process is
         // The functions judged by what they are given to call.
         _forwarding_invokers: Collections.SET[Function]
 
+        // The functions that call a parameter of theirs, or pass it to one
+        // that does.
+        _param_invokers: Collections.SET[Function]
+
         _ignores_captured_calls: bool
 
         init() is
             _forwarding_invokers = Collections.SET[Function]()
+            _param_invokers = Collections.SET[Function]()
         si
 
         // The same relation with calls to function values taken from the
@@ -63,6 +70,7 @@ namespace Syntax.Process is
             let construction_unsafe = Collections.SET[Function]()
 
             _forwarding_invokers = dependants.forwarding_invokers
+            _param_invokers = dependants.param_invokers
 
             let judged = Collections.LIST[Function]()
 
@@ -176,7 +184,8 @@ namespace Syntax.Process is
                     if for_construction /\ chained.contains(callee) then
                         _construction_target_is_safe(callee, facts, unsafe, construction_unsafe)
                     else
-                        _target_is_safe(callee, facts, unsafe)
+                        _target_is_safe(callee, facts, unsafe) \/
+                        _only_runs_safe_functions(function, callee, facts, unsafe)
                     fi
 
                 if !safe then
@@ -248,6 +257,37 @@ namespace Syntax.Process is
             fi
 
             return true
+        si
+
+        // Whether `callee` is an import that does nothing but call what it
+        // is given, and every function `function` gives it is safe. One of
+        // those that itself calls a function it is given isn't, as nothing
+        // here says what the import gives it.
+        _only_runs_safe_functions(
+            function: Function,
+            callee: Function,
+            facts: Collections.MutableMap[Function, STORE_FREE_FACTS],
+            unsafe: Collections.SET[Function]
+        ) -> bool is
+            if !callee.runs_only_arguments \/ facts.contains_key(callee) \/ callee.reached_overriders? then
+                return false
+            fi
+
+            let record = EFFECT_FACTS.record_for(function)
+
+            if
+                !record? \/
+                record.passes_opaque_to.contains(callee) \/
+                record.forwards_param_to.contains(callee) \/
+                record.forwards_params_of |> any(forward => forward.callee == callee)
+            then
+                return false
+            fi
+
+            return
+                record.passes |>
+                    filter(pass => pass.callee == callee) |>
+                    all(pass => !_param_invokers.contains(pass.value) /\ _target_is_safe(pass.value, facts, unsafe))
         si
 
         // A target reached on a fresh receiver is safe when it writes
