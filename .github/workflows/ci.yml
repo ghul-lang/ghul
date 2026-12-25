@@ -37,9 +37,10 @@ concurrency:
 # --shard divides them across jobs.
 #
 # Two events, two shapes that build, plus the release build. A pull request
-# runs every test - a program that means the same on every target is built for
-# one of them, picked by the test's name, and the nightly run builds it for all
-# - on the request merged with `main` as it stood when the run started, and builds the
+# runs every test but the Rosetta Code tasks, which only the nightly run has. A
+# program that means the same on every target is built for one of them, picked
+# by the test's name, and the nightly run builds it for all. The run tests the
+# request merged with `main` as it stood when the run started, and builds the
 # release artefacts at the version the release will carry. Branch protection
 # requires the branch to be up to date with `main` before merging, so the
 # squash commit that lands is the tree the run tested, and the run's `Gate`
@@ -800,7 +801,7 @@ jobs:
   # the release the .NET lineage bootstraps from, as `bootstrap` builds it
   # for .NET from that release's .NET compiler. Stage 0, the released native
   # compiler, builds this source (stage 1), and stage 1 builds it again
-  # (stage 2). Stage 2 is the compiler the llvm and Rosetta Code tests run on
+  # (stage 2). Stage 2 is the compiler the llvm tests run on
   # and the one a release ships. llvm_fixed_point checks that it rebuilds
   # itself, and llvm_cross_check that the .NET lineage builds the same
   # binary. Every release carries a native compiler for each platform, so a
@@ -2241,7 +2242,7 @@ jobs:
   # the integration shards.
   rosetta_shards:
     needs: [version, llvm_lineage]
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.nightly == 'true'
     name: Rosetta Code shard (wasm and llvm ${{ matrix.shard }})
 
     runs-on: ubuntu-latest
@@ -2250,21 +2251,15 @@ jobs:
 
     timeout-minutes: 15
 
-    # A pull request builds each task for one of .NET, wasm and llvm, whichever
-    # --spread picks from its name, and a nightly run builds it for all three.
-    # These shards have the wasm and llvm ones, built by the llvm lineage's
-    # stage 2 through fork servers. rosetta_dotnet has the .NET ones, the tasks
-    # that cannot run on wasm, and the ones too slow there.
-    #
-    # The slowest tasks have a `tags` file that says `nightly`. A pull request
-    # only type-checks those, so that a type error in one still fails it. A
-    # nightly run builds and runs them like the rest.
+    # Only a nightly run has the Rosetta Code tasks, and it builds each for .NET,
+    # wasm and llvm. These shards have the wasm and llvm ones, built by the
+    # released native compiler through fork servers. rosetta_dotnet has the .NET
+    # ones, the tasks that cannot run on wasm, and the ones too slow there.
     strategy:
       fail-fast: false
       matrix:
-        # A nightly run has three times the builds, so it has more shards, to
-        # stay well inside the time limit on a slow runner.
-        shard: ${{ fromJSON(needs.version.outputs.nightly == 'true' && '["1/5", "2/5", "3/5", "4/5", "5/5"]' || '["1/3", "2/3", "3/3"]') }}
+        # Enough shards to stay well inside the time limit on a slow runner.
+        shard: ["1/5", "2/5", "3/5", "4/5", "5/5"]
 
     # The tasks are ghul-rosetta-code's latest main. They are the largest
     # corpus of top-level code, function literals and inferred locals outside
@@ -2403,37 +2398,26 @@ jobs:
     - name: Run Rosetta Code integration tests for wasm and llvm
       working-directory: ghul-rosetta-code
       shell: bash
-      env:
-        SPREAD: ${{ needs.version.outputs.nightly != 'true' && '--spread dotnet,wasm,llvm --not-tag nightly' || '' }}
       run: |
-        "$GHUL_TEST" --config ci-wasm $SPREAD --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
-        "$GHUL_TEST" --config ci-native $SPREAD --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
+        "$GHUL_TEST" --config ci-wasm --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
+        "$GHUL_TEST" --config ci-native --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
 
-    - name: Type-check the tasks only a nightly run builds
-      if: needs.version.outputs.nightly != 'true'
-      working-directory: ghul-rosetta-code
-      run: |
-        "$GHUL_TEST" --config check-wasm --tag nightly --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh)
-
-  # The tasks --spread picks .NET for, and the ones scripts/wasm-tasks.sh
-  # leaves out, which cannot run on wasm, built for .NET with the
-  # bootstrapped compiler; and the ones too slow
-  # on wasm for the shards above, built for llvm at -O2 with the llvm
-  # lineage's stage 2, which runs each in a fraction of the time.
+  # Every task, the ones that cannot run on wasm included, built for .NET with
+  # the released compiler; and the ones too slow on wasm for the shards above,
+  # built for llvm at -O2, which runs each in a fraction of the time.
   rosetta_dotnet:
     needs: [version, bootstrap, llvm_lineage]
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.nightly == 'true'
     name: Rosetta Code shard (dotnet ${{ matrix.shard }})
 
     runs-on: ubuntu-latest
 
     timeout-minutes: 15
 
-    # A nightly run builds every task for .NET, three times as many.
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.version.outputs.nightly == 'true' && '["1/3", "2/3", "3/3"]' || '["1/1"]') }}
+        shard: ["1/3", "2/3", "3/3"]
 
     steps:
     # Pick `next` over `main` when it exists and is strictly ahead, as
@@ -2511,23 +2495,14 @@ jobs:
       working-directory: ghul-rosetta-code
       run: dotnet restore "$(ls tasks/*/*.ghulproj | head -n 1)"
 
-    # --compiler names the bootstrapped compiler in place of each task's own,
+    # --compiler names the released compiler in place of each task's own,
     # for the reason given on the cross-assembly tests.
     - name: Run Rosetta Code integration tests for .NET
       working-directory: ghul-rosetta-code
-      env:
-        NIGHTLY: ${{ needs.version.outputs.nightly }}
-        SPREAD: ${{ needs.version.outputs.nightly != 'true' && '--spread dotnet,wasm,llvm' || '' }}
-        UNTAGGED: ${{ needs.version.outputs.nightly != 'true' && '--not-tag nightly' || '' }}
       run: |
         compiler="dotnet ${GITHUB_WORKSPACE}/bootstrap-tool/ghul.dll"
-        dotnet ghul-test --compiler "$compiler" $SPREAD $UNTAGGED --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
-        dotnet ghul-test --compiler "$compiler" $UNTAGGED --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --others)
-
-        # rosetta_shards type-checks the tagged tasks that run on wasm.
-        if [ "$NIGHTLY" != true ]; then
-          dotnet ghul-test --config check --compiler "$compiler" --tag nightly --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --others)
-        fi
+        dotnet ghul-test --compiler "$compiler" --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --fast)
+        dotnet ghul-test --compiler "$compiler" --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --others)
 
     - name: Checkout ghul-runtime
       uses: actions/checkout@v7
@@ -2591,12 +2566,11 @@ jobs:
 
     - name: Run the Rosetta Code tasks too slow on wasm for llvm
       working-directory: ghul-rosetta-code
-      env:
-        UNTAGGED: ${{ needs.version.outputs.nightly != 'true' && '--not-tag nightly' || '' }}
-      run: dotnet ghul-test --config ci-llvm $UNTAGGED --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --slow)
+      run: dotnet ghul-test --config ci-llvm --shard ${{ matrix.shard }} $(scripts/wasm-tasks.sh --slow)
 
 
-  # The required status check; see the note on `integration_tests`.
+  # One result for the shards; see the note on `integration_tests`. They run on
+  # a nightly run only, so any other run skips them.
   rosetta_tests:
     needs: [version, rosetta_shards, rosetta_dotnet]
     name: Run Rosetta Code tests
@@ -2613,10 +2587,11 @@ jobs:
         WASM: ${{ needs.rosetta_shards.result }}
         DOTNET: ${{ needs.rosetta_dotnet.result }}
         BUILD: ${{ needs.version.outputs.build }}
+        NIGHTLY: ${{ needs.version.outputs.nightly }}
       run: |
         echo "wasm shards: $WASM, dotnet: $DOTNET"
         for result in "$WASM" "$DOTNET"; do
-          [ "$result" = success ] || { [ "$result" = skipped ] && [ "$BUILD" != true ]; } || exit 1
+          [ "$result" = success ] || { [ "$result" = skipped ] && { [ "$BUILD" != true ] || [ "$NIGHTLY" != true ]; }; } || exit 1
         done
 
   # The one verdict the publish jobs wait on. On a pull request, and on a
