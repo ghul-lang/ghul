@@ -442,7 +442,9 @@ namespace Logging is
         any_warnings: bool => _diagnostics |> any(d => d.severity == DiagnosticSeverity.WARN)
 
         count: int => _diagnostics.count
-        error_count: int => _diagnostics |> filter(d => d.severity == DiagnosticSeverity.ERROR) |> count()
+        // How many of the diagnostics are errors. Kept as a count because the
+        // parser reads it for almost every expression.
+        error_count: int
         analysis_count: int => _diagnostics |> filter(d => d.is_analysis) |> count()
 
         diagnostics: DIAGNOSTIC_MESSAGE[] => _diagnostics
@@ -472,8 +474,18 @@ namespace Logging is
                 is_poisoned = true
             fi
 
+            if _is_error(diagnostic_message) then
+                error_count = error_count + 1
+            fi
+
             _diagnostics.add(diagnostic_message)
         si
+
+        _is_error(diagnostic_message: DIAGNOSTIC_MESSAGE) -> bool static =>
+            case diagnostic_message.severity
+            when DiagnosticSeverity.ERROR, DiagnosticSeverity.FATAL, DiagnosticSeverity.EXCEPTION then true
+            else false
+            esac
 
         add_inlay(inlay: INLAY) is
             _dirty = true
@@ -537,6 +549,11 @@ namespace Logging is
                 _inlays = ni
             fi
 
+            _after_removal()
+        si
+
+        _after_removal() is
+            error_count = _diagnostics |> count(d => _is_error(d))
             _reseed_deduplicator()
         si
 
@@ -579,7 +596,7 @@ namespace Logging is
 
             _inlays = ni
 
-            _reseed_deduplicator()
+            _after_removal()
         si
 
         // The complement of clear_global_declaration_diagnostics: drop
@@ -612,7 +629,7 @@ namespace Logging is
 
             _inlays = ni
 
-            _reseed_deduplicator()
+            _after_removal()
         si
 
         clear_expression_diagnostics() is
@@ -636,7 +653,19 @@ namespace Logging is
 
             _inlays = ni
 
-            _reseed_deduplicator()
+            _after_removal()
+        si
+
+        // Drops the warnings with the code `code` inside `region`. A
+        // diagnostic that is an error in its own right stays.
+        remove_suppressed(region: LOCATION, code: string) is
+            let kept = _diagnostics |> filter(d => d.hide_code \/ !(d.code =~ code) \/ !region.contains(d.location)) |> LIST()
+
+            if kept.count < _diagnostics.count then
+                _dirty = true
+                _diagnostics = kept
+                _after_removal()
+            fi
         si
 
         clear_inlays(code: string) is
@@ -679,6 +708,7 @@ namespace Logging is
         // what the passes reported.
         deduplicate: bool public
         count: int => _diagnostics_by_source_path.values |> reduce(0, (r, d) => r + d.count)
+        error_count: int => _diagnostics_by_source_path.values |> reduce(0, (r, d) => r + d.error_count)
         is_poisoned: bool => _diagnostics_by_source_path.values |> any(d => d.is_poisoned)
         has_consumed_error: bool
         has_consumed_any: bool
@@ -786,6 +816,10 @@ namespace Logging is
             return false
         si
 
+        remove_suppressed(region: LOCATION, code: string) is
+            get_diagnostics_list(region.file_name).remove_suppressed(region, code)
+        si
+
         add_inlay(source_path: string, inlay: INLAY) is
             get_diagnostics_list(source_path).add_inlay(inlay)
         si
@@ -880,7 +914,7 @@ namespace Logging is
         has_consumed_error: bool => _states.peek().has_consumed_error
         has_consumed_any: bool => _states.peek().has_consumed_any
 
-        error_count: int => _states.peek().count
+        error_count: int => _states.peek().error_count
         any_errors: bool => _states.peek().any_errors
 
         has_error_at(location: LOCATION) -> bool => top.has_error_at(location) \/ _base_state.has_error_at(location)
@@ -1049,6 +1083,10 @@ namespace Logging is
 
         register_suppression_region(region: LOCATION, code: string) is
             _suppression_regions.register(region, code)
+
+            // A file's regions are collected once it is parsed, so a warning
+            // reported while it was read is already held.
+            _base_state.remove_suppressed(region, code)
         si
 
         clear_suppression_regions(path: string) is
@@ -1297,12 +1335,26 @@ namespace Logging is
             _base_state.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, DiagnosticSeverity.ERROR, location, code, message, true))
         si
 
-        warn(location: LOCATION, code: string, message: string) is
-            if _is_quiet(location) then
-                return
+        // A warning from the tokenizer. It goes to the base state for the same
+        // reason as a lexical error: a parse that backtracks over the token
+        // would discard it, and nothing would report it again. The file's
+        // suppression regions are not consulted, because the ones held here
+        // are from the last time it was parsed: registering the new ones
+        // drops what they cover.
+        lexer_warn(location: LOCATION, code: string, message: string) is
+            if !is_suppressed(code) then
+                _warn(_base_state, location, code, message)
             fi
+        si
 
-            if is_suppressed(code, location) then
+        warn(location: LOCATION, code: string, message: string) is
+            if !is_suppressed(code, location) then
+                _warn(top, location, code, message)
+            fi
+        si
+
+        _warn(state: DIAGNOSTICS_STATE, location: LOCATION, code: string, message: string) is
+            if _is_quiet(location) then
                 return
             fi
 
@@ -1314,7 +1366,7 @@ namespace Logging is
                     return
                 fi
 
-                top.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, DiagnosticSeverity.HINT, location, code, message))
+                state.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, DiagnosticSeverity.HINT, location, code, message))
 
                 return
             fi
@@ -1322,7 +1374,7 @@ namespace Logging is
             if is_demoted_to_info(code) then
                 // Unlike a hint, info stays a normal batch-visible
                 // diagnostic; it is not subject to the editor-only gate.
-                top.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, DiagnosticSeverity.INFO, location, code, message))
+                state.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, DiagnosticSeverity.INFO, location, code, message))
 
                 return
             fi
@@ -1334,7 +1386,7 @@ namespace Logging is
                     DiagnosticSeverity.WARN
                 fi
 
-            top.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, severity, location, code, message))
+            state.add_diagnostic_message(location.file_name, DIAGNOSTIC_MESSAGE(is_analysis, is_compile_expressions, severity, location, code, message))
         si
 
         warn(location: LOCATION, code: string, message: string, related_location: LOCATION, related_message: string) is
