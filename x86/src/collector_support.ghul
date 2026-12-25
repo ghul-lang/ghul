@@ -35,6 +35,19 @@ namespace X86 is
         /// The runtime's thread-local variable that `THREAD_CELLS` returns.
         THREAD_CELLS_VARIABLE: string static => "$libghul_thread_cells"
 
+        /// `(table, count)`: has the collector read a table of a module that
+        /// is loaded into a running program. The program defines it.
+        ADD_ROOTS: string static => "$ghul_add_roots"
+
+        /// `() -> i32`: where a module loaded into a running program starts.
+        ADDITION_START: string static => "$ghul_addition_start"
+
+        /// The function that tells the collector a thread running foreign code
+        /// is running the program's again.
+        FOREIGN_ENTER: string static => "$ghul_foreign_enter"
+
+        _FOREIGN_LEAVE: string static => "$ghul_foreign_leave"
+
         // The table itself.
         _GLOBALS: string static => "$ghul_root_globals"
 
@@ -47,18 +60,7 @@ namespace X86 is
             fi
 
             if let function = _declared(module, ROOT_TABLE) then
-                let row = LLVM.Types.structure([LLVM.Types.pointer, LLVM.Types.i64])
-                let rows = LIST[Value]()
-
-                for (global, words) in _roots_of(module) do
-                    rows.add(Value.AGGREGATE([global.reference, LLVM.Values.i64(long(words))], row))
-                od
-
-                let type = LLVM.Type.ARRAY(rows.count, row)
-                let table = module.add_global(LLVM.GLOBAL_VARIABLE(_GLOBALS, type, Value.AGGREGATE(rows.to_array(), type), true))
-
-                table.linkage = LLVM.Linkage.INTERNAL
-                _return(function, function.add_block("entry"), table.reference)
+                _return(function, function.add_block("entry"), _add_table(module, _roots_of(module)).reference)
             fi
 
             // A local is in this function's own frame, which is below its
@@ -78,6 +80,74 @@ namespace X86 is
                     [_convert(entry, function.parameter(1), function.parameters[1].type, LLVM.Types.pointer)])
                 entry.return_void()
             fi
+        si
+
+        /// Defines `ADDITION_START` in a module that is loaded into a running
+        /// program, whose collector then has to know its globals. It gives
+        /// `ADD_ROOTS` their table before any of the module's code runs, calls
+        /// the function named `entry` and returns what that does, or returns
+        /// zero if the module doesn't define it. This has to be the last
+        /// change to the module.
+        ///
+        /// - entry: the name of the function to call
+        /// - late: variables that the program calls functions of this module through, each set to its function first
+        /// - enters: whether the program has `FOREIGN_ENTER`, which lets foreign code make the call too
+        define_addition(module: LLVM.MODULE, entry: string, late: Collections.Iterable[(variable: LLVM.GLOBAL_VARIABLE, function: FUNCTION)], enters: bool) static is
+            let start = module.add_function(FUNCTION(ADDITION_START, LLVM.Types.i32, []))
+            let block = start.add_block("entry")
+            let roots = _roots_of(module)
+
+            // A program that calls this as a foreign function has told the
+            // collector that the thread is running foreign code.
+            let entered = if enters then block.call(_foreign(module, FUNCTION(FOREIGN_ENTER, LLVM.Types.i32, [])), []) else null fi
+
+            if roots.count > 0 then
+                let add_roots = module.function_named(ADD_ROOTS) ?? module.add_function(
+                    FUNCTION(ADD_ROOTS, LLVM.Type.VOID, [LLVM.PARAMETER(LLVM.Types.pointer, "table"), LLVM.PARAMETER(LLVM.Types.i64, "count")]))
+
+                block.call(add_roots, [_add_table(module, roots).reference, LLVM.Values.i64(long(roots.count))])
+            fi
+
+            for (variable, function) in late do
+                block.store(function.reference, variable.reference, 8)
+            od
+
+            let result =
+                if let function = module.function_named(entry) /\ !function.is_declaration then
+                    block.call(function, [])!
+                else
+                    LLVM.Values.integer(LLVM.Types.i32, bigint.zero)
+                fi
+
+            if entered? then
+                block.call(
+                    _foreign(module, FUNCTION(_FOREIGN_LEAVE, LLVM.Type.VOID, [LLVM.PARAMETER(LLVM.Types.i32, "entered")])),
+                    [entered])
+            fi
+
+            block.return_value(result)
+        si
+
+        // `declaration`, or the function of its name the module has already.
+        _foreign(module: LLVM.MODULE, declaration: FUNCTION) -> FUNCTION static =>
+            module.function_named(declaration.name) ?? module.add_function(declaration)
+
+        // A constant with a row for each of `roots`: its address, and its size
+        // in words.
+        _add_table(module: LLVM.MODULE, roots: Collections.List[(global: LLVM.GLOBAL_VARIABLE, words: int)]) -> LLVM.GLOBAL_VARIABLE static is
+            let row = LLVM.Types.structure([LLVM.Types.pointer, LLVM.Types.i64])
+            let rows = LIST[Value]()
+
+            for (global, words) in roots do
+                rows.add(Value.AGGREGATE([global.reference, LLVM.Values.i64(long(words))], row))
+            od
+
+            let type = LLVM.Type.ARRAY(rows.count, row)
+            let table = module.add_global(LLVM.GLOBAL_VARIABLE(_GLOBALS, type, Value.AGGREGATE(rows.to_array(), type), true))
+
+            table.linkage = LLVM.Linkage.INTERNAL
+
+            return table
         si
 
         /// Whether a call to `name` in `module` is a load of

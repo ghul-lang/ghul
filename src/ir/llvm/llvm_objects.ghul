@@ -2164,7 +2164,20 @@ namespace IR.LLVMTarget is
 
             let stub = LLVM.FUNCTION(names.unique("{target.name}.\$lazy"), target.result, parameters.to_array())
             let block = stub.add_block("entry")
-            let result = block.call(target, parameters |> Ghul.Pipes.map(p => p.value) |> ARRAY())
+            let values = parameters |> Ghul.Pipes.map(p => p.value) |> ARRAY()
+
+            // Nothing resolves a name later in a cell that is linked, so the
+            // stub reads the address from a variable, which the cell that
+            // defines the function sets.
+            let result =
+                if IoC.CONTAINER.instance.build_flags.want_x86_cell /\ !(loaded?.contains(target.name) ?? false) then
+                    block.call(
+                        LLVM.Types.function(target.result, target.parameters |> Ghul.Pipes.map(p => p.type) |> ARRAY()),
+                        block.load(Types.pointer, _late_address(target.name).reference, 8),
+                        values)
+                else
+                    block.call(target, values)
+                fi
 
             if let value = result then
                 block.return_value(value)
@@ -2179,6 +2192,25 @@ namespace IR.LLVMTarget is
             stubs[instance] = stub
 
             return stub
+        si
+
+        /// The name of the variable that holds the address of `function` once
+        /// a cell that is linked defines it, for the cells loaded before.
+        late_address_name(function: string) -> string static => "{function}.\$late"
+
+        _late_address(function: string) -> GLOBAL_VARIABLE is
+            let name = late_address_name(function)
+
+            if let found = _module.global_named(name) then
+                return found
+            fi
+
+            // An integer, as the collector has no use for the address of code.
+            let result = _module.add_global(GLOBAL_VARIABLE(name, Types.i64, Values.i64(0L), false))
+
+            result.linkage = Linkage.WEAK
+
+            return result
         si
 
         // Whether `instance` is the root's `get_hash_code`, which a box of a

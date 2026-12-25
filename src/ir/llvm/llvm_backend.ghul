@@ -137,22 +137,31 @@ namespace IR.LLVMTarget is
             let x86_path = "{path}.x86.o"
 
             if flags.want_x86_codegen then
-                if CELL_LINK.is_active \/ flags.want_object then
+                if (CELL_LINK.is_active /\ !flags.want_x86_no_llvm) \/ flags.want_object then
                     throw LinkFailedException("--x86-codegen can only build an executable")
                 fi
 
-                _add_backtrace_hint(module)
-                X86.REACHABILITY.remove_unreached(module)
+                if CELL_LINK.is_active then
+                    _keep_additions(module)
+                fi
+
+                if !_is_later_cell then
+                    _add_backtrace_hint(module)
+                fi
+
+                X86.REACHABILITY.remove_unreached(module, CELL_LINK.is_active)
                 X86_FUNCTIONS.keep_no_allocate(module)
 
                 if flags.llvm_optimisation_level > 0 then
                     X86.INLINER(module).run()
 
                     // Every call to some functions has now been inlined.
-                    X86.REACHABILITY.remove_unreached(module)
+                    X86.REACHABILITY.remove_unreached(module, CELL_LINK.is_active)
                 fi
 
-                if LLVM_COLLECTOR.is_wanted then
+                if _is_later_cell then
+                    X86.COLLECTOR_SUPPORT.define_addition(module, ENTRY_NAME, _late_functions(module), _loaded?.contains(X86.COLLECTOR_SUPPORT.FOREIGN_ENTER) ?? false)
+                elif LLVM_COLLECTOR.is_wanted then
                     X86.COLLECTOR_SUPPORT.define(module)
                 fi
 
@@ -199,6 +208,62 @@ namespace IR.LLVMTarget is
             yrt
         si
 
+        // Whether the build is a cell that is loaded into a running session,
+        // as against the first, which the session starts as.
+        _is_later_cell: bool => CELL_LINK.is_active /\ IoC.CONTAINER.instance.build_flags.previous_cells > 0
+
+        // Leaves in the module what a cell that is linked adds to its session.
+        // What an earlier cell has loaded is only declared, and the rest that
+        // another cell can refer to is this cell's to define.
+        _keep_additions(module: MODULE) is
+            let is_loaded = (name: string) -> bool => _loaded?.contains(name) ?? false
+
+            for global in module.globals do
+                if global.linkage == LLVM.Linkage.WEAK then
+                    if is_loaded(global.name) then
+                        global.make_declaration()
+                    fi
+
+                    global.linkage = LLVM.Linkage.EXTERNAL
+                elif global.linkage == LLVM.Linkage.EXTERN_WEAK then
+                    // The descriptor of a class nothing has made an object of
+                    // yet, so any address that no object has will do.
+                    if is_loaded(global.name) then
+                        global.linkage = LLVM.Linkage.EXTERNAL
+                    else
+                        global.make_definition(LLVM_TYPES.zero(global.type))
+                        global.linkage = LLVM.Linkage.INTERNAL
+                    fi
+                fi
+            od
+
+            for function in module.functions do
+                if function.linkage == LLVM.Linkage.WEAK then
+                    function.linkage = LLVM.Linkage.EXTERNAL
+                fi
+            od
+        si
+
+        // The variables through which cells call functions that weren't
+        // defined when they were built, and that this one defines.
+        _late_functions(module: MODULE) -> LIST[(variable: LLVM.GLOBAL_VARIABLE, function: FUNCTION)] is
+            let result = LIST[(variable: LLVM.GLOBAL_VARIABLE, function: FUNCTION)]()
+
+            for function in module.functions do
+                if !function.is_declaration /\ function.linkage == LLVM.Linkage.EXTERNAL then
+                    let name = LLVM_OBJECTS.late_address_name(function.name)
+
+                    if let own = module.global_named(name) then
+                        result.add((own, function))
+                    elif _loaded?.contains(name) ?? false then
+                        result.add((module.add_global(LLVM.GLOBAL_VARIABLE(name, LLVM.Types.i64, null, false)), function))
+                    fi
+                fi
+            od
+
+            return result
+        si
+
         // Writes the executable, or the object holding only the program, that
         // our own code generator and linker make. The module's text is written
         // only if it is to be kept.
@@ -210,9 +275,16 @@ namespace IR.LLVMTarget is
             fi
 
             if IoC.CONTAINER.instance.build_flags.want_x86_object then
-                File.write_all_bytes(path, object)
+                File.write_all_bytes(path, object.to_array())
+            elif let loaded = _loaded /\ CELL_LINK.is_active then
+                CELL_SYMBOLS.write_addresses(
+                    if _is_later_cell then
+                        X86_LINKER.link_cell(object.to_array(), object.undefined, loaded, path)
+                    else
+                        X86_LINKER.link(object.to_array(), path)
+                    fi)
             else
-                X86_LINKER.link(object, path)
+                X86_LINKER.link(object.to_array(), path)
             fi
         si
 
@@ -426,6 +498,10 @@ namespace IR.LLVMTarget is
                 return function
             si
 
+            let loaded = CELL_SYMBOLS.read()
+
+            _loaded = loaded
+
             // An executable compiles what its entry point reaches; a library
             // compiles everything that is not generic, since anything can be
             // called from outside. A library's functions are declared once
@@ -433,8 +509,14 @@ namespace IR.LLVMTarget is
             // hold any struct the library declares.
             //
             // What `@export` names is called from outside an executable too.
-            // A cell's host can't be called by C, so a cell exports nothing.
-            let exported = LIST[Function](if CELL_LINK.is_active then [] else _order |> Ghul.Pipes.filter(f => f.export_name?) fi)
+            // A cell's host can't be called by C, so a cell exports nothing,
+            // unless the compiler links the cells: the first is then the host.
+            let is_exported = (function: Function) -> bool =>
+                if !function.export_name? then false
+                elif !CELL_LINK.is_active then true
+                else flags.want_x86_cell /\ !loaded.contains(function.export_name!) fi
+
+            let exported = LIST[Function](_order |> Ghul.Pipes.filter(is_exported))
 
             _exported = exported
 
@@ -461,7 +543,7 @@ namespace IR.LLVMTarget is
                     declare(FUNCTION_INSTANCE.of(sweep))
                 fi
 
-                if LLVM_COLLECTOR.is_wanted then
+                if LLVM_COLLECTOR.is_wanted /\ !_is_later_cell then
                     for function in LLVM_COLLECTOR.functions() do
                         if _has_body(function) then
                             declare(FUNCTION_INSTANCE.of(function))
@@ -495,9 +577,6 @@ namespace IR.LLVMTarget is
             let classes = CLASS_SET(object, LLVM_ARRAYS.holds_element(*), INNATE_CORE_CLASSES())
             let objects = LLVM_OBJECTS(module, names, classes, cast Classy?(container.innate_symbol_lookup.get_string_type().symbol))
 
-            let loaded = CELL_SYMBOLS.read()
-
-            _loaded = loaded
             _objects = objects
 
             objects.loaded = loaded
@@ -722,6 +801,13 @@ namespace IR.LLVMTarget is
                 // methods.
                 objects.add_descriptors(strings, callee)
                 objects.root_vtable(callee)
+
+                // So does the descriptor of every function value, which is
+                // made last.
+                if let describer = objects.closure_describer then
+                    callee(describer)
+                fi
+
                 lower_pending()
 
                 // Describing a type can ask for a function too, whose body
@@ -773,7 +859,7 @@ namespace IR.LLVMTarget is
                     LLVM_EXCEPTIONS.add_make_null_reference(module, strings, objects, type, constructor)
                 fi
 
-                if LLVM_COLLECTOR.is_wanted then
+                if LLVM_COLLECTOR.is_wanted /\ !_is_later_cell then
                     LLVM_COLLECTOR.add(module, strings, callee)
                 fi
             elif is_cell then

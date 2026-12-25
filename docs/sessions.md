@@ -76,6 +76,20 @@ These are not supported across cells, and each is reported where it is written:
 
 `--cell-link 0` compiles the first cell.
 
+### cells that the compiler links
+
+With `--x86-no-llvm` and `--llvm-collector ghul`, the compiler links each cell into an executable, so the build doesn't run `ghul-llvm`. It is experimental, and is for a system that holds a session in one process and loads each cell into it, on x86-64 only.
+
+- The first cell is an ordinary program. It holds the parts of the runtime that every cell shares, including the garbage collector, and is the one that loads the others. It needs `ghul-runtime` 64.6.0 or later.
+- Each later cell needs `--x86-base <address>`, the address that it is linked for. Choose an address range that the process doesn't use, within 2 GB of everything loaded before it.
+- The compiler writes `<cell>.symbols` in the same directory as the cell's executable. Each line has the address of something that the cell defines, as 16 hexadecimal digits, then a space and its name. When the compiler builds a later cell into that directory, it reads the addresses from there, so keep the files, and load each cell at the address it was linked for.
+- To load a later cell, map its segments, then give your unwinder its unwind table, which is the `PT_GNU_EH_FRAME` segment, then call its entry point. The entry point is a C function that doesn't have parameters, and returns an `int`. It tells the collector about the cell's variables, then runs the cell.
+- Never unmap a cell, because later cells and the collector still use it.
+- A later cell can only call the C functions that the first cell links.
+- The builds that one `--fork-server` runs can each give a different `--x86-base`.
+
+`build/cell_loader.ghul` is a first cell that loads the others on Linux, and `build/x86-cells.sh` tests cells with it.
+
 ## keeping each cell's value
 
 `--cell-value <name>` works with `--submission`, `--cells` and `--cell-link`. With it, a cell whose final statement gives a value also declares a top-level variable called `<name>` in its own namespace. The cell stores the value there, at the value's own type, when its entry runs, so a later cell can read it:
