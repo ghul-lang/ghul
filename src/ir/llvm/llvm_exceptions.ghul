@@ -5,6 +5,9 @@ namespace IR.LLVMTarget is
     use LLVM.Types
     use LLVM.Values
 
+    use Collections.LIST
+    use Ghul.Pipes.reduce
+
     /// What the native runtime needs from the program to describe an
     /// exception nothing caught.
     class LLVM_EXCEPTIONS is
@@ -19,9 +22,15 @@ namespace IR.LLVMTarget is
                 null
             fi
 
+        /// The most code units of a report that are written as one piece.
+        REPORT_UNITS: int static => 1024
+
         /// Adds `$ghul_report_unhandled`, which writes the first line .NET
         /// prints for an exception nothing caught: `Unhandled exception.`,
         /// then the exception's type name and its message where it has them.
+        /// The line is one write, so that no other thread's output splits it,
+        /// unless it is longer than `REPORT_UNITS`. It is put together on the
+        /// stack, because there may be no memory left to allocate.
         ///
         /// - module: where the function is added
         /// - strings: the literals and the runtime's write operation
@@ -32,9 +41,10 @@ namespace IR.LLVMTarget is
             let write = strings.runtime(LLVM_STRINGS.host_name("write"), LLVM.Type.VOID, [Types.pointer, Types.i32, Types.i32])
 
             let entry = function.add_block("entry")
+            let bare = function.add_block("bare")
             let described = function.add_block("described")
-            let messaged = function.add_block("messaged")
-            let done = function.add_block("done")
+            let whole = function.add_block("whole")
+            let pieces = function.add_block("pieces")
 
             let exception = function.parameter(0)
 
@@ -42,30 +52,55 @@ namespace IR.LLVMTarget is
                 block.call(write, [strings.chars(block, text), strings.length(block, text), Values.i32(2)])
             si
 
-            write_text(entry, strings.literal("Unhandled exception."))
-            entry.branch(entry.compare(LLVM.IntegerPredicate.EQ, exception, Values.null_pointer), done, described)
+            let buffer = entry.alloca(LLVM.Type.ARRAY(REPORT_UNITS, Types.i16), 2)
+
+            entry.branch(entry.compare(LLVM.IntegerPredicate.EQ, exception, Values.null_pointer), bare, described)
+
+            write_text(bare, strings.literal("Unhandled exception.\n"))
+            bare.return_void()
 
             let descriptor = strings.load_descriptor(described, exception)
             let name = described.load(Types.pointer, described.element_pointer(Types.i8, descriptor, [Values.i32(LLVM_OBJECTS.DESCRIPTOR_NAME)], true), 8)
 
-            write_text(described, strings.literal(" "))
-            write_text(described, name)
+            let parts = LIST([strings.literal("Unhandled exception. "), name])
 
             if let getter = message then
                 let text = described.call(getter, [exception])!
+                let is_absent = described.compare(LLVM.IntegerPredicate.EQ, text, Values.null_pointer)
+                let empty = strings.literal("")
 
-                described.branch(described.compare(LLVM.IntegerPredicate.EQ, text, Values.null_pointer), done, messaged)
-
-                write_text(messaged, strings.literal(": "))
-                write_text(messaged, text)
-                messaged.branch(done)
-            else
-                described.branch(done)
-                messaged.unreachable()
+                parts.add(described.select(is_absent, empty, strings.literal(": ")))
+                parts.add(described.select(is_absent, empty, text))
             fi
 
-            write_text(done, strings.literal("\n"))
-            done.return_void()
+            parts.add(strings.literal("\n"))
+
+            let add = (block: LLVM.BLOCK, left: LLVM.Value, right: LLVM.Value) =>
+                block.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, left, right)
+
+            // A sum of 64 bits, which the lengths of a few strings can't overflow.
+            let total = parts |> reduce(Values.i64(0L), (sum, part) =>
+                add(described, sum, described.convert(LLVM.Conversion.SIGN_EXTEND, strings.length(described, part), Types.i64)))
+
+            described.branch(described.compare(LLVM.IntegerPredicate.SLE, total, Values.i64(cast long(REPORT_UNITS))), whole, pieces)
+
+            let end mut = Values.i32(0)
+
+            for part in parts do
+                let length = strings.length(whole, part)
+
+                strings.copy(whole, whole.element_pointer(Types.i16, buffer, [end], true), strings.chars(whole, part), length)
+                end = add(whole, end, length)
+            od
+
+            whole.call(write, [buffer, end, Values.i32(2)])
+            whole.return_void()
+
+            for part in parts do
+                write_text(pieces, part)
+            od
+
+            pieces.return_void()
 
             module.add_function(function)
         si

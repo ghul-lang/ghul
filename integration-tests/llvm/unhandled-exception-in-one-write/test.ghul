@@ -1,0 +1,109 @@
+// The report of an exception nothing catches is one write, so what another
+// thread writes at the same time can't land inside it. A child process throws
+// while its other threads write to standard error, and the parent reads both.
+use default
+use Concurrency
+use Ghul.Interop
+
+@extern("", "fork")
+fork() -> int
+
+@extern("", "waitpid")
+waitpid(process: int, status: word, options: int) -> int
+
+@extern("", "pipe")
+pipe(ends: word) -> int
+
+@extern("", "dup2")
+dup2(from: int, to: int) -> int
+
+@extern("", "close")
+close(descriptor: int) -> int
+
+@extern("", "read")
+read_bytes(descriptor: int, to: word, count: word) -> word
+
+@extern("", "$ghul_before_fork")
+before_fork()
+
+@extern("", "$ghul_after_fork_in_parent")
+after_fork_in_parent()
+
+@extern("", "$ghul_after_fork_in_child")
+after_fork_in_child()
+
+class Failure(message: string): Ghul.Exception is
+    super(message)
+si
+
+fail(message: string, writers: int) is
+    let started = AtomicInt(0)
+
+    for i in 0..writers do
+        start(() is
+            do
+                IO.Std.error.write("-\n")
+                started.add(1)
+            od
+        si)
+    od
+
+    while started.load() < writers do
+    od
+
+    throw Failure(message)
+si
+
+// What a child process that fails writes to standard error.
+report(message: string, writers: int) -> string is
+    let ends = [0, 0] |> ARRAY()
+
+    pipe(elements(ends))
+    before_fork()
+
+    let child = fork()
+
+    if child == 0 then
+        after_fork_in_child()
+        dup2(ends[1], 2)
+        close(ends[0])
+        close(ends[1])
+        fail(message, writers)
+    fi
+
+    after_fork_in_parent()
+    close(ends[1])
+
+    let written = Text.StringBuilder()
+    let bytes = repeat(0ub, 4096) |> ARRAY()
+
+    do
+        let count = int(read_bytes(ends[0], elements(bytes), 4096w))
+
+        if count <= 0 then
+            break
+        fi
+
+        written.append(Text.Encoding.utf8.get_string(bytes, 0, count))
+    od
+
+    close(ends[0])
+    waitpid(child, elements([0] |> ARRAY()), 0)
+
+    return written.to_string()
+si
+
+let split mut = 0
+
+for i in 0..20 do
+    if !report("it failed", 3).contains("Unhandled exception. Failure: it failed\n") then
+        split = split + 1
+    fi
+od
+
+let long_message = string('m', 5000)
+let long_report = report(long_message, 0)
+
+// Only now, because a child prints what is waiting to be written when it forks.
+write_line("split {split}")
+write_line("long {long_report.contains("Unhandled exception. Failure: {long_message}\n")}")
