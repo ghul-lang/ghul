@@ -51,6 +51,10 @@ In a session, the compiler also treats classes as open when it reasons about dis
 
 Unions and their variants are the exception. A type can't inherit from a union, and a later cell can't add members to an earlier cell's union or variant with `partial`, or implement a trait for one with `impl`: the compiler reports an error where the block is written. So in a session the compiler keeps the store-free proofs and the narrowings that last across calls for a union's methods, as it does in an ordinary build.
 
+A promise to be `pure` also binds later cells. A cell can declare a `pure` class, an operator such as `=~`, or a method that overrides a `pure` one, under the same rules as in an ordinary build. The compiler judges the promise against the overrides that exist so far. If a later cell then overrides a method that the promise depends on, that override must be provably store-free. Declaring it `pure` isn't enough, unless the overridden method is itself declared `pure`. Otherwise the compiler reports an `impure-override-of-pure` error at the override in the later cell. A class that you declare `open` keeps the stricter rule that it has in an ordinary build: you must declare each member that can be overridden `pure`.
+
+Properties without a body are another exception. When a cell reads a property such as `label: string?`, the compiler relies on the read not storing anything, so `if s.label? then s.label.length` compiles as it does in an ordinary build. A later cell can override the property, but its getter must be declared `pure` or be provably store-free. Otherwise the compiler reports an error at the override. This doesn't apply to a class that you declare `open`.
+
 The cells are compiled against the cells before them only for these closed-hierarchy decisions. A name that any cell declares is visible to every other cell, as under `--cells`.
 
 `--cell-link <n>` builds one cell of a session whose cells are separate objects. Each cell is compiled on its own, and loaded into one running process after the cells before it. This is for the native target, with `ghul-llvm --emit=cell` and its cell host.
