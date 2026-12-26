@@ -40,7 +40,9 @@ fi
 # in the executable.
 rm -f "$directory/ghul.ll" "$directory/ghul"
 
-"$@" --target llvm --llvm-parallel-gc --rtti-roots --underscore-access legacy --no-line-tables "${version[@]}" --llvm-output "$directory/ghul.ll" -o "$directory/ghul" @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/$name.log" 2>&1 &
+# What it reports is what ghul.ghulproj and ghul-project.json ask for, so an
+# error in the .NET build is one here too.
+"$@" --target llvm --warn-as-hint cast-may-throw,shadowed-non-callable,impure-function-argument --warn redundant-semicolon --warn-as-error redundant-semicolon --llvm-parallel-gc --rtti-roots --underscore-access legacy --no-line-tables "${version[@]}" --llvm-output "$directory/ghul.ll" -o "$directory/ghul" @"$work/libraries.rsp" @"$work/sources.rsp" > "$work/$name.log" 2>&1 &
 compiler=$!
 
 # A pass can take minutes, so it reports when the compiler has written the
