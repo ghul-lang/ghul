@@ -161,6 +161,7 @@ namespace IR.LLVMTarget is
             _static_constructors = MAP[CLASS_INSTANCE, (constructor: FUNCTION_INSTANCE, flag: string)?]()
             _unit_variants = Collections.SET[CLASS_INSTANCE]()
             _global_names = MAP[(CLASS_INSTANCE, string), string]()
+            type_records = LLVM_TYPE_RECORDS(module, self)
             _trait_type_objects = MAP[CLASS_INSTANCE, LLVM.Value]()
             _pending_type_objects = LIST[(type: CLASS_INSTANCE, name: LLVM.Value)]()
             _descriptor_only = LIST[CLASS_INSTANCE]()
@@ -1567,11 +1568,14 @@ namespace IR.LLVMTarget is
         _identities: Collections.MAP[LINK_KEY, string]?
         _empty_records: Collections.MAP[int, string]?
 
+        /// The records of the traits and of the types they are used at.
+        type_records: LLVM_TYPE_RECORDS
+
         // The name of the global whose address stands for the trait instance
         // `trait_type` wherever it is tested for or called through, defined
         // once however many cells use it.
         _trait_id_name(trait_type: CLASS_INSTANCE) -> string =>
-            _identity("{names.type_label(trait_type)}.$trait", LINK_KEY.of_class("$trait", trait_type))
+            if _is_built then type_records.of_trait(trait_type) else "$trait" fi
 
         /// The trait instance whose table a call to `method` on an instance of
         /// `trait_type` reads, with the method's place in the table, or null.
@@ -1585,7 +1589,9 @@ namespace IR.LLVMTarget is
         // trait\x27s identity and its table of the methods `type` runs, ended by a
         // pair of nulls. A table lists the trait\x27s methods in the order every
         // build lists them, so a call compiled before `type` existed finds its
-        // method by place.
+        // method by place. A later cell can use `type` as a wider instance of
+        // one of these traits, which `trait_table_function` finds from the
+        // traits' records.
         _traits_value(type: CLASS_INSTANCE, callee: (FUNCTION_INSTANCE) -> LLVM.FUNCTION?) -> LLVM.Value is
             let traits = _plan.all_traits_of(type)
             let pair_type = Types.structure([Types.pointer, Types.pointer])
@@ -1819,8 +1825,9 @@ namespace IR.LLVMTarget is
             return function
         si
 
-        // A weak byte global named `label`, defined once however many cells
-        // use it, whose address stands for what `key` describes.
+        // A weak global named `label`, defined once however many cells use
+        // it, whose address stands for what `key` describes. It is an empty
+        // type record, as a class lists one among its traits.
         _identity(label: string, key: LINK_KEY) -> string is
             let ids mut = _identities
 
@@ -1836,7 +1843,8 @@ namespace IR.LLVMTarget is
                 name = names.claim(label, key)
                 ids[key] = name
 
-                let identity = GLOBAL_VARIABLE(name, Types.i8, LLVM_TYPES.zero(Types.i8), true)
+                let type = LLVM_TYPE_RECORDS.HEADER
+                let identity = GLOBAL_VARIABLE(name, type, LLVM_TYPES.zero(type), true)
 
                 identity.linkage = Linkage.WEAK
 
@@ -1853,8 +1861,11 @@ namespace IR.LLVMTarget is
 
         /// The function `$trait_table(object, trait)`, defined in the module
         /// the first time it is asked for: the table of the methods the
-        /// object\x27s class runs for the trait whose identity is `trait`, or
-        /// null where the class does not implement it.
+        /// object\x27s class runs for the trait whose record is `trait`, or
+        /// null where the class does not implement it. Where the class
+        /// doesn't list `trait` but lists an instance of it that converts to
+        /// it by variance, the table is that instance's, which holds the same
+        /// methods.
         trait_table_function() -> LLVM.FUNCTION is
             if let found = _trait_table then
                 return found
@@ -1869,6 +1880,12 @@ namespace IR.LLVMTarget is
             let next = function.add_block("next")
             let yes = function.add_block("yes")
             let no = function.add_block("no")
+            let unlisted = function.add_block("unlisted")
+            let widen = function.add_block("widen")
+            let widen_test = function.add_block("widen_test")
+            let widen_compare = function.add_block("widen_compare")
+            let widen_arguments = function.add_block("widen_arguments")
+            let widen_next = function.add_block("widen_next")
 
             let start = function.add_block("start")
             let cursor = entry.alloca(Types.pointer, 8)
@@ -1887,7 +1904,7 @@ namespace IR.LLVMTarget is
             let current = test.load(Types.pointer, cursor, 8)
             let identity = test.load(Types.pointer, current, 8)
 
-            test.branch(test.compare(LLVM.IntegerPredicate.EQ, identity, null_pointer), no, compare)
+            test.branch(test.compare(LLVM.IntegerPredicate.EQ, identity, null_pointer), unlisted, compare)
 
             compare.branch(compare.compare(LLVM.IntegerPredicate.EQ, identity, wanted.value), yes, next)
 
@@ -1895,6 +1912,22 @@ namespace IR.LLVMTarget is
 
             next.store(next.element_pointer(pair_type, pair_pointer, [LLVM.Values.integer(Types.i32, bigint.one)], true), cursor, 8)
             next.branch(test)
+
+            unlisted.branch(type_records.varies(unlisted, wanted.value), widen, no)
+
+            widen.store(list, cursor, 8)
+            widen.branch(widen_test)
+
+            let listed = widen_test.load(Types.pointer, widen_test.load(Types.pointer, cursor, 8), 8)
+
+            widen_test.branch(widen_test.compare(LLVM.IntegerPredicate.EQ, listed, null_pointer), no, widen_compare)
+            widen_compare.branch(type_records.is_same_definition(widen_compare, listed, wanted.value), widen_arguments, widen_next)
+            widen_arguments.branch(type_records.arguments_convert(widen_arguments, listed, wanted.value), yes, widen_next)
+
+            let widen_pointer = widen_next.load(Types.pointer, cursor, 8)
+
+            widen_next.store(widen_next.element_pointer(pair_type, widen_pointer, [LLVM.Values.integer(Types.i32, bigint.one)], true), cursor, 8)
+            widen_next.branch(widen_test)
 
             let found = yes.load(Types.pointer, cursor, 8)
             let table_field = yes.element_pointer(pair_type, found, [LLVM.Values.integer(Types.i32, bigint.zero), LLVM.Values.integer(Types.i32, bigint.one)], true)

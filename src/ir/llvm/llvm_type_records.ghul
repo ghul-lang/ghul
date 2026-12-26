@@ -1,0 +1,395 @@
+namespace IR.LLVMTarget is
+    use Collections.LIST
+    use Collections.MAP
+
+    use Semantic.Symbols.Classy
+    use Semantic.Symbols.GENERIC
+    use Semantic.Symbols.Symbol
+    use Semantic.Types.Type
+    use Semantic.Types.TypeVariance
+
+    use LLVM.BLOCK
+    use LLVM.FUNCTION
+    use LLVM.GLOBAL_VARIABLE
+    use LLVM.IntegerPredicate
+    use LLVM.Linkage
+    use LLVM.MODULE
+    use LLVM.PARAMETER
+    use LLVM.Types
+    use LLVM.Values
+
+    use IR.Program.CLASS_INSTANCE
+    use IR.Program.TYPE_MAPS
+
+    /// Records of traits and of the types they are used at, for a build whose
+    /// cells are loaded into one process. A class lists the trait instances the
+    /// cell that compiled it uses, so a later cell can ask for one the list
+    /// doesn't have, that the class is by the trait's variance: a list of a
+    /// subclass as an `Iterable` of its base. The records say enough to find
+    /// that out at run time.
+    ///
+    /// A record is `{ i64 kind, i64 varies, ptr definition, ptr ancestors, i64 count }`,
+    /// then for each type argument its parameter's variance and its own
+    /// record. `ancestors` points to a list of the records of the types it
+    /// derives from, ended by null. Each record is defined once however many
+    /// cells use it, so two types are the same if their records are.
+    class LLVM_TYPE_RECORDS is
+        _module: MODULE
+        _objects: LLVM_OBJECTS
+        _records: MAP[LINK_KEY, string]
+        _depth: int
+
+        _converts: FUNCTION?
+        _arguments_convert: FUNCTION?
+
+        /// The kind of a value type or anything else that converts only to
+        /// itself.
+        KIND_VALUE: long static => 0L
+
+        /// The kind of a reference type.
+        KIND_REFERENCE: long static => 1L
+
+        /// The kind of `object`, which every reference type converts to.
+        KIND_OBJECT: long static => 2L
+
+        VARIANCE_COVARIANT: long static => 1L
+        VARIANCE_CONTRAVARIANT: long static => 2L
+
+        KIND_FIELD: int static => 0
+        VARIES_FIELD: int static => 1
+        DEFINITION_FIELD: int static => 2
+        ANCESTORS_FIELD: int static => 3
+        COUNT_FIELD: int static => 4
+        ARGUMENTS_FIELD: int static => 5
+
+        /// How many types deep a record's ancestors go, and how many
+        /// conversions deep a test goes, which bounds a type that derives from
+        /// ever larger instances of itself.
+        MOST_DEPTH: int static => 24
+
+        /// The fields every record starts with.
+        HEADER: LLVM.Type static => Types.structure([Types.i64, Types.i64, Types.pointer, Types.pointer, Types.i64])
+
+        // A record, with its type arguments, of which there can be any number.
+        _record_type(count: int) -> LLVM.Type static =>
+            Types.structure([Types.i64, Types.i64, Types.pointer, Types.pointer, Types.i64, LLVM.Type.ARRAY(count, _ARGUMENT)])
+
+        _ARGUMENT: LLVM.Type static => Types.structure([Types.i64, Types.pointer])
+
+        /// - module: where the records and the functions that read them go
+        /// - objects: the program's classes and traits
+        init(module: MODULE, objects: LLVM_OBJECTS) is
+            _module = module
+            _objects = objects
+            _records = MAP[LINK_KEY, string]()
+        si
+
+        /// The global holding the record of `trait_type`, whose address also
+        /// stands for it.
+        ///
+        /// - trait_type: a trait instance
+        of_trait(trait_type: CLASS_INSTANCE) -> string =>
+            _record(
+                "{_objects.names.type_label(trait_type)}.$trait",
+                LINK_KEY.of_class("$trait", trait_type),
+                KIND_REFERENCE,
+                trait_type.definition,
+                trait_type.arguments,
+                trait_type.type_map)
+
+        // The record of a type used as a type argument, or derived from.
+        _of_type(given: Type) -> string is
+            let type = if let inner = given.optional_inner_type /\ !inner.is_value_type then inner else given fi
+
+            if type.is_trait then
+                if let trait_type = _objects.trait_of(type) then
+                    return of_trait(trait_type)
+                fi
+            fi
+
+            let label = "{LLVM_NAMES.structural_label(type)}.$record"
+            let key = LINK_KEY.of_type("$record", type)
+
+            if type.is_object then
+                return _leaf(label, key, KIND_OBJECT)
+            elif type.is_value_type then
+                return _leaf(label, key, KIND_VALUE)
+            elif let generic: GENERIC = type.symbol, definition: Classy = generic.unspecialized_symbol then
+                return _record(label, key, KIND_REFERENCE, definition, type.arguments, generic.type_map)
+            elif let definition: Classy = type.symbol then
+                return _record(label, key, KIND_REFERENCE, definition, type.arguments, MAP[Symbol, Type]())
+            else
+                return _leaf(label, key, KIND_REFERENCE)
+            fi
+        si
+
+        _leaf(label: string, key: LINK_KEY, kind: long) -> string => _record(label, key, kind, null, [], MAP[Symbol, Type]())
+
+        _record(
+            label: string,
+            key: LINK_KEY,
+            kind: long,
+            definition: Classy?,
+            arguments: Collections.List[Type],
+            map: Collections.Map[Symbol, Type]
+        ) -> string is
+            let name mut = ""
+
+            if _records.try_get_value(key, name ref) then
+                return name
+            fi
+
+            name = _objects.names.claim(label, key)
+
+            // Kept before its parts are made, as a type can derive from a
+            // trait at itself.
+            _records[key] = name
+
+            _depth = _depth + 1
+
+            let values = LIST[LLVM.Value]()
+            let varies mut = false
+
+            for (i, argument) in arguments |> Ghul.Pipes.index() do
+                let variance = _variance_of(definition, i)
+
+                varies = varies \/ variance != 0L
+                values.add(LLVM.Value.AGGREGATE([Values.i64(variance), Values.global(_of_type(argument))], _ARGUMENT))
+            od
+
+            let ancestors = if let d = definition /\ _depth <= MOST_DEPTH then _ancestors(name, d, map) else Values.null_pointer fi
+
+            _depth = _depth - 1
+
+            let type = _record_type(values.count)
+
+            let record =
+                GLOBAL_VARIABLE(
+                    name,
+                    type,
+                    LLVM.Value.AGGREGATE(
+                        [
+                            Values.i64(kind),
+                            Values.i64(if varies then 1L else 0L fi),
+                            if let d = definition then Values.global(_objects.definition_id(d)) else Values.null_pointer fi,
+                            ancestors,
+                            Values.i64(long(values.count)),
+                            LLVM.Value.AGGREGATE(values.to_array(), LLVM.Type.ARRAY(values.count, _ARGUMENT))
+                        ],
+                        type),
+                    true)
+
+            record.linkage = Linkage.WEAK
+            record.alignment = 8
+
+            _module.add_global(record)
+
+            return name
+        si
+
+        _variance_of(definition: Classy?, index: int) -> long static =>
+            case definition?.get_argument_variance(index) ?? TypeVariance.INVARIANT
+            when TypeVariance.COVARIANT then VARIANCE_COVARIANT
+            when TypeVariance.CONTRAVARIANT then VARIANCE_CONTRAVARIANT
+            else 0L
+            esac
+
+        // The list of the records of the types `definition` derives from at
+        // `map`, or null where it derives from none but `object`.
+        _ancestors(name: string, definition: Classy, map: Collections.Map[Symbol, Type]) -> LLVM.Value is
+            let values = LIST[LLVM.Value]()
+
+            for ancestor in definition.ancestors do
+                if !ancestor.is_object then
+                    values.add(Values.global(_of_type(TYPE_MAPS.specialize(ancestor, map)!)))
+                fi
+            od
+
+            if values.count == 0 then
+                return Values.null_pointer
+            fi
+
+            values.add(Values.null_pointer)
+
+            let list_type = LLVM.Type.ARRAY(values.count, Types.pointer)
+            let list_name = "{name}.$ancestors"
+            let list = GLOBAL_VARIABLE(list_name, list_type, LLVM.Value.AGGREGATE(values.to_array(), list_type), true)
+
+            list.linkage = Linkage.WEAK
+            list.alignment = 8
+
+            _module.add_global(list)
+
+            return Values.global(list_name)
+        si
+
+        _field(block: BLOCK, record: LLVM.Value, place: int, type: LLVM.Type) -> LLVM.Value static =>
+            block.load(type, block.element_pointer(HEADER, record, [Values.i32(0), Values.i32(place)], true), 8)
+
+        /// Whether `wanted`, a trait's record, has a type parameter that
+        /// varies, as an `i1` computed in `block`.
+        varies(block: BLOCK, wanted: LLVM.Value) -> LLVM.Value =>
+            block.compare(IntegerPredicate.NE, _field(block, wanted, VARIES_FIELD, Types.i64), Values.i64(0L))
+
+        /// Whether `from` and `to` are records of instances of one declaration,
+        /// as an `i1` computed in `block`.
+        is_same_definition(block: BLOCK, from: LLVM.Value, to: LLVM.Value) -> LLVM.Value =>
+            block.compare(
+                IntegerPredicate.EQ,
+                _field(block, from, DEFINITION_FIELD, Types.pointer),
+                _field(block, to, DEFINITION_FIELD, Types.pointer))
+
+        /// Whether the type arguments of the record `from` convert to those of
+        /// `to`, a record of the same declaration, as an `i1` computed in
+        /// `block`.
+        arguments_convert(block: BLOCK, from: LLVM.Value, to: LLVM.Value) -> LLVM.Value =>
+            block.call(_arguments_convert_function(), [from, to, Values.i32(MOST_DEPTH)])!
+
+        // `$arguments_convert(from, to, depth)`: whether each type argument is
+        // the same or converts the way its parameter varies.
+        _arguments_convert_function() -> FUNCTION is
+            if let found = _arguments_convert then
+                return found
+            fi
+
+            let from = PARAMETER(Types.pointer, "from")
+            let to = PARAMETER(Types.pointer, "to")
+            let depth = PARAMETER(Types.i32, "depth")
+            let function = FUNCTION("$arguments_convert", Types.i1, [from, to, depth])
+
+            function.linkage = Linkage.INTERNAL
+            _arguments_convert = function
+
+            let converts = _converts_function()
+
+            let entry = function.add_block("entry")
+            let test = function.add_block("test")
+            let compare = function.add_block("compare")
+            let varied = function.add_block("varied")
+            let covariant = function.add_block("covariant")
+            let not_covariant = function.add_block("not_covariant")
+            let contravariant = function.add_block("contravariant")
+            let next = function.add_block("next")
+            let yes = function.add_block("yes")
+            let no = function.add_block("no")
+
+            let slot = entry.alloca(Types.i32, 4)
+            let count = entry.convert(LLVM.Conversion.TRUNCATE, _field(entry, to.value, COUNT_FIELD, Types.i64), Types.i32)
+            let deeper = entry.binary(LLVM.BinaryOperator.SUB, LLVM.IntegerFlags.NONE, depth.value, Values.i32(1))
+
+            entry.store(Values.i32(0), slot, 4)
+            entry.branch(entry.compare(IntegerPredicate.SGT, depth.value, Values.i32(0)), test, no)
+
+            test.branch(test.compare(IntegerPredicate.SLT, test.load(Types.i32, slot, 4), count), compare, yes)
+
+            let index = compare.load(Types.i32, slot, 4)
+            let from_argument = _argument(compare, from.value, index, 1, Types.pointer)
+            let to_argument = _argument(compare, to.value, index, 1, Types.pointer)
+            let variance = _argument(compare, to.value, index, 0, Types.i64)
+
+            compare.branch(compare.compare(IntegerPredicate.EQ, from_argument, to_argument), next, varied)
+
+            varied.branch(varied.compare(IntegerPredicate.EQ, variance, Values.i64(VARIANCE_COVARIANT)), covariant, not_covariant)
+            covariant.branch(covariant.call(converts, [from_argument, to_argument, deeper])!, next, no)
+            not_covariant.branch(not_covariant.compare(IntegerPredicate.EQ, variance, Values.i64(VARIANCE_CONTRAVARIANT)), contravariant, no)
+            contravariant.branch(contravariant.call(converts, [to_argument, from_argument, deeper])!, next, no)
+
+            next.store(next.binary(LLVM.BinaryOperator.ADD, LLVM.IntegerFlags.NONE, next.load(Types.i32, slot, 4), Values.i32(1)), slot, 4)
+            next.branch(test)
+
+            yes.return_value(Values.boolean(true))
+            no.return_value(Values.boolean(false))
+
+            _module.add_function(function)
+
+            return function
+        si
+
+        _argument(block: BLOCK, record: LLVM.Value, index: LLVM.Value, place: int, type: LLVM.Type) -> LLVM.Value static =>
+            block.load(
+                type,
+                block.element_pointer(_record_type(1), record, [Values.i32(0), Values.i32(ARGUMENTS_FIELD), index, Values.i32(place)], true),
+                8)
+
+        // `$type_converts(from, to, depth)`: whether a reference of the type
+        // `from` is one of the type `to`: the same type, `object`, an
+        // instance of the same declaration whose arguments convert, or
+        // something `from` derives from that converts.
+        _converts_function() -> FUNCTION is
+            if let found = _converts then
+                return found
+            fi
+
+            let from = PARAMETER(Types.pointer, "from")
+            let to = PARAMETER(Types.pointer, "to")
+            let depth = PARAMETER(Types.i32, "depth")
+            let function = FUNCTION("$type_converts", Types.i1, [from, to, depth])
+
+            function.linkage = Linkage.INTERNAL
+            _converts = function
+
+            let arguments_convert = _arguments_convert_function()
+
+            let entry = function.add_block("entry")
+            let different = function.add_block("different")
+            let to_object = function.add_block("to_object")
+            let declared = function.add_block("declared")
+            let same_definition = function.add_block("same_definition")
+            let derived = function.add_block("derived")
+            let test = function.add_block("test")
+            let up = function.add_block("up")
+            let next = function.add_block("next")
+            let yes = function.add_block("yes")
+            let no = function.add_block("no")
+
+            let cursor = entry.alloca(Types.pointer, 8)
+            let deeper = entry.binary(LLVM.BinaryOperator.SUB, LLVM.IntegerFlags.NONE, depth.value, Values.i32(1))
+
+            entry.branch(entry.compare(IntegerPredicate.EQ, from.value, to.value), yes, different)
+
+            different.branch(
+                different.compare(IntegerPredicate.EQ, _field(different, to.value, KIND_FIELD, Types.i64), Values.i64(KIND_OBJECT)),
+                to_object,
+                declared)
+
+            to_object.return_value(
+                to_object.compare(IntegerPredicate.NE, _field(to_object, from.value, KIND_FIELD, Types.i64), Values.i64(KIND_VALUE)))
+
+            let definition = _field(declared, from.value, DEFINITION_FIELD, Types.pointer)
+            let ancestors = _field(declared, from.value, ANCESTORS_FIELD, Types.pointer)
+
+            declared.store(ancestors, cursor, 8)
+
+            let has_definition = declared.compare(IntegerPredicate.NE, definition, Values.null_pointer)
+            let is_same = is_same_definition(declared, from.value, to.value)
+
+            declared.branch(
+                declared.binary(LLVM.BinaryOperator.AND, LLVM.IntegerFlags.NONE, has_definition, is_same),
+                same_definition,
+                derived)
+
+            same_definition.branch(same_definition.call(arguments_convert, [from.value, to.value, deeper])!, yes, derived)
+
+            let has_ancestors = derived.compare(IntegerPredicate.NE, ancestors, Values.null_pointer)
+            let may_go_deeper = derived.compare(IntegerPredicate.SGT, depth.value, Values.i32(0))
+
+            derived.branch(derived.binary(LLVM.BinaryOperator.AND, LLVM.IntegerFlags.NONE, has_ancestors, may_go_deeper), test, no)
+
+            let ancestor = test.load(Types.pointer, test.load(Types.pointer, cursor, 8), 8)
+
+            test.branch(test.compare(IntegerPredicate.EQ, ancestor, Values.null_pointer), no, up)
+
+            up.branch(up.call(function, [ancestor, to.value, deeper])!, yes, next)
+
+            next.store(next.element_pointer(Types.pointer, next.load(Types.pointer, cursor, 8), [Values.i32(1)], true), cursor, 8)
+            next.branch(test)
+
+            yes.return_value(Values.boolean(true))
+            no.return_value(Values.boolean(false))
+
+            _module.add_function(function)
+
+            return function
+        si
+    si
+si
