@@ -2562,16 +2562,26 @@ A bound can also be a **kind**:
 - `class`: a reference type
 - `struct`: a value type
 - `optional`: a type that can be absent
-- `init`: a type with an accessible parameterless constructor
+- `init`: a type with an accessible parameterless constructor. An abstract class doesn't satisfy it
 
 You can combine kinds with each other and with a type bound. Separate them with spaces, and don't put them in parentheses:
 
 ```ghul
-make[T: init]() -> T;
 find[T: class init](key: string) -> T;
 build[T: Named class init](name: string) -> T;
 build[T: Named /\ Sized class init](name: string) -> T;   // two bounds plus kinds
 ```
+
+If a type parameter has the `init` or `struct` constraint, you can construct it without arguments, as `T()`, or as `_()` if the context expects a `T`:
+
+```ghul
+make[T: init]() -> T => T();
+
+let xs = make[LIST[int]]();                  // calls LIST[int]'s own init()
+let n = make[int]();                         // 0
+```
+
+`T()` calls the parameterless `init` that the type argument declares. If the type argument is a value type that doesn't declare one, `T()` returns its default value. You can't pass arguments to it: `T(1)` is an error.
 
 The compiler also enforces the CLR kind constraints of an imported generic (`where T : class`, `struct`, `new()`), when it resolves a type argument.
 
