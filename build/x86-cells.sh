@@ -12,6 +12,9 @@
 # threads. A native compiler also builds its cells through one --fork-server,
 # which has to write the same bytes.
 #
+# A cell is a file, or a directory whose files are one cell that --cell-name
+# names after it. No later cell is built against a directory's cell.
+#
 # build/llvm-cells.sh builds the same scenarios through LLVM, and checks their
 # diagnostics too. One whose cells don't all compile is left to it.
 #
@@ -96,13 +99,19 @@ for scenario in "${scenarios[@]}"; do
     images=()
     failed=""
 
-    for source in "$dir"/*.ghul; do
+    for source in $(find "$dir" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d \) | sort); do
         name="$(basename "$source" .ghul)"
-        cells+=("$source")
+        named=()
+        files=("$source")
 
-        printf '%s\n' "${options[@]}" "${flags[@]}" --cell-link $(( ${#cells[@]} - 1 )) \
-            --x86-base "$(printf '0x%x' $(( first_address + ${#cells[@]} * 0x1000000 )))" -o "$work/$name" \
-            "@$scratch/libraries.rsp" "${cells[@]}" > "$work/$name.rsp"
+        if [ -d "$source" ]; then
+            named=(--cell-name "$name")
+            files=("$source"/*.ghul)
+        fi
+
+        printf '%s\n' "${options[@]}" "${flags[@]}" --cell-link ${#cells[@]} "${named[@]}" \
+            --x86-base "$(printf '0x%x' $(( first_address + (${#images[@]} + 2) * 0x1000000 )))" -o "$work/$name" \
+            "@$scratch/libraries.rsp" "${cells[@]}" "${files[@]}" > "$work/$name.rsp"
 
         if ! "${compiler[@]}" "@$work/$name.rsp" > "$work/$name.compile" 2>&1; then
             echo "FAILED: $scenario: $name did not build" >&2
@@ -112,6 +121,7 @@ for scenario in "${scenarios[@]}"; do
         fi
 
         images+=("$work/$name")
+        [ -d "$source" ] || cells+=("$source")
     done
 
     if [ -z "$failed" ]; then

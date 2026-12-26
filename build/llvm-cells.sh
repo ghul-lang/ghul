@@ -18,6 +18,9 @@
 # runtime sources both, is read from libraries/ghul-runtime, or from
 # GHUL_RUNTIME.
 #
+# A cell is a file, or a directory whose files are one cell that --cell-name
+# names after it. No later cell is built against a directory's cell.
+#
 # A scenario's types.expected, where it has one, holds a line for each cell: its
 # name, and the type its .cells.json gives for the value it ends on.
 #
@@ -71,6 +74,11 @@ trap 'rm -rf "$scratch"' EXIT
 } > "$scratch/libraries.rsp"
 
 scenarios=("$@")
+
+# The files and directories that are a scenario's cells, in order.
+cells_of() {
+    find "$1" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d \) | sort
+}
 
 # Builds a scenario's cells again through a fork server, and compares each
 # module and its .symbols and .cells.json with the ones a separate process
@@ -215,6 +223,7 @@ check_scenario() {
     mkdir -p "$work"
 
     cells=()
+    loaded=()
     objects=()
     built=true
     flags=()
@@ -223,19 +232,24 @@ check_scenario() {
         read -ra flags < "$dir/flags"
     fi
 
-    for source in $(ls "$dir"/*.ghul | sort); do
-        cells+=("$source")
+    for source in $(cells_of "$dir"); do
         name="$(basename "$source" .ghul)"
+        named=()
+        files=("$source")
 
-        printf '%s\n' --target llvm "${flags[@]}" --cell-link $(( ${#cells[@]} - 1 )) \
+        if [ -d "$source" ]; then
+            named=(--cell-name "$name")
+            files=("$source"/*.ghul)
+        fi
+
+        printf '%s\n' --target llvm "${flags[@]}" --cell-link ${#cells[@]} "${named[@]}" \
             --llvm-output "$work/$name.ll" --llvm-no-link -o "$work/$name.out" \
-            "@$scratch/libraries.rsp" "${cells[@]}" > "$work/$name.rsp"
+            "@$scratch/libraries.rsp" "${cells[@]}" "${files[@]}" > "$work/$name.rsp"
 
         compiled=true
         "${compiler[@]}" "@$work/$name.rsp" > "$work/$name.compile" 2>&1 || compiled=false
 
         if ! $compiled && [ -f "$dir/diagnostics.expected" ]; then
-            unset 'cells[-1]'
             continue
         fi
 
@@ -248,6 +262,8 @@ check_scenario() {
         fi
 
         objects+=("$work/$name.so")
+        loaded+=("$source")
+        [ -d "$source" ] || cells+=("$source")
     done
 
     if ! $built; then
@@ -255,7 +271,7 @@ check_scenario() {
     fi
 
     if [ -f "$dir/diagnostics.expected" ]; then
-        for source in $(ls "$dir"/*.ghul | sort); do
+        for source in $(cells_of "$dir"); do
             grep -E ': (error|warn): ' "$work/$(basename "$source" .ghul).compile" | grep "^$dir/" | sed "s#$dir/##g"
         done > "$work/diagnostics.out"
 
@@ -271,7 +287,7 @@ check_scenario() {
     fi
 
     if [ -f "$dir/types.expected" ]; then
-        for source in "${cells[@]}"; do
+        for source in "${loaded[@]}"; do
             name="$(basename "$source" .ghul)"
             echo "$name $(grep -o "{\"cell\":\"$name\"[^}]*}" "$work/$name.cells.json" | sed -nE 's/.*"type":"(([^"\\]|\\.)*)".*/\1/p')" | sed 's/ $//'
         done > "$work/types.out"
@@ -318,7 +334,7 @@ check_scenario() {
         echo "FAILED: $scenario: exited $status" >&2
         cat "$work/run.diff" "$work/run.err" 2>/dev/null | head -40 >&2
         return 1
-    elif [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server "$work" "${cells[@]}"; then
+    elif [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server "$work" "${loaded[@]}"; then
         echo "FAILED: $scenario: a fork server builds the cells differently" >&2
         return 1
     else
