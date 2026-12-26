@@ -41,10 +41,14 @@
 #      link, then ci-native and ci-native-all, with ghul-test from
 #      GHUL_TEST, else its Native AOT release, fetched
 #  11. the formatter round trip
+#  12. the objects that C and C++ programs link, with each of gcc, clang and
+#      g++ that this machine has; SKIP in the table where it has none
+#  13. the scenarios in cell-tests, built through LLVM and loaded into the cell
+#      host from the newest ghul-llvm release, fetched
 #
 # Downloads are cached under ${XDG_CACHE_HOME:-~/.cache}/ghul-native-gate.
 # Needs git, curl and Node.js 24.23 or later (for the WebAssembly tests); no
-# .NET and no C toolchain. The .NET-only suites (the .NET bootstrap, the
+# .NET, and a C compiler only for step 12. The .NET-only suites (the .NET bootstrap, the
 # dotnet-only integration tests, the cross-assembly tests,
 # and the analysis tests whose fixtures are .NET assemblies) are left to CI.
 
@@ -116,6 +120,10 @@ trap finish EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
+# What a step's function returns when this machine lacks what it needs. The
+# table then shows the step as skipped, and the gate goes on.
+skipped=77
+
 # A step's function runs as part of an || list, where set -e is off, so
 # each command in one that can fail returns its status itself.
 step() {
@@ -133,6 +141,8 @@ step() {
     local elapsed=$(( $(date +%s) - start ))
     if [ "$status" -eq 0 ]; then
         summary+=("$(printf '  [OK  %2d] %-28s %4ds' "$n" "$name" "$elapsed")")
+    elif [ "$status" -eq "$skipped" ]; then
+        summary+=("$(printf '  [SKIP %2d] %-28s this machine lacks what it needs' "$n" "$name")")
     else
         summary+=("$(printf '  [FAIL %2d] %-28s %4ds (status %d)' "$n" "$name" "$elapsed" "$status")")
         return "$status"
@@ -286,6 +296,27 @@ format_round_trip() {
     GHUL_COMPILER="$(tested_compiler)" build/format-round-trip.sh
 }
 
+object_tests() {
+    local compiler
+    compiler="$(tested_compiler)" || return 1
+    if ! command -v gcc > /dev/null 2>&1 && ! command -v clang > /dev/null 2>&1; then
+        echo "skipped: neither gcc nor clang is on the PATH"
+        return "$skipped"
+    fi
+    build/llvm-objects.sh "$compiler"
+}
+
+cell_scenarios() {
+    local compiler tag host
+    compiler="$(tested_compiler)" || return 1
+    tag="$(build/library-tag.sh ghul-llvm)" || return 1
+    host="$cache/host/$tag/ghul-llvm-host-${triple%-musl}-gnu"
+    if [ ! -x "$host/bin/ghul-host" ]; then
+        build/ghul-llvm-host.sh "$cache/host/$tag" > /dev/null || return 1
+    fi
+    build/llvm-cells.sh "$compiler" "$(cd "$(dirname "$GHUL_LLVM")/.." && pwd)" "$host"
+}
+
 echo "=== Steps 1 and 2: ghul-llvm and the libraries ==="
 use_ghul_llvm
 use_libraries
@@ -299,3 +330,5 @@ step 8 "analysis tests" analysis_tests
 step 9 "WebAssembly engine check" engine_check
 step 10 "integration tests" integration_tests
 step 11 "format round trip" format_round_trip
+step 12 "object tests" object_tests
+step 13 "cell scenarios" cell_scenarios

@@ -124,7 +124,7 @@ for scenario in "${scenarios[@]}"; do
             COLLECT_EVERY=$every timeout 300 "$built/cell_loader" "${images[@]}" > "$work/run.out" 2> "$work/run.err"
             status=$?
 
-            if [ "$status" -ne 0 ] || ! diff -u "$dir/run.expected" "$work/run.out" > "$work/run.diff"; then
+            if ! diff -u "$dir/run.expected" "$work/run.out" > "$work/run.diff" || [ "$status" -ne 0 ]; then
                 echo "FAILED: $scenario: exited $status with COLLECT_EVERY=$every" >&2
                 cat "$work/run.diff" "$work/run.err" 2>/dev/null | head -40 >&2
                 failed=1
