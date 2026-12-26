@@ -2562,7 +2562,7 @@ A bound can also be a **kind**:
 - `class`: a reference type
 - `struct`: a value type
 - `optional`: a type that can be absent
-- `init`: a type with an accessible parameterless constructor. An abstract class doesn't satisfy it
+- `init`: a type with an accessible parameterless constructor. An abstract class, an array and a function type don't satisfy it
 
 You can combine kinds with each other and with a type bound. Separate them with spaces, and don't put them in parentheses:
 
