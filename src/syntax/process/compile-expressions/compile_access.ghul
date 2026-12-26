@@ -45,6 +45,16 @@ namespace Syntax.Process is
         _deferred_operator_value: IR.Values.Value?
         _unreturnable_unwraps: Collections.LIST[Trees.Expressions.UNWRAP]
 
+        // How many walks that only find an assignment target's type are in
+        // progress. The walk that compiles the target follows, and finds
+        // each optional the target unwraps already narrowed by this one.
+        assignment_target_probe_depth: int public
+
+        // The `!`s of an assignment target that the walk finding its type
+        // found an optional to unwrap at, so the walk that compiles the
+        // target neither reports them as redundant nor drops their check.
+        _unwraps_needed_by_target: Collections.SET[Trees.Expressions.UNWRAP]
+
         init(
             logger: Logger,
             symbol_table: Semantic.SYMBOL_TABLE,
@@ -74,6 +84,7 @@ namespace Syntax.Process is
             _type_arg_placeholder_registry = type_arg_placeholder_registry
             _flow = flow
             _unreturnable_unwraps = Collections.LIST[Trees.Expressions.UNWRAP]()
+            _unwraps_needed_by_target = Collections.SET[Trees.Expressions.UNWRAP]()
             _condition_analyzer = condition_analyzer
             _task_conversion = task_conversion
             _build_flags = build_flags
@@ -1420,9 +1431,28 @@ namespace Syntax.Process is
             fi
         si
 
+        // A later walk of the same target finds it again, so only a walk that
+        // finds the target's type starts afresh.
+        _is_needed_by_target(unwrap: Trees.Expressions.UNWRAP) -> bool is
+            if assignment_target_probe_depth > 0 then
+                _unwraps_needed_by_target.remove(unwrap)
+                return false
+            fi
+
+            return _unwraps_needed_by_target.contains(unwrap)
+        si
+
+        _note_needed_by_target(unwrap: Trees.Expressions.UNWRAP) is
+            if assignment_target_probe_depth > 0 then
+                _unwraps_needed_by_target.add(unwrap)
+            fi
+        si
+
         visit_unwrap(unwrap: Trees.Expressions.UNWRAP) is
             unwrap.propagation = null
             unwrap.unreturnable_error = null
+
+            let is_needed_by_target = _is_needed_by_target(unwrap)
 
             let need_store = unwrap.value? /\ isa Need.STORE(unwrap.value)
 
@@ -1546,6 +1576,8 @@ namespace Syntax.Process is
                     let left_value = unwrap_left_value
 
                     if left_value.type!.is_optional then
+                        _note_needed_by_target(unwrap)
+
                         let checked_value = REFERENCE_NULL_CHECK(left_value, left_value.type!)
                         unwrap.compile_expressions_state.value = TYPE_WRAPPER(left_value.type!.as_non_optional(), checked_value)
                     elif value_member? /\ left_value.type!.find_member("has_value")? then
@@ -1554,6 +1586,8 @@ namespace Syntax.Process is
                         // layer, so `!` re-asserts it and is never
                         // redundant.
                         unwrap.compile_expressions_state.value = left_value
+                    elif is_needed_by_target then
+                        unwrap.compile_expressions_state.value = TYPE_WRAPPER(left_value.type!, REFERENCE_NULL_CHECK(left_value, left_value.type!))
                     else
                         let target = _visitor.try_get_narrowing_target(unwrap.left)
                         let declared = if target? then _flow.declared_type_of(target) else null fi
@@ -1605,7 +1639,9 @@ namespace Syntax.Process is
                 then
                     let unwrap_target = _visitor.try_get_narrowing_target(unwrap.left)
 
-                    if unwrap_target? /\ _flow.is_non_null(unwrap_target) /\ _flow.symbol_fact_validated(unwrap_target) then
+                    if !unwrap_target? \/ !_flow.is_non_null(unwrap_target) \/ !_flow.symbol_fact_validated(unwrap_target) then
+                        _note_needed_by_target(unwrap)
+                    elif !is_needed_by_target then
                         _logger.warn(
                             unwrap.location,
                             "redundant-unwrap",
@@ -2501,6 +2537,7 @@ namespace Syntax.Process is
             od
 
             _unreturnable_unwraps.clear()
+            _unwraps_needed_by_target.clear()
         si
 
         // What a failed `u!` throws, and how to read what it holds from the
