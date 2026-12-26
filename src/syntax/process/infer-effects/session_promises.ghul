@@ -1,0 +1,123 @@
+namespace Syntax.Process is
+    use Function = Semantic.Symbols.Function
+
+    // A function that has to store nothing, and what to call it.
+    struct BROKEN_PROMISE(function: Function public, name: string public)
+
+    // Which functions store nothing in a session as it stands, with only the
+    // cells compiled so far.
+    //
+    // EFFECTS takes every method of a cell's class as one that a later cell
+    // can override with anything, so it proves almost none of them. That is
+    // right for code nothing promised to it, and wrong for judging a promise:
+    // an operator, a member of a `pure` type or an override of a `pure` member
+    // would always be rejected. A promise is judged here instead. Every build
+    // of a later cell judges the earlier cells' promises again, and rejects an
+    // override that breaks one, so code compiled earlier can rely on them.
+    class SESSION_PROMISES is
+        _facts: Collections.MutableMap[Function, STORE_FREE_FACTS]
+        _unsafe: Collections.SET[Function]?
+        _broken: Collections.MAP[Function, BROKEN_PROMISE]
+
+        init(facts: Collections.MutableMap[Function, STORE_FREE_FACTS]) is
+            _facts = facts
+            _broken = Collections.MAP[Function, BROKEN_PROMISE]()
+        si
+
+        // Whether `function`, a root, stores nothing as the session stands.
+        is_kept(function: Function) -> bool =>
+            _facts.contains_key(function) /\ !_solved.contains(function)
+
+        // Few cells have a promise that the program's own solve can't prove,
+        // so this is solved when the first is asked for.
+        _solved: Collections.SET[Function] is
+            if let solved = _unsafe then
+                return solved
+            fi
+
+            let result = STORE_FREE_FIXPOINT.of_session_as_it_stands().solve(_facts).unsafe
+
+            _unsafe = result
+
+            return result
+        si
+
+        // Finds the override in a later cell that makes `function` store
+        // something, and notes that it breaks that function's promise. Returns
+        // whether there is one. `name` is what to call `function`.
+        blame_later_cell(function: Function, name: string) -> bool is
+            let root = cast Function(function.root_specialized_from)
+
+            if let culprit = later_cell_culprit(root) then
+                if !_broken.contains_key(culprit) then
+                    _broken[culprit] = BROKEN_PROMISE(root, name)
+                fi
+
+                return true
+            fi
+
+            return false
+        si
+
+        // The override in a later cell that makes `function`, a root, store
+        // something.
+        later_cell_culprit(function: Function) -> Function? is
+            let flags = IoC.CONTAINER.instance.build_flags
+            let root = cast Function(function.root_specialized_from)
+            let seen = Collections.SET[Function]([root])
+            let queue = Collections.LIST[Function]([root])
+            let next mut = 0
+
+            while next < queue.count do
+                let current = queue[next]
+
+                next = next + 1
+
+                if flags.is_earlier_cell(root.location.file_name, current.location.file_name) then
+                    return current
+                fi
+
+                for reached in _reached_from(current) do
+                    if _solved.contains(reached) /\ seen.add(reached) then
+                        queue.add(reached)
+                    fi
+                od
+            od
+
+            return null
+        si
+
+        // The promise from an earlier cell that `function` breaks.
+        broken_by(function: Function) -> BROKEN_PROMISE? is
+            let root = cast Function(function.root_specialized_from)
+
+            return if _broken.contains_key(root) then _broken[root] else null fi
+        si
+
+        // The functions that calling `function` can run, less those whose
+        // declaration as pure is trusted there.
+        _reached_from(function: Function) -> Collections.List[Function] is
+            let result = Collections.LIST[Function]()
+
+            if let overriders = function.reached_overriders then
+                for symbol in overriders do
+                    if let overrider: Function = symbol /\ !(overrider.is_declared_pure /\ function.is_promised_read) then
+                        result.add(overrider)
+                    fi
+                od
+            fi
+
+            if _facts.contains_key(function) then
+                for callees in [_facts[function].callees, _facts[function].construction_callees] do
+                    for callee in callees do
+                        if !callee.is_declared_pure then
+                            result.add(callee)
+                        fi
+                    od
+                od
+            fi
+
+            return result
+        si
+    si
+si

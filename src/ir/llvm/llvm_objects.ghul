@@ -920,6 +920,91 @@ namespace IR.LLVMTarget is
             od
         si
 
+        /// Records, while discovering, a call to the virtual class method
+        /// `method`, generic in its own right, in a build whose cells are
+        /// loaded into one process. The receiver can be of a class that only
+        /// another cell makes values of, so every override the cells so far
+        /// declare is one of the program's classes and is reached.
+        ///
+        /// - method: the class method called
+        /// - through: the class instance the call goes through
+        /// - arguments: the method's own type arguments at the call
+        note_generic_virtual_call(method: Function, through: CLASS_INSTANCE, arguments: Type[]) is
+            note_generic_call(method, through, arguments)
+
+            if _is_built \/ !reach? then
+                return
+            fi
+
+            _reach_generic(through, method, arguments)
+            _reach_overrides(_plan.root_class_method(method), method, arguments)
+        si
+
+        _reach_overrides(of: Function, method: Function, arguments: Type[]) is
+            if let overriders = of.overriders then
+                for overrider in overriders do
+                    if let override: Function = overrider.root_specialized_from, owner: Classy = override.owner then
+                        if !owner.is_generic /\ !owner.is_trait then
+                            if let type = class_of(owner, MAP[Symbol, Type]()) then
+                                _reach_generic(type, method, arguments)
+                            fi
+                        fi
+
+                        _reach_overrides(override, method, arguments)
+                    fi
+                od
+            fi
+        si
+
+        /// The methods a call to `selector`, whose row is for a class method
+        /// generic in its own right, can run on a value of a class this cell
+        /// knows, each with the global that a class running it lists.
+        ///
+        /// - selector: the method's row
+        generic_overrides(selector: TRAIT_SELECTOR) -> LIST[(id: string, implementation: FUNCTION_INSTANCE)] is
+            let result = LIST[(id: string, implementation: FUNCTION_INSTANCE)]()
+
+            for implementation in _plan.implementations(selector, id => true) do
+                if let owner: Classy = implementation.definition.owner, type = class_of(owner, implementation.type_map) then
+                    result.add((id = _generic_override_id(type, implementation.definition), implementation = implementation))
+                fi
+            od
+
+            return result
+        si
+
+        /// The global that stands for the class method `method`, generic in its
+        /// own right, and for whatever it overrides: a class lists what it
+        /// runs for the method under it.
+        ///
+        /// - method: the class method called
+        generic_method_id(method: Function) -> string is
+            let root = _plan.root_class_method(method)
+
+            return _identity("{names.cell_label(FUNCTION_INSTANCE(root, MAP[Symbol, Type]()))}.$generic_method", LINK_KEY.of_symbol("$generic_method", root))
+        si
+
+        _generic_override_id(type: CLASS_INSTANCE, method: Function) -> string =>
+            _identity("{names.type_label(type)}.{names.cell_label(FUNCTION_INSTANCE(method, type.type_map))}.$override", LINK_KEY.of_member("$override", type, method))
+
+        // Where cells are loaded into one process, a call to a virtual method
+        // generic in its own right can't read a function from a table: a cell
+        // that builds a class can't know the type arguments other cells call
+        // the method at. So a class lists, after its traits, which override it
+        // runs for each such method, and the call picks its own instantiation
+        // of that override.
+        _generic_method_entries(type: CLASS_INSTANCE, pair_type: LLVM.Type) -> LIST[LLVM.Value] is
+            let result = LIST[LLVM.Value]()
+
+            if CELL_LINK.is_active /\ is_object_type(type) then
+                for (root, owner, method) in _plan.generic_methods_of(type) do
+                    result.add(LLVM.Value.AGGREGATE([Values.global(generic_method_id(root)), Values.global(_generic_override_id(owner, method))], pair_type))
+                od
+            fi
+
+            return result
+        si
+
         _reach_generic(type: CLASS_INSTANCE, method: Function, arguments: Type[]) is
             if let implementation = _plan.generic_implementation(type, method, arguments) then
                 reach!(implementation)
@@ -1604,8 +1689,9 @@ namespace IR.LLVMTarget is
             let traits = _plan.all_traits_of(type)
             let pair_type = Types.structure([Types.pointer, Types.pointer])
             let pairs = _variance_entries(type, pair_type)
+            let generic_methods = _generic_method_entries(type, pair_type)
 
-            if traits.count == 0 /\ pairs.count == 0 then
+            if traits.count == 0 /\ pairs.count == 0 /\ generic_methods.count == 0 then
                 return Values.null_pointer
             fi
 
@@ -1631,6 +1717,7 @@ namespace IR.LLVMTarget is
                 pairs.add(LLVM.Value.AGGREGATE([Values.global(_trait_id_name(trait_type)), Values.global(table_name)], pair_type))
             od
 
+            pairs.add_range(generic_methods)
             pairs.add(LLVM.Value.AGGREGATE([Values.null_pointer, Values.null_pointer], pair_type))
 
             let list_type = LLVM.Type.ARRAY(pairs.count, pair_type)

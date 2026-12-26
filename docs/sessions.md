@@ -51,6 +51,10 @@ In a session, the compiler also treats classes as open when it reasons about dis
 
 Unions and their variants are the exception. A type can't inherit from a union, and a later cell can't add members to an earlier cell's union or variant with `partial`, or implement a trait for one with `impl`: the compiler reports an error where the block is written. So in a session the compiler keeps the store-free proofs and the narrowings that last across calls for a union's methods, as it does in an ordinary build.
 
+A promise to be `pure` also binds later cells. A cell can declare a `pure` class, an operator such as `=~`, or a method that overrides a `pure` one, under the same rules as in an ordinary build. The compiler judges the promise against the overrides that exist so far. If a later cell then overrides a method that the promise depends on, that override must be provably store-free. Declaring it `pure` isn't enough, unless the overridden method is itself declared `pure`. Otherwise the compiler reports an `impure-override-of-pure` error at the override in the later cell. A class that you declare `open` keeps the stricter rule that it has in an ordinary build: you must declare each member that can be overridden `pure`.
+
+Properties without a body are another exception. When a cell reads a property such as `label: string?`, the compiler relies on the read not storing anything, so `if s.label? then s.label.length` compiles as it does in an ordinary build. A later cell can override the property, but its getter must be declared `pure` or be provably store-free. Otherwise the compiler reports an error at the override. This doesn't apply to a class that you declare `open`.
+
 The cells are compiled against the cells before them only for these closed-hierarchy decisions. A name that any cell declares is visible to every other cell, as under `--cells`.
 
 `--cell-link <n>` builds one cell of a session whose cells are separate objects. Each cell is compiled on its own, and loaded into one running process after the cells before it. This is for the native target, with `ghul-llvm --emit=cell` and its cell host.
@@ -59,6 +63,7 @@ The cells are compiled against the cells before them only for these closed-hiera
 - A later cell can call a function whose signature an earlier cell inferred. The function keeps the signature that the earlier cell inferred from its own code, and a call in a later cell doesn't change it.
 - The compiler reports warnings only for the last cell, because it reported the earlier cells' warnings when it built each of them. A warning that the compiler reports while it reads a file, such as for a deprecated octal escape, is reported again.
 - The last cell's definitions are exported for later cells. Its entry is the entry that the host runs.
+- A cell can start with a `namespace` line, or have namespace blocks. Those namespaces go inside the cell's own, so if `shapes.ghul` starts with `namespace Geometry`, a later cell writes `use shapes.Geometry.SQUARE`.
 - A cell that only defines things doesn't have an entry to run, and the compiler doesn't report a missing entry.
 - A cell's final expression is not returned as an exit status. When the final expression has a value, the entry writes the value to standard output as `Ghul.inspect` shows it. The value follows one byte U+0002 at the start of a line, and is followed by a newline. A host or front end finds the value by that mark.
 - If the host asks for the session feature `counted-value`, the entry instead writes these in one write: U+0005, the value's length in UTF-16 code units as ten decimal digits, a colon, the value, and a newline. The host reads exactly that many code units, so the value can span lines, and output from a thread that the cell started can't appear inside it.
@@ -72,6 +77,8 @@ These are not supported across cells, and each is reported where it is written:
 
 - a type test or cast against an array type
 - a call to a trait method that is itself generic
+
+A later cell can override a class's generic method, and calls that the later cell makes run the override. Code that an earlier cell compiled can't run it, because the override wasn't there to compile for the call's type arguments. The runtime throws a `NotSupportedException` that names the method.
 
 `--cell-link 0` compiles the first cell.
 

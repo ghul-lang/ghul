@@ -44,6 +44,10 @@ namespace Syntax.Process is
     // writes through one happen at arbitrary times from outside, which
     // the promise does not cover.
     //
+    // In a session, each of these promises is judged as the session stands,
+    // and a later cell's override that breaks one made in an earlier cell is
+    // reported where it is written. See SESSION_PROMISES.
+    //
     // The property visit enforces the stable-override contract: a
     // property overriding a declared-stable base must itself be
     // stable — declared, or self-stable by the classifier for both
@@ -90,9 +94,11 @@ namespace Syntax.Process is
 
             _storing_overrides.check(function, function_symbol)
 
+            let name = if function.for_property? then function.for_property.name!.name else function_symbol.name fi
+
             if
                 _is_standard_operator(function_symbol) /\
-                !EFFECTS.keeps_store_free_promise(function_symbol) /\
+                !_keeps_promise(function_symbol, name) /\
                 !_only_a_caller_decides(function_symbol)
             then
                 _logger.error(
@@ -144,7 +150,7 @@ namespace Syntax.Process is
                 owner.is_pure /\
                 !_is_exempt_from_type_purity(function, function_symbol)
             then
-                if !EFFECTS.keeps_store_free_promise(function_symbol) then
+                if !_keeps_promise(function_symbol, name) then
                     let kind = _kind_word(owner)
                     let direction = if function.is_assign_accessor then "assign" else "read" fi
 
@@ -182,7 +188,13 @@ namespace Syntax.Process is
 
             let overridees = function_symbol.overridees
 
-            if !overridees? \/ EFFECTS.keeps_store_free_promise(function_symbol) then
+            if !overridees? then
+                return
+            fi
+
+            if _keeps_promise(function_symbol, name) then
+                _check_earlier_promise(function_symbol, _quoted_override_subject(function, function_symbol), anchor)
+
                 return
             fi
 
@@ -213,6 +225,8 @@ namespace Syntax.Process is
                     return
                 fi
             od
+
+            _check_earlier_promise(function_symbol, _quoted_override_subject(function, function_symbol), anchor)
         si
 
         visit(property: Definitions.PROPERTY) is
@@ -258,7 +272,7 @@ namespace Syntax.Process is
 
             let getter = property_symbol.read_function
 
-            if !(getter? /\ (getter.is_unreached \/ EFFECTS.keeps_store_free_promise(getter))) then
+            if !(getter? /\ (getter.is_unreached \/ _keeps_promise(getter, property_symbol.name))) then
                 for base in pure_overridees do
                     if isa Semantic.Symbols.Property(base) then
                         let base_property = cast Semantic.Symbols.Property(base)
@@ -278,9 +292,17 @@ namespace Syntax.Process is
                 od
             fi
 
+            if getter? /\ !getter.is_unreached /\ _check_earlier_promise(getter, "'{property_symbol.name}'", property.name!.location) then
+                return
+            fi
+
+            if getter? /\ !getter.is_unreached /\ !_check_earlier_auto_property(property_symbol, getter, property.name!.location) then
+                return
+            fi
+
             let setter = property_symbol.assign_function
 
-            if setter? /\ !setter.is_unreached /\ !EFFECTS.keeps_store_free_promise(setter) then
+            if setter? /\ !setter.is_unreached /\ !_keeps_promise(setter, property_symbol.name) then
                 for base in pure_overridees do
                     if isa Semantic.Symbols.Property(base) then
                         let base_property = cast Semantic.Symbols.Property(base)
@@ -334,6 +356,96 @@ namespace Syntax.Process is
             od
         si
 
+        // Whether `property` can stand in for the auto properties of earlier
+        // cells that it overrides. Those cells' code was compiled to rely on a
+        // read of one storing nothing. Each cell's code is judged again with
+        // this override, so it has to be one that EFFECTS can rely on, and not
+        // only one that keeps its promise as the session stands.
+        _check_earlier_auto_property(property: Semantic.Symbols.Property, getter: Semantic.Symbols.Function, at: LOCATION) -> bool is
+            let promised = _promised_overridee(property, property, Collections.SET[Semantic.Symbols.Symbol]())
+
+            if !promised? \/ EFFECTS.is_store_free(getter) then
+                return true
+            fi
+
+            _logger.error(
+                at,
+                "impure-override-of-pure", "'{property.name}' overrides a property that code in an earlier cell can rely on, so must be declared pure or provably store-free",
+                promised.location,
+                "property declared in an earlier cell here"
+            )
+
+            return false
+        si
+
+        // The auto property of an earlier cell than `property` is in that
+        // `at` overrides, directly or through others.
+        _promised_overridee(
+            property: Semantic.Symbols.Property,
+            at: Semantic.Symbols.Property,
+            seen: Collections.SET[Semantic.Symbols.Symbol]
+        ) -> Semantic.Symbols.Property? is
+            if let overridees = at.overridees then
+                for symbol in overridees do
+                    if let base: Semantic.Symbols.Property = symbol.root_specialized_from /\ seen.add(base) then
+                        if
+                            (base.read_function?.is_promised_read ?? false) /\
+                            IoC.CONTAINER.instance.build_flags.is_earlier_cell(base.location.file_name, property.location.file_name)
+                        then
+                            return base
+                        fi
+
+                        if let found = _promised_overridee(property, base, seen) then
+                            return found
+                        fi
+                    fi
+                od
+            fi
+
+            return null
+        si
+
+        // Whether `function` keeps its promise, or an override in a later cell
+        // of the session breaks it: that is reported at the override, as the
+        // cell the promise is in has been compiled and can't be changed.
+        _keeps_promise(function: Semantic.Symbols.Function, name: string) -> bool =>
+            EFFECTS.keeps_store_free_promise(function) \/
+            (EFFECTS.session_promises?.blame_later_cell(function, _qualify(function, name)) ?? false)
+
+        _qualify(function: Semantic.Symbols.Function, name: string) -> string =>
+            if let owner = _owner_classy(function) then "{owner.name}.{name}" else name fi
+
+        // Reports `function` if it breaks a promise that an earlier cell made.
+        // Returns whether it does.
+        _check_earlier_promise(function: Semantic.Symbols.Function, subject: string, at: LOCATION) -> bool is
+            let broken = EFFECTS.session_promises?.broken_by(function)
+
+            if !broken? then
+                return false
+            fi
+
+            let promised = broken.function
+
+            let overridden =
+                if let overridees = function.overridees then overridees |> Ghul.Pipes.any(o => o.root_specialized_from == promised) else false fi
+
+            let message =
+                if overridden then
+                    "{subject} overrides '{broken.name}', which must be pure, so must be provably store-free"
+                else
+                    "{subject} must be provably store-free, because '{broken.name}' must be pure and can call it"
+                fi
+
+            _logger.error(
+                at,
+                "impure-override-of-pure", message,
+                promised.location,
+                "declared in an earlier cell here"
+            )
+
+            return true
+        si
+
         _is_standard_operator(function_symbol: Semantic.Symbols.Function) -> bool =>
             function_symbol.name =~ "=~" \/ function_symbol.name =~ "<>" \/ function_symbol.name =~ "~"
 
@@ -366,6 +478,12 @@ namespace Syntax.Process is
             fi
 
             return "the read accessor of the indexer"
+        si
+
+        _quoted_override_subject(function: Definitions.FUNCTION, symbol: Semantic.Symbols.Function) -> string is
+            let subject = _override_subject(function, symbol)
+
+            return if function.for_indexer? then subject else "'{subject}'" fi
         si
 
         _is_exempt_from_type_purity(function: Definitions.FUNCTION, symbol: Semantic.Symbols.Function) -> bool =>
