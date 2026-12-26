@@ -78,7 +78,7 @@ These are not supported across cells, and each is reported where it is written:
 - a type test or cast against an array type
 - a call to a trait method that is itself generic
 
-A later cell can override a class's generic method, and calls that the later cell makes run the override. Code that an earlier cell compiled can't run it, because the override wasn't there to compile for the call's type arguments. The call throws a `NotSupportedException` that names the method.
+A later cell can override a class's generic method, and calls that the later cell makes run the override. Code that an earlier cell compiled can't run it, because the override wasn't there to compile for the call's type arguments. The runtime throws a `NotSupportedException` that names the method.
 
 `--cell-link 0` compiles the first cell.
 
