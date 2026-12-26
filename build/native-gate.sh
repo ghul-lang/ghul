@@ -42,7 +42,7 @@
 #      GHUL_TEST, else its Native AOT release, fetched
 #  11. the formatter round trip
 #  12. the objects that C and C++ programs link, with each of gcc, clang and
-#      g++ that this machine has, or skipped where it has none
+#      g++ that this machine has; SKIP in the table where it has none
 #  13. the scenarios in cell-tests, built through LLVM and loaded into the cell
 #      host from the newest ghul-llvm release, fetched
 #
@@ -120,6 +120,10 @@ trap finish EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
+# What a step's function returns when this machine lacks what it needs. The
+# table then shows the step as skipped, and the gate goes on.
+skipped=77
+
 # A step's function runs as part of an || list, where set -e is off, so
 # each command in one that can fail returns its status itself.
 step() {
@@ -137,6 +141,8 @@ step() {
     local elapsed=$(( $(date +%s) - start ))
     if [ "$status" -eq 0 ]; then
         summary+=("$(printf '  [OK  %2d] %-28s %4ds' "$n" "$name" "$elapsed")")
+    elif [ "$status" -eq "$skipped" ]; then
+        summary+=("$(printf '  [SKIP %2d] %-28s this machine lacks what it needs' "$n" "$name")")
     else
         summary+=("$(printf '  [FAIL %2d] %-28s %4ds (status %d)' "$n" "$name" "$elapsed" "$status")")
         return "$status"
@@ -295,7 +301,7 @@ object_tests() {
     compiler="$(tested_compiler)" || return 1
     if ! command -v gcc > /dev/null 2>&1 && ! command -v clang > /dev/null 2>&1; then
         echo "skipped: neither gcc nor clang is on the PATH"
-        return 0
+        return "$skipped"
     fi
     build/llvm-objects.sh "$compiler"
 }
