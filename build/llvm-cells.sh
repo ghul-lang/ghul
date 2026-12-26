@@ -37,6 +37,8 @@
 # has a library file changed while it runs, and is given a program that uses
 # reflection.
 #
+# Up to four scenarios are built at once, or as many as GHUL_CELLS_JOBS says.
+#
 # With GHUL_CELLS_CAPTURE set, a scenario that runs writes what it printed as
 # its run.expected, to be read before it is committed.
 
@@ -204,7 +206,10 @@ if [ ${#scenarios[@]} -eq 0 ]; then
     done
 fi
 
-for scenario in "${scenarios[@]}"; do
+# Builds the cells of one scenario, loads them and compares what they print. Runs
+# in a process of its own.
+check_scenario() {
+    local scenario="$1"
     dir="$root/cell-tests/$scenario"
     work="$scratch/$scenario"
     mkdir -p "$work"
@@ -246,8 +251,7 @@ for scenario in "${scenarios[@]}"; do
     done
 
     if ! $built; then
-        failures=$((failures + 1))
-        continue
+        return 1
     fi
 
     if [ -f "$dir/diagnostics.expected" ]; then
@@ -262,8 +266,7 @@ for scenario in "${scenarios[@]}"; do
         if ! diff -u "$dir/diagnostics.expected" "$work/diagnostics.out" > "$work/diagnostics.diff"; then
             echo "FAILED: $scenario: diagnostics" >&2
             cat "$work/diagnostics.diff" >&2
-            failures=$((failures + 1))
-            continue
+            return 1
         fi
     fi
 
@@ -276,8 +279,7 @@ for scenario in "${scenarios[@]}"; do
         if ! diff -u "$dir/types.expected" "$work/types.out" > "$work/types.diff"; then
             echo "FAILED: $scenario: types" >&2
             cat "$work/types.diff" >&2
-            failures=$((failures + 1))
-            continue
+            return 1
         fi
     fi
 
@@ -301,8 +303,7 @@ for scenario in "${scenarios[@]}"; do
         done < "$dir/additions.limit"
 
         if ! $within_limit; then
-            failures=$((failures + 1))
-            continue
+            return 1
         fi
     fi
 
@@ -316,13 +317,32 @@ for scenario in "${scenarios[@]}"; do
     if [ "$status" -ne 0 ] || ! diff -u "$dir/run.expected" "$work/run.out" > "$work/run.diff"; then
         echo "FAILED: $scenario: exited $status" >&2
         cat "$work/run.diff" "$work/run.err" 2>/dev/null | head -40 >&2
-        failures=$((failures + 1))
+        return 1
     elif [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server "$work" "${cells[@]}"; then
         echo "FAILED: $scenario: a fork server builds the cells differently" >&2
-        failures=$((failures + 1))
+        return 1
     else
         echo "ok: $scenario"
     fi
+}
+
+# Each scenario has a directory of its own, so several run at once. What each
+# one says is shown in the order of the scenarios.
+jobs="${GHUL_CELLS_JOBS:-$(( $(nproc) < 4 ? $(nproc) : 4 ))}"
+
+for scenario in "${scenarios[@]}"; do
+    while [ "$(jobs -pr | wc -l)" -ge "$jobs" ]; do
+        wait -n || true
+    done
+
+    { check_scenario "$scenario" > "$scratch/$scenario.log" 2>&1 && touch "$scratch/$scenario.passed"; } &
+done
+
+wait
+
+for scenario in "${scenarios[@]}"; do
+    cat "$scratch/$scenario.log"
+    [ -e "$scratch/$scenario.passed" ] || failures=$((failures + 1))
 done
 
 [ "$failures" -eq 0 ]
