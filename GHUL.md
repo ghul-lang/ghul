@@ -451,6 +451,7 @@ A **list** of `E` is written `E[]`. `E[]` is `Collections.List[E]`, the .NET `IR
 ```ghul
 let primes = [2, 3, 5, 7, 11];          // ARRAY[int]
 let mixed = ["frog", 1234, 12.5];       // ARRAY[object]
+let rows = [[1, 2], [2.5]];             // ARRAY[ARRAY[double]]: rows written as literals join too
 let p = primes[2];                      // indexing, 0-based
 let names: string[] = ["ada", "grace"]; // an array is a list
 ```
