@@ -6101,21 +6101,94 @@ namespace IR.LLVMTarget is
 
             if !objects.is_built then
                 if let t = through then
-                    objects.note_generic_call(root, t, arguments)
+                    if CELL_LINK.is_active then
+                        objects.note_generic_virtual_call(root, t, arguments)
+                        _reach_exception(Semantic.Lookups.RuntimeException.NOT_SUPPORTED)
+                        _new_exception(Semantic.Lookups.RuntimeException.NOT_SUPPORTED, LIST[Value]([_unknown_override(function)]))
+                    else
+                        objects.note_generic_call(root, t, arguments)
+                    fi
                 fi
 
                 _discover_dispatched_call(call, null)
                 return
             fi
 
-            let selector = if let t = through /\ !CELL_LINK.is_active then objects.generic_selector_of(root, t, arguments) else null fi
+            let selector = if let t = through then objects.generic_selector_of(root, t, arguments) else null fi
 
             if !selector? then
                 _report("a virtual call to {function.name}")
                 return
             fi
 
+            if CELL_LINK.is_active then
+                _call_generic_override(call, root, selector)
+                return
+            fi
+
             _call_through_selector(call, selector, null)
+        si
+
+        // What the exception says where a value's class runs an override that
+        // the cell making the call doesn't know.
+        _unknown_override(function: Function) -> Value =>
+            Values.Literal.STRING(
+                "this override of the generic method '{function.name}' was declared in a later cell than the code that calls it",
+                IoC.CONTAINER.instance.innate_symbol_lookup.get_string_type())
+
+        // Calls the override the receiver's class lists for the generic method
+        // `root`, at this call's type arguments. An override that a later cell
+        // declares isn't among those this cell can compile, so the call throws.
+        _call_generic_override(call: Values.Call.INSTANCE, root: Function, selector: TRAIT_SELECTOR) is
+            let objects = _objects!
+            let receiver = _value_of(call.from)
+
+            if !receiver? then
+                return
+            fi
+
+            if let type = _exact_class(receiver), exact = objects.exact_implementation(selector, type) /\ _callee(exact)? then
+                _call_direct_on(call, exact, receiver)
+                return
+            fi
+
+            let function_type = _function_type(_instance_of(call.function))
+
+            if !function_type? then
+                _report("a call to {call.function.name}")
+                return
+            fi
+
+            if let values = _arguments_for(call.function, call.arguments) then
+                _check_receiver(call.from, receiver)
+
+                let listed = _current.call(objects.trait_table_function(), [receiver, LLVM.Values.global(objects.generic_method_id(root))])!
+                let target mut = LLVM.Values.null_pointer
+
+                for (id, implementation) in objects.generic_overrides(selector) do
+                    if let callee = _callee(implementation) then
+                        target = _current.select(_current.compare(IntegerPredicate.EQ, listed, LLVM.Values.global(id)), callee.reference, target)
+                    else
+                        _report("a call to {implementation.definition.name}")
+                    fi
+                od
+
+                let known = _new_block()
+                let unknown = _new_block()
+
+                _current.branch(_current.compare(IntegerPredicate.NE, target, LLVM.Values.null_pointer), known, unknown)
+
+                _start(unknown)
+                _throw(_new_exception(Semantic.Lookups.RuntimeException.NOT_SUPPORTED, LIST[Value]([_unknown_override(call.function)])) ?? LLVM.Values.null_pointer)
+
+                _start(known)
+
+                values.insert(0, receiver)
+
+                if let result = _emit_call(function_type, target, values.to_array()) then
+                    _push(result)
+                fi
+            fi
         si
 
         // Calls the one method `selector`'s row can run directly, or the
