@@ -1,0 +1,272 @@
+namespace IR.LLVMTarget is
+    use LLVM.AtomicOrdering
+    use LLVM.BinaryOperator
+    use LLVM.BLOCK
+    use LLVM.Conversion
+    use LLVM.FUNCTION
+    use LLVM.GLOBAL_VARIABLE
+    use LLVM.IntegerFlags
+    use LLVM.IntegerPredicate
+    use LLVM.Linkage
+    use LLVM.MODULE
+    use LLVM.PARAMETER
+    use LLVM.Types
+    use LLVM.Values
+
+    /// What a class runs for a trait whose type parameters vary, found once for
+    /// each class and trait instance and kept, in a build whose cells are loaded
+    /// into one process. Finding it can mean comparing the records of every
+    /// trait that the class lists.
+    ///
+    /// The answers are in one table that every cell shares. An entry is
+    /// `{ i64 state, ptr descriptor, ptr trait, ptr methods }`. A thread claims an
+    /// empty entry, fills it in and then marks it filled, and nothing changes it
+    /// again, so any number of threads can read it. If there is no room near an
+    /// answer's place, it is found again each time.
+    class LLVM_TRAIT_ANSWERS is
+        _module: MODULE
+        _records: LLVM_TYPE_RECORDS
+
+        _TABLE_NAME: string static => "$trait_answers"
+
+        // The table has 2 to this power entries.
+        _SIZE_BITS: int static => 10
+
+        // How many entries from an answer's place it can be in.
+        _MOST_PROBES: int static => 4
+
+        _EMPTY: long static => 0L
+        _CLAIMED: long static => 1L
+        _FILLED: long static => 2L
+
+        _STATE: int static => 0
+        _DESCRIPTOR: int static => 1
+        _TRAIT: int static => 2
+        _METHODS: int static => 3
+
+        _ENTRY: LLVM.Type static => Types.structure([Types.i64, Types.pointer, Types.pointer, Types.pointer])
+        _PAIR: LLVM.Type static => Types.structure([Types.pointer, Types.pointer])
+
+        _TABLE: LLVM.Type static => LLVM.Type.ARRAY(1 << _SIZE_BITS, _ENTRY)
+
+        /// - module: where the table and the functions go
+        /// - records: the records of the traits
+        init(module: MODULE, records: LLVM_TYPE_RECORDS) is
+            _module = module
+            _records = records
+        si
+
+        /// Adds to `function` what returns the methods the class that
+        /// `descriptor` describes runs for the trait whose record is `wanted`,
+        /// or null where the class isn't one, starting in `block`. It looks in
+        /// the answer's own place, and leaves the rest to another function.
+        ///
+        /// - function: the function that asks
+        /// - block: where in it to start
+        /// - descriptor: the class's descriptor
+        /// - wanted: the record of a trait with a type parameter that varies
+        /// - listed: the class's list of traits, or null
+        return_answer(function: FUNCTION, block: BLOCK, descriptor: LLVM.Value, wanted: LLVM.Value, listed: LLVM.Value) is
+            let table = GLOBAL_VARIABLE(_TABLE_NAME, _TABLE, Values.zero(_TABLE), false)
+
+            table.linkage = Linkage.WEAK
+            table.alignment = 8
+            _module.add_global(table)
+
+            let filled = function.add_block("answer_filled")
+            let same_class = function.add_block("answer_same_class")
+            let found = function.add_block("answer_found")
+            let elsewhere = function.add_block("answer_elsewhere")
+
+            let at = _entry_at(block, _place_of(block, descriptor, wanted))
+            let state = block.atomic_load(Types.i64, _part(block, at, _STATE), 8, AtomicOrdering.ACQUIRE)
+
+            block.branch(block.compare(IntegerPredicate.EQ, state, Values.i64(_FILLED)), filled, elsewhere)
+
+            filled.branch(
+                filled.compare(IntegerPredicate.EQ, filled.load(Types.pointer, _part(filled, at, _DESCRIPTOR), 8), descriptor),
+                same_class,
+                elsewhere)
+
+            same_class.branch(
+                same_class.compare(IntegerPredicate.EQ, same_class.load(Types.pointer, _part(same_class, at, _TRAIT), 8), wanted),
+                found,
+                elsewhere)
+
+            found.return_value(found.load(Types.pointer, _part(found, at, _METHODS), 8))
+            elsewhere.return_value(elsewhere.call(_add_function(), [descriptor, wanted, listed])!)
+        si
+
+        // The place an answer is at, unless other answers are there already.
+        // Both addresses are multiples of 8.
+        _place_of(block: BLOCK, descriptor: LLVM.Value, wanted: LLVM.Value) -> LLVM.Value static =>
+            block.binary(
+                BinaryOperator.AND,
+                IntegerFlags.NONE,
+                block.binary(
+                    BinaryOperator.ADD,
+                    IntegerFlags.NONE,
+                    block.binary(BinaryOperator.LSHR, IntegerFlags.NONE, _address(block, descriptor), Values.i64(4L)),
+                    block.binary(BinaryOperator.LSHR, IntegerFlags.NONE, _address(block, wanted), Values.i64(3L))),
+                Values.i64(long((1 << _SIZE_BITS) - 1)))
+
+        _entry_at(block: BLOCK, place: LLVM.Value) -> LLVM.Value static =>
+            block.element_pointer(_TABLE, Values.global(_TABLE_NAME), [Values.i64(0L), place], true)
+
+        // Adds the function `$trait_answer(descriptor, wanted, listed)`, which
+        // looks in every place the answer can be, and finds it and keeps it
+        // if it is in none.
+        _add_function() -> FUNCTION is
+            let search = _add_search()
+
+            let descriptor = PARAMETER(Types.pointer, "descriptor")
+            let wanted = PARAMETER(Types.pointer, "wanted")
+            let listed = PARAMETER(Types.pointer, "listed")
+            let function = FUNCTION("$trait_answer", Types.pointer, [descriptor, wanted, listed])
+
+            let entry = function.add_block("entry")
+            let probe = function.add_block("probe")
+            let filled = function.add_block("filled")
+            let same_trait = function.add_block("same_trait")
+            let found = function.add_block("found")
+            let not_filled = function.add_block("not_filled")
+            let next = function.add_block("next")
+            let empty = function.add_block("empty")
+            let claimed = function.add_block("claimed")
+            let give = function.add_block("give")
+            let no_room = function.add_block("no_room")
+
+            let tries = entry.alloca(Types.i32, 4)
+            let place = entry.alloca(Types.i64, 8)
+
+            entry.store(Values.i32(0), tries, 4)
+            entry.store(_place_of(entry, descriptor.value, wanted.value), place, 8)
+            entry.branch(probe)
+
+            let at = _entry_at(probe, probe.load(Types.i64, place, 8))
+            let state = probe.atomic_load(Types.i64, _part(probe, at, _STATE), 8, AtomicOrdering.ACQUIRE)
+
+            probe.branch(probe.compare(IntegerPredicate.EQ, state, Values.i64(_FILLED)), filled, not_filled)
+
+            filled.branch(
+                filled.compare(IntegerPredicate.EQ, filled.load(Types.pointer, _part(filled, at, _DESCRIPTOR), 8), descriptor.value),
+                same_trait,
+                next)
+
+            same_trait.branch(
+                same_trait.compare(IntegerPredicate.EQ, same_trait.load(Types.pointer, _part(same_trait, at, _TRAIT), 8), wanted.value),
+                found,
+                next)
+
+            found.return_value(found.load(Types.pointer, _part(found, at, _METHODS), 8))
+
+            not_filled.branch(not_filled.compare(IntegerPredicate.EQ, state, Values.i64(_EMPTY)), empty, next)
+
+            let tried = next.binary(BinaryOperator.ADD, IntegerFlags.NONE, next.load(Types.i32, tries, 4), Values.i32(1))
+            let moved = next.binary(BinaryOperator.ADD, IntegerFlags.NONE, next.load(Types.i64, place, 8), Values.i64(1L))
+
+            next.store(tried, tries, 4)
+            next.store(next.binary(BinaryOperator.AND, IntegerFlags.NONE, moved, Values.i64(long((1 << _SIZE_BITS) - 1))), place, 8)
+            next.branch(next.compare(IntegerPredicate.SLT, tried, Values.i32(_MOST_PROBES)), probe, no_room)
+
+            let methods = empty.call(search, [wanted.value, listed.value])!
+
+            let claim =
+                empty.compare_exchange(
+                    _part(empty, at, _STATE),
+                    Values.i64(_EMPTY),
+                    Values.i64(_CLAIMED),
+                    AtomicOrdering.MONOTONIC,
+                    AtomicOrdering.MONOTONIC,
+                    8)
+
+            empty.branch(empty.extract_value(Types.i1, claim, [1]), claimed, give)
+
+            claimed.store(descriptor.value, _part(claimed, at, _DESCRIPTOR), 8)
+            claimed.store(wanted.value, _part(claimed, at, _TRAIT), 8)
+            claimed.store(methods, _part(claimed, at, _METHODS), 8)
+            claimed.atomic_store(Values.i64(_FILLED), _part(claimed, at, _STATE), 8, AtomicOrdering.RELEASE)
+            claimed.branch(give)
+
+            give.return_value(methods)
+
+            no_room.return_value(no_room.call(search, [wanted.value, listed.value])!)
+
+            function.linkage = Linkage.INTERNAL
+            _module.add_function(function)
+
+            return function
+        si
+
+        _address(block: BLOCK, pointer: LLVM.Value) -> LLVM.Value static =>
+            block.convert(Conversion.POINTER_TO_INTEGER, pointer, Types.i64)
+
+        _part(block: BLOCK, entry: LLVM.Value, part: int) -> LLVM.Value static =>
+            block.element_pointer(_ENTRY, entry, [Values.i32(0), Values.i32(part)], true)
+
+        // `$find_trait(wanted, listed)`: the methods in the pair for `wanted`
+        // in a class's list of traits, else in the pair for an instance of
+        // the same trait that converts to `wanted`, which are the same
+        // methods, else null.
+        _add_search() -> FUNCTION is
+            let wanted = PARAMETER(Types.pointer, "wanted")
+            let listed = PARAMETER(Types.pointer, "listed")
+            let function = FUNCTION("$find_trait", Types.pointer, [wanted, listed])
+
+            let entry = function.add_block("entry")
+            let test = function.add_block("test")
+            let compare = function.add_block("compare")
+            let next = function.add_block("next")
+            let widen = function.add_block("widen")
+            let widen_test = function.add_block("widen_test")
+            let widen_compare = function.add_block("widen_compare")
+            let widen_arguments = function.add_block("widen_arguments")
+            let widen_next = function.add_block("widen_next")
+            let yes = function.add_block("yes")
+            let no = function.add_block("no")
+
+            let cursor = entry.alloca(Types.pointer, 8)
+
+            entry.store(listed.value, cursor, 8)
+            entry.branch(entry.compare(IntegerPredicate.EQ, listed.value, Values.null_pointer), no, test)
+
+            let exact = _trait_at(test, cursor)
+
+            test.branch(test.compare(IntegerPredicate.EQ, exact, Values.null_pointer), widen, compare)
+            compare.branch(compare.compare(IntegerPredicate.EQ, exact, wanted.value), yes, next)
+            _step(next, cursor)
+            next.branch(test)
+
+            widen.store(listed.value, cursor, 8)
+            widen.branch(widen_test)
+
+            let narrower = _trait_at(widen_test, cursor)
+
+            widen_test.branch(widen_test.compare(IntegerPredicate.EQ, narrower, Values.null_pointer), no, widen_compare)
+            widen_compare.branch(_records.is_same_definition(widen_compare, narrower, wanted.value), widen_arguments, widen_next)
+            widen_arguments.branch(_records.arguments_convert(widen_arguments, narrower, wanted.value), yes, widen_next)
+            _step(widen_next, cursor)
+            widen_next.branch(widen_test)
+
+            yes.return_value(
+                yes.load(
+                    Types.pointer,
+                    yes.element_pointer(_PAIR, yes.load(Types.pointer, cursor, 8), [Values.i32(0), Values.i32(1)], true),
+                    8))
+
+            no.return_value(Values.null_pointer)
+
+            function.linkage = Linkage.INTERNAL
+            _module.add_function(function)
+
+            return function
+        si
+
+        _trait_at(block: BLOCK, cursor: LLVM.Value) -> LLVM.Value static =>
+            block.load(Types.pointer, block.load(Types.pointer, cursor, 8), 8)
+
+        _step(block: BLOCK, cursor: LLVM.Value) static is
+            block.store(block.element_pointer(_PAIR, block.load(Types.pointer, cursor, 8), [Values.i32(1)], true), cursor, 8)
+        si
+    si
+si

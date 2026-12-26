@@ -1573,9 +1573,17 @@ namespace IR.LLVMTarget is
 
         // The name of the global whose address stands for the trait instance
         // `trait_type` wherever it is tested for or called through, defined
-        // once however many cells use it.
+        // once however many cells use it. In a session it is the trait's
+        // record. A whole program lists every instance a class is used as, so
+        // only the address is needed there.
         _trait_id_name(trait_type: CLASS_INSTANCE) -> string =>
-            if _is_built then type_records.of_trait(trait_type) else "$trait" fi
+            if !_is_built then
+                "$trait"
+            elif CELL_LINK.is_active then
+                type_records.of_trait(trait_type)
+            else
+                _identity("{names.type_label(trait_type)}.$trait", LINK_KEY.of_class("$trait", trait_type))
+            fi
 
         /// The trait instance whose table a call to `method` on an instance of
         /// `trait_type` reads, with the method's place in the table, or null.
@@ -1826,8 +1834,8 @@ namespace IR.LLVMTarget is
         si
 
         // A weak global named `label`, defined once however many cells use
-        // it, whose address stands for what `key` describes. It is an empty
-        // type record, as a class lists one among its traits.
+        // it, whose address stands for what `key` describes. In a session it is
+        // an empty type record, as a class lists one among its traits.
         _identity(label: string, key: LINK_KEY) -> string is
             let ids mut = _identities
 
@@ -1843,7 +1851,7 @@ namespace IR.LLVMTarget is
                 name = names.claim(label, key)
                 ids[key] = name
 
-                let type = LLVM_TYPE_RECORDS.HEADER
+                let type = if CELL_LINK.is_active then LLVM_TYPE_RECORDS.HEADER else Types.i8 fi
                 let identity = GLOBAL_VARIABLE(name, type, LLVM_TYPES.zero(type), true)
 
                 identity.linkage = Linkage.WEAK
@@ -1862,10 +1870,10 @@ namespace IR.LLVMTarget is
         /// The function `$trait_table(object, trait)`, defined in the module
         /// the first time it is asked for: the table of the methods the
         /// object\x27s class runs for the trait whose record is `trait`, or
-        /// null where the class does not implement it. Where the class
+        /// null where the class does not implement it. In a session, where the class
         /// doesn't list `trait` but lists an instance of it that converts to
         /// it by variance, the table is that instance's, which holds the same
-        /// methods.
+        /// methods. `LLVM_TRAIT_ANSWERS` finds that.
         trait_table_function() -> LLVM.FUNCTION is
             if let found = _trait_table then
                 return found
@@ -1880,12 +1888,6 @@ namespace IR.LLVMTarget is
             let next = function.add_block("next")
             let yes = function.add_block("yes")
             let no = function.add_block("no")
-            let unlisted = function.add_block("unlisted")
-            let widen = function.add_block("widen")
-            let widen_test = function.add_block("widen_test")
-            let widen_compare = function.add_block("widen_compare")
-            let widen_arguments = function.add_block("widen_arguments")
-            let widen_next = function.add_block("widen_next")
 
             let start = function.add_block("start")
             let cursor = entry.alloca(Types.pointer, 8)
@@ -1899,12 +1901,26 @@ namespace IR.LLVMTarget is
             let list = start.load(Types.pointer, list_field, 8)
 
             start.store(list, cursor, 8)
-            start.branch(start.compare(LLVM.IntegerPredicate.EQ, list, null_pointer), no, test)
+
+            let is_empty = start.compare(LLVM.IntegerPredicate.EQ, list, null_pointer)
+
+            if CELL_LINK.is_active then
+                let first = function.add_block("first")
+                let varied = function.add_block("varied")
+                let unlisted_first = function.add_block("unlisted_first")
+
+                start.branch(is_empty, no, first)
+                first.branch(first.compare(LLVM.IntegerPredicate.EQ, first.load(Types.pointer, list, 8), wanted.value), yes, unlisted_first)
+                unlisted_first.branch(type_records.varies(unlisted_first, wanted.value), varied, test)
+                LLVM_TRAIT_ANSWERS(_module, type_records).return_answer(function, varied, descriptor, wanted.value, list)
+            else
+                start.branch(is_empty, no, test)
+            fi
 
             let current = test.load(Types.pointer, cursor, 8)
             let identity = test.load(Types.pointer, current, 8)
 
-            test.branch(test.compare(LLVM.IntegerPredicate.EQ, identity, null_pointer), unlisted, compare)
+            test.branch(test.compare(LLVM.IntegerPredicate.EQ, identity, null_pointer), no, compare)
 
             compare.branch(compare.compare(LLVM.IntegerPredicate.EQ, identity, wanted.value), yes, next)
 
@@ -1912,22 +1928,6 @@ namespace IR.LLVMTarget is
 
             next.store(next.element_pointer(pair_type, pair_pointer, [LLVM.Values.integer(Types.i32, bigint.one)], true), cursor, 8)
             next.branch(test)
-
-            unlisted.branch(type_records.varies(unlisted, wanted.value), widen, no)
-
-            widen.store(list, cursor, 8)
-            widen.branch(widen_test)
-
-            let listed = widen_test.load(Types.pointer, widen_test.load(Types.pointer, cursor, 8), 8)
-
-            widen_test.branch(widen_test.compare(LLVM.IntegerPredicate.EQ, listed, null_pointer), no, widen_compare)
-            widen_compare.branch(type_records.is_same_definition(widen_compare, listed, wanted.value), widen_arguments, widen_next)
-            widen_arguments.branch(type_records.arguments_convert(widen_arguments, listed, wanted.value), yes, widen_next)
-
-            let widen_pointer = widen_next.load(Types.pointer, cursor, 8)
-
-            widen_next.store(widen_next.element_pointer(pair_type, widen_pointer, [LLVM.Values.integer(Types.i32, bigint.one)], true), cursor, 8)
-            widen_next.branch(widen_test)
 
             let found = yes.load(Types.pointer, cursor, 8)
             let table_field = yes.element_pointer(pair_type, found, [LLVM.Values.integer(Types.i32, bigint.zero), LLVM.Values.integer(Types.i32, bigint.one)], true)
