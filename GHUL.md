@@ -1196,7 +1196,7 @@ si
 
 A failed `!` throws an exception that holds what the value held instead. When the union has one other variant and that variant has exactly one field, that field is held. Otherwise the value itself is held. When the held value's type implements `Ghul.Error`, `!` throws `Ghul.ErrorException`. Its `error` is the held value, and its message is the error's `message`. Otherwise `!` throws `Ghul.UnwrapFailedException[T]`, whose `payload` is the held value. So `r!` on a `Result[int, string]` holding `ERROR("oops")` throws `UnwrapFailedException[string]` with payload `"oops"`. Catch the non-generic `Ghul.UnwrapFailedException` to handle any `UnwrapFailedException[T]` whatever it holds. An `ErrorException` is not an `UnwrapFailedException`. Inside `if r?`, `r` is narrowed to the default variant, so you can read its fields directly, without `!`. In the `else` branch, the compiler narrows `r` to the other variant or variants. This is the same narrowing that `isa OK(r)` does.
 
-A failed `!` returns from the enclosing function instead of throwing when the union doesn't have a primary-constructor header, every variant other than the default one has exactly one field, the type of each of those fields implements `Ghul.Error`, and the function declares a return type of the same union. An `async` function counts when it declares a `Concurrency.Future` of that union. The function then returns the same variant, holding the same error, at its own return type:
+A failed `!` returns from the enclosing function instead of throwing when the union doesn't have a primary-constructor header, every variant other than the default one has exactly one field, the type of each of those fields implements `Ghul.Error`, and the function declares a return type of the same union. A function that declares a `Concurrency.Future` of that union counts too, whether or not it awaits. The function then returns the same variant, holding the same error, at its own return type:
 
 ```ghul
 read(path: string) -> Result[string, Failure] => ...
@@ -1205,7 +1205,7 @@ count_lines(path: string) -> Result[int, Failure] =>
     Result.OK(read(path)!.split('\n').count)
 ```
 
-Here a `Failure` from `read` is returned from `count_lines` as `Result.ERROR(failure)`. The return leaves from wherever the `!` is, including from inside a call's arguments, a loop or a `try`. A `finally` on the way out runs, and a `catch` doesn't intercept the return. Each error must be assignable to the matching field at the function's return type, so a function returning `Result[int, Ghul.Error]` can return a `Failure`. An error that is not assignable is the error `unwrap-error-not-returnable`: widen the function's error type, or convert the error before the `!`. If the return type is inferred, a failed `!` returns its error when another return of the function is of the same union: a `return`, or the value of an expression body, but not another `!`. The error joins the function's return type as a written `return Result.ERROR(error)` would, so `total(a: string, b: string) => Result.OK(parse(a)! + parse(b)!)` returns a `Result[int, ParseError]`. A function literal returns its error when the slot it is passed or stored in expects the same union: `let f: (string) -> Result[int, ParseError] = s => Result.OK(parse(s)! + 1)`. Sometimes no slot fixes what the literal returns. This includes a generic function's slot, such as `map`'s, which takes its type from the literal. In that case the literal returns its error when its own return is of the union, as a named function does: `xs |> map(s => Result.OK(parse(s)!))` yields each `OK` and `ERROR`, typed `Result[int, ParseError]`; so do `xs |> map((s: string) => Result.OK(parse(s)!))` and `xs |> map(s => Result.OK[int, ParseError](parse(s)!))`. If the function's returns have types that don't join at the union, such as a `Result[int, Failure]` and a `Result[int, Fault]`, the function can't return the error, and this is also the error `unwrap-error-not-returnable`. A failed `!` still throws when the function's only other returns are of another type, so `length(s: string) => parse(s)! + 1` returns an `int`, and `xs |> map(s => parse(s)!)` still yields the values. It throws in a generator, in an inferred `async` function, in a file's top-level statements, and in a function that declares any other return type. To keep the throw in a function that returns a matching union, move the `!` into a function that returns some other type and call that.
+Here a `Failure` from `read` is returned from `count_lines` as `Result.ERROR(failure)`. The return leaves from wherever the `!` is, including from inside a call's arguments, a loop or a `try`. A `finally` on the way out runs, and a `catch` doesn't intercept the return. Each error must be assignable to the matching field at the function's return type, so a function returning `Result[int, Ghul.Error]` can return a `Failure`. An error that is not assignable is the error `unwrap-error-not-returnable`: widen the function's error type, or convert the error before the `!`. If the return type is inferred, a failed `!` returns its error when another return of the function is of the same union: a `return`, or the value of an expression body, but not another `!`. The error joins the function's return type as a written `return Result.ERROR(error)` would, so `total(a: string, b: string) => Result.OK(parse(a)! + parse(b)!)` returns a `Result[int, ParseError]`. A function literal returns its error when the slot it is passed or stored in expects the same union, or a `Concurrency.Future` of it: `let f: (string) -> Result[int, ParseError] = s => Result.OK(parse(s)! + 1)`. Sometimes no slot fixes what the literal returns. This includes a generic function's slot, such as `map`'s, which takes its type from the literal. In that case the literal returns its error when its own return is of the union, as a named function does: `xs |> map(s => Result.OK(parse(s)!))` yields each `OK` and `ERROR`, typed `Result[int, ParseError]`; so do `xs |> map((s: string) => Result.OK(parse(s)!))` and `xs |> map(s => Result.OK[int, ParseError](parse(s)!))`. If the function's returns have types that don't join at the union, such as a `Result[int, Failure]` and a `Result[int, Fault]`, the function can't return the error, and this is also the error `unwrap-error-not-returnable`. A failed `!` still throws when the function's only other returns are of another type, so `length(s: string) => parse(s)! + 1` returns an `int`, and `xs |> map(s => parse(s)!)` still yields the values. It throws in a generator, in an inferred `async` function, in a file's top-level statements, and in a function that declares any other return type. To keep the throw in a function that returns a matching union, move the `!` into a function that returns some other type and call that.
 
 What each operator does on a value of a union with a default variant, and on an optional:
 
@@ -2562,16 +2562,26 @@ A bound can also be a **kind**:
 - `class`: a reference type
 - `struct`: a value type
 - `optional`: a type that can be absent
-- `init`: a type with an accessible parameterless constructor
+- `init`: a type with an accessible parameterless constructor. An abstract class doesn't satisfy it
 
 You can combine kinds with each other and with a type bound. Separate them with spaces, and don't put them in parentheses:
 
 ```ghul
-make[T: init]() -> T;
 find[T: class init](key: string) -> T;
 build[T: Named class init](name: string) -> T;
 build[T: Named /\ Sized class init](name: string) -> T;   // two bounds plus kinds
 ```
+
+If a type parameter has the `init` or `struct` constraint, you can construct it without arguments, as `T()`, or as `_()` if the context expects a `T`:
+
+```ghul
+make[T: init]() -> T => T();
+
+let xs = make[LIST[int]]();                  // calls LIST[int]'s own init()
+let n = make[int]();                         // 0
+```
+
+`T()` calls the parameterless `init` that the type argument declares. If the type argument is a value type that doesn't declare one, `T()` returns its default value. You can't pass arguments to it: `T(1)` is an error.
 
 The compiler also enforces the CLR kind constraints of an imported generic (`where T : class`, `struct`, `new()`), when it resolves a type argument.
 
