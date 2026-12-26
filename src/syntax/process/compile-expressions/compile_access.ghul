@@ -33,6 +33,7 @@ namespace Syntax.Process is
         _type_arg_placeholder_registry: Semantic.TYPE_ARG_PLACEHOLDER_REGISTRY
         _flow: NARROWING_FLOW
         _condition_analyzer: CONDITION_ANALYZER
+        _task_conversion: Semantic.TASK_CONVERSION
         _build_flags: Compiler.GLOBAL_BUILD_FLAGS
         _visitor: COMPILE_EXPRESSIONS
         _function_reference_resolver: Semantic.FUNCTION_REFERENCE_RESOLVER
@@ -56,6 +57,7 @@ namespace Syntax.Process is
             type_arg_placeholder_registry: Semantic.TYPE_ARG_PLACEHOLDER_REGISTRY,
             flow: NARROWING_FLOW,
             condition_analyzer: CONDITION_ANALYZER,
+            task_conversion: Semantic.TASK_CONVERSION,
             build_flags: Compiler.GLOBAL_BUILD_FLAGS,
             visitor: COMPILE_EXPRESSIONS
         ) is
@@ -73,6 +75,7 @@ namespace Syntax.Process is
             _flow = flow
             _unreturnable_unwraps = Collections.LIST[Trees.Expressions.UNWRAP]()
             _condition_analyzer = condition_analyzer
+            _task_conversion = task_conversion
             _build_flags = build_flags
             _visitor = visitor
             _function_reference_resolver = Semantic.FUNCTION_REFERENCE_RESOLVER(logger, symbol_table, symbol_loader, innate_symbol_lookup, overload_resolver, PACK_WRAP_BUILDER(symbol_table, symbol_loader, innate_symbol_lookup))
@@ -2055,7 +2058,7 @@ namespace Syntax.Process is
                 let operand_variant_type = _condition_analyzer.try_get_variant_type_for_classy(operand_type, error.variant)!
                 let field_member = operand_variant_type.find_member(error.field_name)!
 
-                failures.add(
+                let failure =
                     Syntax.Process.UNWRAP_PROPAGATED_FAILURE(
                         build_default_variant_isa(location, IR.Values.STACK_TOP(operand_type), error.variant, bool_type),
                         field_member.load(location, IR.Values.CAST(operand_variant_type, IR.Values.STACK_TOP(operand_type), true), _symbol_loader),
@@ -2063,7 +2066,14 @@ namespace Syntax.Process is
                         constructor,
                         returned_variant_type
                     )
-                )
+
+                failure.completion = _complete_future(location, returned_variant_type, exit.completes)
+
+                if exit.completes? /\ !failure.completion? then
+                    return (null, null)
+                fi
+
+                failures.add(failure)
             od
 
             let propagation =
@@ -2082,23 +2092,29 @@ namespace Syntax.Process is
         // the error joins until it settles, and the origin of an inferred
         // return that has settled at the union but can widen. Where the
         // function's returns joined at something other than the union,
-        // what to report instead. All null where a failure throws.
-        _unwrap_exit(operand_type: Type, classy: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, widenable: Semantic.Symbols.Variable?, unreturnable: string?) is
-            if let returned = _propagation_return_type() then
-                return (returned, null, null, null)
+        // what to report instead. `completes` is the Future the returned
+        // union completes, in a function that returns one and doesn't
+        // await. All null where a failure throws.
+        _unwrap_exit(operand_type: Type, classy: Semantic.Symbols.Classy) -> (returned: Type?, pending: Semantic.Symbols.Variable?, widenable: Semantic.Symbols.Variable?, unreturnable: string?, completes: Type?) is
+            if let (returned, completes) = _propagation_return_type() then
+                return (returned, null, null, null, completes)
             fi
 
             if let inferred = _inferred_propagation_target(classy) then
                 if let joined = inferred.joined_elsewhere then
                     use IoC.CONTAINER.instance.name_display.qualifying_alike(operand_type, joined)
 
-                    return (null, null, null, "cannot return the error of this '{operand_type}': the function's returns join at '{joined}', not at a '{classy.name}'")
+                    return (null, null, null, "cannot return the error of this '{operand_type}': the function's returns join at '{joined}', not at a '{classy.name}'", null)
                 fi
 
-                return (inferred.returned, inferred.pending, inferred.widenable, null)
+                if let completes = inferred.returned, element = _task_conversion.try_get_task_element_type(completes) then
+                    return (element, null, null, null, completes)
+                fi
+
+                return (inferred.returned, inferred.pending, inferred.widenable, null, null)
             fi
 
-            return (null, null, null, null)
+            return (null, null, null, null, null)
         si
 
         // `u ||> f()!`, where `thread` is the `||>`: holding the default
@@ -2188,6 +2204,14 @@ namespace Syntax.Process is
                     constructed_type
                 )
 
+            if !throws then
+                failure.completion = _complete_future(unwrap.location, constructed_type, exit.completes)
+
+                if exit.completes? /\ !failure.completion? then
+                    return (null, null)
+                fi
+            fi
+
             failure.convert_local = thread.payload_local
             failure.converted = converted
             failure.throws = throws
@@ -2207,10 +2231,11 @@ namespace Syntax.Process is
 
         // The type a failed `!` can return its error as: the enclosing
         // function's declared return type, or what its `Concurrency.Future`
-        // completes with in an asynchronous function. Null where the return
+        // completes with. `completes` is that Future where the function
+        // doesn't await, and so returns it itself. Null where the return
         // type is inferred, and in a generator or a file's top-level
         // statements, where a failed `!` throws.
-        _propagation_return_type() -> Type? is
+        _propagation_return_type() -> (returned: Type, completes: Type?)? is
             let function = _symbol_table.current_function
 
             if
@@ -2230,7 +2255,9 @@ namespace Syntax.Process is
                     return null
                 fi
 
-                return frame.result_type
+                let result_type = frame.result_type
+
+                return if result_type? then (result_type, null) else null fi
             fi
 
             let declared = function.return_type
@@ -2239,8 +2266,21 @@ namespace Syntax.Process is
                 return null
             fi
 
-            return declared
+            if let element = _task_conversion.try_get_task_element_type(declared) then
+                return (element, declared)
+            fi
+
+            return (declared, null)
         si
+
+        // A `returned_type` on the stack as a completed `future`. Null
+        // where the function doesn't return a Future.
+        _complete_future(location: Source.LOCATION, returned_type: Type, future: Type?) -> IR.Values.Value? =>
+            if future? then
+                _task_conversion.try_wrap_value_as_task(location, IR.Values.STACK_TOP(returned_type), future)
+            else
+                null
+            fi
 
         // Where the enclosing function's return type is inferred, a failed
         // `!` returns its error when another of the function's returns is
@@ -2272,7 +2312,7 @@ namespace Syntax.Process is
                     let slot = function.slot_return_type /\
                     function.return_type_was_inferred /\
                     slot.is_settled /\
-                    _condition_analyzer.get_classy_for_narrowing(slot) == expected_union
+                    _condition_analyzer.get_classy_for_narrowing(_task_conversion.try_get_task_element_type(slot) ?? slot) == expected_union
                 then
                     function.propagates_at = slot
 
@@ -2301,6 +2341,18 @@ namespace Syntax.Process is
                         Semantic.OBLIGATIONS.defer(Semantic.OBLIGATIONS.UNWRAP_LITERAL_RETURN, Semantic.Types.INFERRED_VARIABLE_TYPE(literal_origin), function.location)
 
                         return null
+                    fi
+
+                    // The body returns a Future of the union without
+                    // awaiting, and the error completes one of the same type.
+                    if
+                        let settled = literal_origin.try_get_inferred_type() /\ settled.is_settled,
+                        element = _task_conversion.try_get_task_element_type(settled) /\
+                        _condition_analyzer.get_classy_for_narrowing(element) == expected_union
+                    then
+                        function.unwrap_joins_return = true
+
+                        return (settled, null, null, null)
                     fi
 
                     // The walk before settled the return at what the body
