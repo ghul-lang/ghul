@@ -368,6 +368,95 @@ namespace Syntax.Process is
         // the literal is expected to be `expected`.
         element_constraint(expected: Type) -> Type? => Semantic.SEQUENCE_ELEMENT.of(expected, _innate_symbol_lookup)
 
+        // Where every element of a list literal is itself a list literal of
+        // values, and their element types differ, gives each of those rows
+        // the element type they all join to, and returns the rows' new type.
+        // A list of one value type isn't a list of another, so the rows
+        // themselves don't join. Null, with nothing changed, for any other
+        // elements, or where an element can't be converted to the join.
+        _join_rows(elements: Collections.List[Trees.Expressions.Expression]) -> Type? is
+            let rows = Collections.LIST[(tree: Trees.Expressions.SEQUENCE, value: SEQUENCE)]()
+
+            for element in elements do
+                if !isa Trees.Expressions.SEQUENCE(element) \/ !isa Trees.TypeExpressions.INFER(element.type_expression) then
+                    return null
+                fi
+
+                let value = cast SEQUENCE?(element.value)
+
+                if !value? then
+                    return null
+                fi
+
+                let type = value.element_type
+
+                if !type.is_value_type \/ type.is_type_variable \/ type.is_error \/ type.contains_inferred then
+                    return null
+                fi
+
+                rows.add((element, value))
+            od
+
+            let lub = LEAST_UPPER_BOUND_MAP()
+            lub.widens_scalars = true
+
+            let first = rows[0].value.element_type
+            let differ mut = false
+            let any_optional mut = false
+
+            for (_, value) in rows do
+                let type = value.element_type
+
+                differ = differ \/ type.compare(first) != Semantic.Types.MATCH.SAME
+
+                if type.is_optional then
+                    any_optional = true
+                    lub.add(type.optional_inner_type!)
+                else
+                    lub.add(type)
+                fi
+            od
+
+            let join = lub.get_result()
+
+            if !differ \/ !join? \/ !join.is_value_type \/ join.is_error \/ join.is_inferred then
+                return null
+            fi
+
+            let joined = if any_optional then Semantic.OPTIONAL_CARRIER.of(join, _innate_symbol_lookup) else join fi
+
+            if !joined? then
+                return null
+            fi
+
+            let row_type = _innate_symbol_lookup.get_array_type(joined)
+            let converted = Collections.LIST[SEQUENCE]()
+
+            for (tree, value) in rows do
+                let values = Collections.LIST[Value](value.values.count)
+
+                for (index, v) in value.values |> index() do
+                    if !v.type? then
+                        return null
+                    elif joined.is_assignable_from(v.type) then
+                        values.add(v)
+                    elif let widened = _visitor.widen_value(tree.elements.expressions[index].location, v, joined) then
+                        values.add(widened)
+                    else
+                        return null
+                    fi
+                od
+
+                converted.add(SEQUENCE(row_type, joined, values))
+            od
+
+            for (index, (tree, _)) in rows |> index() do
+                tree.compile_expressions_state.value = converted[index]
+            od
+
+            return row_type
+        si
+
         visit_sequence(sequence: Trees.Expressions.SEQUENCE) is
             let type: Type? mut = _
             let have_explicit_type: bool mut = _
@@ -543,6 +632,8 @@ namespace Syntax.Process is
                             e.set_expected_type(type, "element type {{0}} not compatible with inferred list type {{1}}")
                             _visitor.rewalk(e)
                         od
+                    elif !constraint_type? then
+                        type = _join_rows(elements) ?? type
                     fi
                 fi
 
