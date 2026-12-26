@@ -72,7 +72,6 @@ These are not supported across cells, and each is reported where it is written:
 
 - a type test or cast against an array type
 - a call to a trait method that is itself generic
-- a trait instance that only a later cell widens to by variance
 
 `--cell-link 0` compiles the first cell.
 
