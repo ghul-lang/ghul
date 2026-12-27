@@ -1,0 +1,123 @@
+namespace Analysis.Tests is
+    use Analysis.Protocol.ANALYSER_PROCESS
+    use Analysis.Protocol.EDIT_FILE
+    use Analysis.Protocol.LOCATION_DTO
+    use Analysis.Protocol.Response
+
+    use Collections.LIST
+
+    use Ghul.Pipes
+
+    use Assertions
+
+    // A function's name used as a value refers to the function that the
+    // context chose, wherever that is declared.
+    class FUNCTION_VALUE_DEFINITION_TESTS is
+        init() is si
+
+        // The lines the tests ask about and the ones they expect are 1-based.
+        library_source() -> string =>
+            string.join(
+                "\n",
+                [
+                    "elsewhere(n: int) -> int => n + 1",     // 1
+                    "size(n: int) -> int => n",              // 2
+                    "size(s: string) -> int => s.length",    // 3
+                    "class Scale is",                        // 4
+                    "    init() is si",                      // 5
+                    "    apply(n: int) -> int => n * 3",     // 6
+                    "si",                                    // 7
+                    "same[T](value: T) -> T => value",       // 8
+                    ""
+                ]
+            )
+
+        main_source() -> string =>
+            string.join(
+                "\n",
+                [
+                    "use default",                           // 1
+                    "twice(n: int) -> int => n * 2",         // 2
+                    "let a = [1, 2] |> map(twice)",          // 3, `twice` at 23
+                    "let b: (int) -> int = twice",           // 4, 23
+                    "let c: (int) -> int = elsewhere",       // 5, 23
+                    "let d: (string) -> int = size",         // 6, 26
+                    "let e = [1, 2] |> map(size)",           // 7, 23
+                    "let f: (int) -> int = Scale().apply",   // 8, 31
+                    "let g = [1, 2] |> map(same)",           // 9, 23
+                    "let h: (int) -> int = same[int]",       // 10, 23
+                    "let i = size",                          // 11, 9
+                    ""
+                ]
+            )
+
+        prime(analyser: ANALYSER_PROCESS) is
+            analyser.send_edit_files([EDIT_FILE("library.ghul", library_source()), EDIT_FILE("main.ghul", main_source())])
+
+            let _ = analyser.read_response()
+        si
+
+        describe(locations: LIST[LOCATION_DTO]) -> string =>
+            locations |> map(l => "{l.file}:{l.start_line}") |> join(" ")
+
+        definition(analyser: ANALYSER_PROCESS, line: int, column: int) -> string is
+            analyser.send_definition("main.ghul", line, column)
+
+            if let definition: Response.DEFINITION = analyser.read_query_response() then
+                return describe(definition.locations)
+            fi
+
+            return "not a DEFINITION response"
+        si
+
+        @test()
+        definition_of_a_function_passed_or_stored_by_name__is_its_declaration() is
+            let use analyser = ANALYSER_PROCESS()
+
+            prime(analyser)
+
+            are_equal("main.ghul:2", definition(analyser, 3, 23), "passed to map")
+            are_equal("main.ghul:2", definition(analyser, 4, 23), "stored in a local variable")
+            are_equal("library.ghul:1", definition(analyser, 5, 23), "declared in another file")
+            are_equal("library.ghul:6", definition(analyser, 8, 31), "a method of an object")
+            are_equal("library.ghul:8", definition(analyser, 9, 23), "a generic function")
+            are_equal("library.ghul:8", definition(analyser, 10, 23), "a generic function with its type argument")
+        si
+
+        @test()
+        definition_of_an_overloaded_function_used_as_a_value__is_the_overload_chosen() is
+            let use analyser = ANALYSER_PROCESS()
+
+            prime(analyser)
+
+            are_equal("library.ghul:3", definition(analyser, 6, 26), "chosen by the type of a local variable")
+            are_equal("library.ghul:2", definition(analyser, 7, 23), "chosen by the elements of a pipe")
+        si
+
+        @test()
+        definition_of_an_overloaded_function__where_none_is_chosen__is_every_overload() is
+            let use analyser = ANALYSER_PROCESS()
+
+            prime(analyser)
+
+            are_equal("library.ghul:2 library.ghul:3", definition(analyser, 11, 9))
+        si
+
+        @test()
+        references_to_a_function__include_where_it_is_passed_and_stored_by_name() is
+            let use analyser = ANALYSER_PROCESS()
+
+            prime(analyser)
+
+            analyser.send_references("main.ghul", 2, 1)
+
+            if let references: Response.REFERENCES = analyser.read_query_response() then
+                let found = describe(references.locations)
+
+                is_true(found.contains("main.ghul:3") /\ found.contains("main.ghul:4"), "references: {found}")
+            else
+                fail("expected REFERENCES response")
+            fi
+        si
+    si
+si
