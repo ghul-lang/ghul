@@ -379,7 +379,7 @@ si
 
 The property synthesised from the union's `name` primary parameter implements `NAMED.name`. Every variant inherits `NAMED.label`. A `NAMED` reference accepts any `COLOUR` value, and calls dispatch through the union's base class. A union can declare only traits after the `:`. It cannot declare a base class. Every trait member used through this header form must have a default, or must be a property that the union already supplies, usually through a primary parameter. This is because the union body and its variants can't contain method bodies. To give a union method implementations for a trait, use an [`impl` block](../GHUL.md#partial-and-impl-blocks).
 
-A method or property accessor added to a union, or to one of its variants, through a [`partial` or `impl`](../GHUL.md#partial-and-impl-blocks) block must be pure: declared `pure`, or provably store-free. If one stores, the compiler reports an `impure-union-method` warning.
+A method or property accessor added to a union, or to one of its variants, through a [`partial` or `impl`](../GHUL.md#partial-and-impl-blocks) block must be pure: declared `pure`, or provably store-free. `pure` on a property applies only to its getter, so an assign accessor must be provably store-free. If one stores, the compiler reports an `impure-union-method` warning.
 
 ## enums
 

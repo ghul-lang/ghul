@@ -1,4 +1,6 @@
 namespace Syntax.Process is
+    use Ghul.Pipes
+
     use Logging.Logger
     use LOCATION = Source.LOCATION
     use Symbol = Semantic.Symbols.Symbol
@@ -166,31 +168,12 @@ namespace Syntax.Process is
 
         _getter_fact_discharged(callee: Function, target: Symbol?, path: ACCESS_PATH?) -> bool static is
             let reads = Collections.SET[int]()
-            let reads_elements mut = false
 
-            if target? then
-                if !_collect_hop_reads(target, reads) then
-                    return false
-                fi
-
-                reads_elements = _hop_reads_elements(target)
+            if !_collect_fact_reads(target, path, reads) then
+                return false
             fi
 
-            if path? then
-                if !_collect_hop_reads(path.root, reads) then
-                    return false
-                fi
-
-                reads_elements = reads_elements \/ _hop_reads_elements(path.root)
-
-                for m in path.members do
-                    if !_collect_hop_reads(m, reads) then
-                        return false
-                    fi
-
-                    reads_elements = reads_elements \/ _hop_reads_elements(m)
-                od
-            fi
+            let reads_elements = _fact_reads_elements(target, path)
 
             if _trace_this then
                 let ws = EFFECTS.write_set_of(callee)
@@ -214,6 +197,55 @@ namespace Syntax.Process is
 
             return true
         si
+
+        // Whether a store to `stored`, written in the body being walked,
+        // leaves the fact alone: nothing the fact is read through reads it.
+        // A store that calls an accessor is judged as that call.
+        _store_discharged(stored: Symbol, target: Symbol?, path: ACCESS_PATH?) -> bool static is
+            if _is_in_struct(target, path) /\ MEMBER_STORES.can_hold_struct(stored.type) then
+                return false
+            fi
+
+            if !(target? /\ isa Semantic.Symbols.Property(target)) /\ !(path? /\ path.has_getter_hop) then
+                return true
+            fi
+
+            let reads = Collections.SET[int]()
+
+            return _collect_fact_reads(target, path, reads) /\ !reads.contains(stored.root_specialized_from.id)
+        si
+
+        // Whether the fact is about a member of the struct that the method
+        // being walked runs on, or is read through one: replacing the
+        // struct replaces what the fact is about.
+        _is_in_struct(target: Symbol?, path: ACCESS_PATH?) -> bool static =>
+            CROSSING.is_in_struct(if target? then target else path?.root fi)
+
+        // Add everything that reading what the fact is about reads. False
+        // where that cannot be bounded.
+        _collect_fact_reads(target: Symbol?, path: ACCESS_PATH?, reads: Collections.SET[int]) -> bool static is
+            if target? /\ !_collect_hop_reads(target, reads) then
+                return false
+            fi
+
+            if path? then
+                if !_collect_hop_reads(path.root, reads) then
+                    return false
+                fi
+
+                for m in path.members do
+                    if !_collect_hop_reads(m, reads) then
+                        return false
+                    fi
+                od
+            fi
+
+            return true
+        si
+
+        _fact_reads_elements(target: Symbol?, path: ACCESS_PATH?) -> bool static =>
+            (target? /\ _hop_reads_elements(target)) \/
+            (path? /\ (_hop_reads_elements(path.root) \/ path.members |> any(m => _hop_reads_elements(m))))
 
         // Add the hop symbol itself, and - when it is a property -
         // its getter's read closure. False when the closure cannot be
@@ -273,6 +305,10 @@ namespace Syntax.Process is
         crossing_discharged(crossing: CROSSING, target: Symbol?, path: ACCESS_PATH?, is_presence: bool) -> bool static is
             if EFFECTS.is_lasting(target, path, is_presence) then
                 return true
+            fi
+
+            if let stored = crossing.stored then
+                return _store_discharged(stored, target, path)
             fi
 
             if !crossing.is_known then
@@ -409,6 +445,10 @@ namespace Syntax.Process is
             // since nothing pre-existing can reach the fresh object.
             if callee.is_constructor /\ EFFECTS.constructs_store_free(callee) then
                 return true
+            fi
+
+            if _is_in_struct(target, path) /\ EFFECTS.may_replace_struct(callee) then
+                return false
             fi
 
             if getter then
