@@ -484,10 +484,11 @@ namespace Syntax.Process is
             fi
 
             // A store to anything but a local can change what a
-            // property getter returns, so property facts must not
-            // survive it. Field facts do — a store to one field
-            // cannot alter another, and the assignment transfer
-            // above already handled the target itself.
+            // property getter returns. Field facts survive it: a store
+            // to one field cannot alter another, and the assignment
+            // transfer above already handled the target itself.
+            _note_heap_stores(assignment.left, assignment.location)
+
             if _is_heap_store_target(assignment.left) then
                 _flow.on_heap_store(assignment.location)
             fi
@@ -496,6 +497,48 @@ namespace Syntax.Process is
 
             return true
         si
+
+        // Tell the narrowing flow what each store that the compiled target
+        // `left` makes to the heap can change.
+        _note_heap_stores(left: Trees.Expressions.AssignmentLeftExpression?, location: Source.LOCATION) is
+            if let destructuring: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION = left then
+                for element in destructuring.elements do
+                    _note_heap_stores(element, location)
+                od
+            elif _is_heap_store_target(left) then
+                let target = if let simple: Trees.Expressions.SIMPLE_LEFT_EXPRESSION = left then simple.expression else null fi
+
+                _note_heap_store(target, if target? then _store_value_of(target) else null fi, location)
+            fi
+        si
+
+        _note_heap_store(target: Trees.Expressions.Expression?, value: Value?, location: Source.LOCATION) is
+            if let wrapper: TYPE_WRAPPER = value then
+                _note_heap_store(target, wrapper.value, location)
+            elif let store: IR.Values.Store.SYMBOL = value then
+                _flow.on_store_to(location, store.symbol)
+            elif isa IR.Values.Store.INDIRECT(value) then
+                _flow.on_store_by_reference(location)
+            elif isa IR.Values.Call.INSTANCE(value) \/ isa IR.Values.Call.STRUCT(value) \/ isa IR.Values.Call.STATIC(value) \/ isa IR.Values.Call.GLOBAL(value) then
+                // The accessor's own call has been noted. It needn't have
+                // stored what it was given, so what the assignment proved
+                // of the property doesn't hold.
+                if let property: Semantic.Symbols.Property = _visitor.try_get_narrowing_target(target) then
+                    _flow.on_member_store(location, property)
+                else
+                    _flow.on_store_by_accessor()
+                fi
+            else
+                _flow.on_heap_store(location)
+            fi
+        si
+
+        _store_value_of(target: Trees.Expressions.Expression) -> Value? =>
+            if let ambiguous: Trees.Expressions.AMBIGUOUS_EXPRESSION = target /\ ambiguous.result == Trees.Expressions.AmbiguousExpressionResult.INDEX then
+                ambiguous.index.value
+            else
+                target.value
+            fi
 
         // True when an assignment target writes the heap: a member,
         // index, field or property target — anything except a plain

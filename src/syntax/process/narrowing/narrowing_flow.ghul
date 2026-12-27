@@ -690,8 +690,10 @@ namespace Syntax.Process is
         on_call_of(location: LOCATION, callee: Semantic.Symbols.Function?, given: GIVEN_FUNCTIONS?) is
             _mark_literal_impure()
 
-            let crossing = CROSSING(location, callee, given)
+            _on_crossing(CROSSING(location, callee, given))
+        si
 
+        _on_crossing(crossing: CROSSING) is
             if KILL_LEDGER.can_kill_in_walk then
                 _apply_relations(crossing)
             fi
@@ -798,14 +800,14 @@ namespace Syntax.Process is
             fi
 
             let callee = crossing.callee
-            let reason = if crossing.is_suspension then "other code can run here and change it" elif callee? then "the call to '{callee.name}()' may change it" else "a call here may change it" fi
+            let reason = if crossing.is_suspension then "other code can run here and change it" elif crossing.is_store then "a store here may change it" elif callee? then "the call to '{callee.name}()' may change it" else "a call here may change it" fi
 
             if details.count == 1 then
                 _logger.inlay(crossing.location, "narrowing-killed", "◄", "{details[0]}\n\n{reason}")
                 return
             fi
 
-            let out = Text.StringBuilder(if callee? then "the call to '{callee.name}()' may change:" else "a call here may change:" fi)
+            let out = Text.StringBuilder(if crossing.is_store then "a store here may change:" elif callee? then "the call to '{callee.name}()' may change:" else "a call here may change:" fi)
 
             for detail in details do
                 out.append("\n    ")
@@ -1044,6 +1046,10 @@ namespace Syntax.Process is
                 fi
 
                 for crossing in effects.crossings do
+                    if !crossing.concerns(target) then
+                        continue
+                    fi
+
                     if env.narrowed_type_of(target)? then
                         KILL_LEDGER.record(KILL(crossing.location.file_name, crossing, target, null, false, false))
                     fi
@@ -1094,13 +1100,44 @@ namespace Syntax.Process is
             od
         si
 
-        // Heap-store transfer: a direct store — to a field, a
-        // property, an index or any member path — can change what any
-        // property getter returns, so property facts cannot survive
-        // it. Field facts do: a store to one field cannot alter
-        // another field, and a store to the narrowed field itself is
-        // handled by the assignment transfer. Local facts are
-        // unaffected.
+        // The transfer of a store to `member`, a field or a global
+        // variable. A property getter that reads it can return something
+        // else after the store, which is the question asked of a call: see
+        // RELIANCES.crossing_discharged. Field facts survive: a store to
+        // one field cannot alter another field, and a store to the narrowed
+        // field itself is handled by the assignment transfer. Local facts
+        // are unaffected.
+        on_store_to(location: LOCATION, member: Symbol) is
+            on_store_by_accessor()
+
+            let crossing = CROSSING(location, null)
+
+            crossing.is_store = true
+            crossing.stored = member
+
+            _on_crossing(crossing)
+        si
+
+        // The transfer of a store through a reference, which can be to
+        // anything, so it can end what a call to an unknown function can.
+        on_store_by_reference(location: LOCATION) is
+            let crossing = CROSSING(location, null)
+
+            crossing.is_store = true
+
+            _on_crossing(crossing)
+            on_heap_store(location)
+        si
+
+        // The transfer of a store made by calling an accessor, whose call
+        // has already ended what the accessor can change.
+        on_store_by_accessor() is
+            _heap_epoch = _heap_epoch + 1
+            _mark_literal_impure()
+        si
+
+        // The transfer of a store to something unknown, which any property
+        // getter can read, so no property fact survives it.
         on_heap_store(location: LOCATION) is
             _store_log.add(HEAP_STORE(location, null))
             _drop_property_facts(location, "a store here may change it")
