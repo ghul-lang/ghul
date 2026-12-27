@@ -85,9 +85,6 @@ dotnet build
 [Visual Studio Code](https://code.visualstudio.com) with the
 [ghūl extension](https://marketplace.visualstudio.com/items?itemName=degory.ghul)
 gives you diagnostics, hover, completion and go-to-definition while you work.
-It also needs the source of the linker that is compiled into the compiler. The
-`dotnet build` above fetches it, and so does `build/ghul-link.sh` if you haven't
-built yet. The dev container runs that script for you.
 
 ## Self-hosting and the bootstrap rule
 

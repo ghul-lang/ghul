@@ -3,7 +3,8 @@
 # ghul-link.sh - put the source of ghul-link, the linker compiled into the
 # compiler, in libraries/ghul-link, and print that directory.
 #
-# build/ghul-link.version holds the release tag and the commit it must be.
+# The release is the version of the ghul-link dependency in ghul-project.json,
+# and build/ghul-link.commit holds the commit its tag must be.
 # Nothing is fetched if that commit is already there, so a build after the
 # first one doesn't need the network.
 #
@@ -14,7 +15,15 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 directory="$root/libraries/ghul-link"
 
-read -r tag commit < "$root/build/ghul-link.version"
+version="$(sed -n 's/^ *"ghul-link": {.*"version": "\([0-9][0-9.]*\)".*/\1/p' "$root/ghul-project.json")"
+
+if [ -z "$version" ]; then
+    echo "ghul-project.json: no ghul-link dependency with an exact version" >&2
+    exit 1
+fi
+
+tag="v$version"
+read -r commit < "$root/build/ghul-link.commit"
 
 # The commit in a checkout, or nothing if the directory isn't one. Without
 # the test, git would report the repository around it.
@@ -68,7 +77,7 @@ done
 found="$(commit_in "$fetched/ghul-link")"
 
 if [ "$found" != "$commit" ]; then
-    echo "ghul-link $tag is $found, not $commit as build/ghul-link.version has it" >&2
+    echo "ghul-link $tag is $found, not $commit as build/ghul-link.commit has it" >&2
     exit 1
 fi
 
