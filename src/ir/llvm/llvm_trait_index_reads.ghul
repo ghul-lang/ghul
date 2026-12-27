@@ -1,0 +1,156 @@
+namespace IR.LLVMTarget is
+    use IR.Program
+
+    use Semantic.Types.Type
+
+    use LLVM.BLOCK
+    use LLVM.IntegerPredicate
+    use LLVM.Types
+
+    use Values.Value
+
+    partial LLVM_LOWERING is
+        // Lowers `call`, where it reads `a[i]` through a trait an array or a
+        // list implements, as a test of the receiver's class and a read of
+        // its storage, answering whether it did.
+        //
+        // The test loads the receiver's descriptor, which never changes, so
+        // LLVM can move it out of a loop. A receiver of any other class, a
+        // null one, and an index out of range take the call as written, so
+        // each does and throws what it did.
+        _lower_trait_index(call: Values.Call.INSTANCE) -> bool is
+            let objects = _objects
+
+            if !objects? \/ !objects.is_built \/ call.arguments.count != 1 \/ call.from.is_value_type \/ isa Values.CONSTRAINED(call.from) then
+                return false
+            fi
+
+            if !_is_int_indexer(call) then
+                return false
+            fi
+
+            let receiver_type = _specialize(call.from.type)
+            let result_type = _specialize(call.type)
+            let held = _held(result_type)
+
+            if !receiver_type? \/ !result_type? \/ !held? then
+                return false
+            fi
+
+            let candidates = _index_candidates(receiver_type, result_type)
+
+            if candidates.count == 0 then
+                return false
+            fi
+
+            let receiver = _value_of(call.from)
+            let index = _value_of(call.arguments[0])
+
+            if !receiver? \/ !index? then
+                return true
+            fi
+
+            let result = _slot(held)
+            let slow = _new_block()
+            let join = _new_block()
+            let check = _new_block()
+
+            _current.branch(_current.compare(IntegerPredicate.NE, receiver, LLVM.Values.null_pointer), check, slow)
+
+            _start(check)
+
+            let descriptor = _strings!.load_descriptor(_current, receiver)
+
+            for candidate in candidates do
+                let matched = _new_block()
+                let next = _new_block()
+
+                _current.branch(_current.compare(IntegerPredicate.EQ, descriptor, LLVM.Values.global(objects.descriptor_name(candidate.type))), matched, next)
+
+                _start(matched)
+                _read_indexed(candidate, receiver, index, result, slow, join)
+
+                _start(next)
+            od
+
+            _current.branch(slow)
+
+            _start(slow)
+            _preevaluated[call.from] = receiver
+            _preevaluated[call.arguments[0]] = index
+            _call_instance(call)
+
+            if let made = _pop() then
+                _current.store(made, result, 0)
+            fi
+
+            _current.branch(join)
+
+            _start(join)
+            _push(_current.load(held, result, 0))
+
+            return true
+        si
+
+        // Reads the element of `receiver`, exactly of the class `member` has,
+        // at `index` into `result` and goes to `join`, or goes to `slow`
+        // where the index is out of range.
+        _read_indexed(
+            member: (type: CLASS_INSTANCE, kind: StorageKind, array: CLASS_INSTANCE),
+            receiver: LLVM.Value,
+            index: LLVM.Value,
+            result: LLVM.Value,
+            slow: BLOCK,
+            join: BLOCK
+        ) is
+            let arrays = _arrays!
+            let is_list = member.kind == StorageKind.LIST
+            let count = if is_list then _load_field(member.type, receiver, "_count", Types.i32) else arrays.count(_current, receiver) fi
+
+            if !count? then
+                _current.branch(slow)
+                return
+            fi
+
+            let in_range = _new_block()
+
+            _current.branch(_current.compare(IntegerPredicate.ULT, index, count), in_range, slow)
+
+            _start(in_range)
+
+            let storage = if is_list then _load_field(member.type, receiver, "_items", Types.pointer)! else receiver fi
+
+            _current.store(arrays.load(_current, member.array, storage, index), result, 0)
+            _current.branch(join)
+        si
+
+        // The arrays and lists `a[i]` is read from directly where `a` is of
+        // the trait `receiver_type`: those the program makes whose elements
+        // are held as `result_type` is.
+        _index_candidates(receiver_type: Type, result_type: Type) -> Collections.LIST[(type: CLASS_INSTANCE, kind: StorageKind, array: CLASS_INSTANCE)] is
+            let objects = _objects!
+            let arrays = _arrays!
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let result = Collections.LIST[(type: CLASS_INSTANCE, kind: StorageKind, array: CLASS_INSTANCE)]()
+
+            if let trait_type = objects.trait_of(receiver_type), implementors = objects.implementors(trait_type) then
+                for implementor in implementors do
+                    if let kind = _storage_kind(implementor) /\ objects.is_allocated(implementor) /\ (kind == StorageKind.ARRAY \/ kind == StorageKind.LIST) then
+                        let array = if kind == StorageKind.ARRAY then implementor else arrays.array_of(lookup.get_array_type(implementor.arguments[0])) fi
+
+                        if array? /\ _is_held_alike(arrays.element_of(array), result_type) then
+                            result.add((implementor, kind, array))
+                        fi
+                    fi
+                od
+            fi
+
+            return if result.count <= COUNTED_FAMILY_LIMIT then result else Collections.LIST[(type: CLASS_INSTANCE, kind: StorageKind, array: CLASS_INSTANCE)]() fi
+        si
+
+        // Whether a value of `element` read from an array needs no conversion
+        // to be a `result`.
+        _is_held_alike(element: Type, result: Type) -> bool =>
+            element.compare(result) == Semantic.Types.MATCH.SAME \/ (!element.is_value_type /\ !result.is_value_type)
+    si
+si
