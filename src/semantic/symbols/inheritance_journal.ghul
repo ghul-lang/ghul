@@ -37,9 +37,44 @@ namespace Semantic.Symbols is
     class INHERITANCE_JOURNAL is
         _stack: Collections.LIST[INHERITANCE_JOURNAL] static
 
+        // The journals of the current build that added a link to a symbol
+        // that outlives a rebuild.
+        _linked: Collections.SET[INHERITANCE_JOURNAL] static
+
         init() static is
             _stack = Collections.LIST[INHERITANCE_JOURNAL]()
+            _linked = Collections.SET[INHERITANCE_JOURNAL]()
         si
+
+        // Takes the links to this build's classes and members out of the
+        // imported and built-in symbols, which outlive a rebuild. A link
+        // left there would keep every symbol of this build alive.
+        remove_links_from_retained_symbols() static is
+            for journal in _linked do
+                for op in journal._ops do
+                    if _is_link_from_retained_symbol(op) then
+                        _undo(op)
+                    fi
+                od
+            od
+
+            _linked.clear()
+        si
+
+        // Whether `op` made a symbol that outlives a rebuild refer to one
+        // that might not.
+        _is_link_from_retained_symbol(op: InheritanceOp) -> bool static =>
+            case op
+            when o: InheritanceOp.FUNCTION_OVERRIDER_ADDED then _is_retained(o.holder)
+            when o: InheritanceOp.FUNCTION_OVERRIDEE_ADDED then _is_retained(o.holder)
+            when o: InheritanceOp.PROPERTY_OVERRIDER_ADDED then _is_retained(o.holder)
+            when o: InheritanceOp.PROPERTY_OVERRIDEE_ADDED then _is_retained(o.holder)
+            when o: InheritanceOp.IMPLEMENTOR_ADDED then _is_retained(o.holder)
+            else false
+            esac
+
+        _is_retained(symbol: Symbol) -> bool static =>
+            symbol.is_reflected \/ symbol.location.is_internal
 
         current: INHERITANCE_JOURNAL? static =>
             if _stack.count > 0 then
@@ -70,6 +105,11 @@ namespace Semantic.Symbols is
 
         record(op: InheritanceOp) is
             _ops.add(op)
+
+            // An imported class is kept along with the symbols it links to.
+            if !for_class.is_reflected /\ _is_link_from_retained_symbol(op) then
+                _linked.add(self)
+            fi
         si
 
         // Reverse every recorded mutation, newest first.
@@ -77,41 +117,44 @@ namespace Semantic.Symbols is
             let i mut = _ops.count - 1
 
             while i >= 0 do
-                let op = _ops[i]
-
-                if let member_added: InheritanceOp.MEMBER_ADDED = op then
-                    member_added.scope.remove_direct(member_added.name)
-                elif let member_replaced: InheritanceOp.MEMBER_REPLACED = op then
-                    member_replaced.scope.put_direct(member_replaced.name, member_replaced.previous)
-                elif let group_member: InheritanceOp.GROUP_MEMBER_ADDED = op then
-                    group_member.group.remove(group_member.function)
-                elif let type_group_member: InheritanceOp.TYPE_GROUP_MEMBER_ADDED = op then
-                    type_group_member.group.remove(type_group_member.classy)
-                elif let function_overrider: InheritanceOp.FUNCTION_OVERRIDER_ADDED = op then
-                    function_overrider.holder.remove_overrider(function_overrider.overrider)
-                elif let function_overridee: InheritanceOp.FUNCTION_OVERRIDEE_ADDED = op then
-                    function_overridee.holder.remove_overridee(function_overridee.overridee)
-                elif let property_overrider: InheritanceOp.PROPERTY_OVERRIDER_ADDED = op then
-                    property_overrider.holder.remove_overrider(property_overrider.overrider)
-                elif let property_overridee: InheritanceOp.PROPERTY_OVERRIDEE_ADDED = op then
-                    property_overridee.holder.remove_overridee(property_overridee.overridee)
-                elif let implementor_added: InheritanceOp.IMPLEMENTOR_ADDED = op then
-                    implementor_added.holder.remove_implementor(implementor_added.implementor)
-                elif let merged_slot: InheritanceOp.MERGED_SLOT_ADDED = op then
-                    merged_slot.holder.remove_merged_slot(merged_slot.slot)
-                elif let il_name_set: InheritanceOp.IL_NAME_SET = op then
-                    il_name_set.symbol.il_name_override = null
-                elif let assign_inherited: InheritanceOp.PROPERTY_ASSIGN_INHERITED = op then
-                    assign_inherited.property.assign_function = null
-                    assign_inherited.property.is_assignable = false
-                elif let getter_added: InheritanceOp.TRAIT_PROPERTY_GETTER_ADDED = op then
-                    getter_added.variant.remove_trait_property_getter(getter_added.getter)
-                fi
+                _undo(_ops[i])
 
                 i = i - 1
             od
 
             _ops.clear()
+            _linked.remove(self)
+        si
+
+        _undo(op: InheritanceOp) static is
+            if let member_added: InheritanceOp.MEMBER_ADDED = op then
+                member_added.scope.remove_direct(member_added.name)
+            elif let member_replaced: InheritanceOp.MEMBER_REPLACED = op then
+                member_replaced.scope.put_direct(member_replaced.name, member_replaced.previous)
+            elif let group_member: InheritanceOp.GROUP_MEMBER_ADDED = op then
+                group_member.group.remove(group_member.function)
+            elif let type_group_member: InheritanceOp.TYPE_GROUP_MEMBER_ADDED = op then
+                type_group_member.group.remove(type_group_member.classy)
+            elif let function_overrider: InheritanceOp.FUNCTION_OVERRIDER_ADDED = op then
+                function_overrider.holder.remove_overrider(function_overrider.overrider)
+            elif let function_overridee: InheritanceOp.FUNCTION_OVERRIDEE_ADDED = op then
+                function_overridee.holder.remove_overridee(function_overridee.overridee)
+            elif let property_overrider: InheritanceOp.PROPERTY_OVERRIDER_ADDED = op then
+                property_overrider.holder.remove_overrider(property_overrider.overrider)
+            elif let property_overridee: InheritanceOp.PROPERTY_OVERRIDEE_ADDED = op then
+                property_overridee.holder.remove_overridee(property_overridee.overridee)
+            elif let implementor_added: InheritanceOp.IMPLEMENTOR_ADDED = op then
+                implementor_added.holder.remove_implementor(implementor_added.implementor)
+            elif let merged_slot: InheritanceOp.MERGED_SLOT_ADDED = op then
+                merged_slot.holder.remove_merged_slot(merged_slot.slot)
+            elif let il_name_set: InheritanceOp.IL_NAME_SET = op then
+                il_name_set.symbol.il_name_override = null
+            elif let assign_inherited: InheritanceOp.PROPERTY_ASSIGN_INHERITED = op then
+                assign_inherited.property.assign_function = null
+                assign_inherited.property.is_assignable = false
+            elif let getter_added: InheritanceOp.TRAIT_PROPERTY_GETTER_ADDED = op then
+                getter_added.variant.remove_trait_property_getter(getter_added.getter)
+            fi
         si
     si
 si

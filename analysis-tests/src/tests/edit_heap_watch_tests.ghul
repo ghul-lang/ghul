@@ -1,0 +1,98 @@
+namespace Analysis.Tests is
+    use Analysis.Protocol.ANALYSER_PROCESS
+    use Analysis.Protocol.EDIT_FILE
+    use Analysis.Protocol.Response
+
+    use Assertions
+
+    // What the rebuilds that edits make do to the analyser's heap, for a
+    // client that never sends a compile. The heap is read from what the
+    // watchdog logs, which it takes after a collection.
+    class EDIT_HEAP_WATCH_TESTS is
+        init() is si
+
+        // The rebuild on which the watchdog logs a heap it is asked to check.
+        logged_rebuild: int => 32
+
+        // Rebuilds enough to fix the baseline.
+        warm_up_rebuilds: int => 6
+
+        // Two files in one edit take the whole-project rebuild.
+        rebuild(analyser: ANALYSER_PROCESS, count: int) is
+            for i in 0..count do
+                send_both(analyser, "one_{i}() is si\n", "two_{i}() is si\n")
+            od
+        si
+
+        send_both(analyser: ANALYSER_PROCESS, one: string, two: string) is
+            analyser.send_edit_files([EDIT_FILE("one.ghul", one), EDIT_FILE("two.ghul", two)])
+
+            let response = analyser.read_response()
+
+            assert isa Response.DIAGNOSTICS(response) else "expected DIAGNOSTICS response\n"
+                "--- analyser stderr ---\n{analyser.stderr_capture}"
+        si
+
+        // The megabytes written after `label` in the analyser's log, which is
+        // read on its own thread and so can come after the response.
+        logged_megabytes(analyser: ANALYSER_PROCESS, label: string) -> int is
+            for attempt in 0..500 do
+                if analyser.stderr_capture.contains(label) then
+                    break
+                fi
+
+                Concurrency.sleep(10).wait()
+            od
+
+            let log = analyser.stderr_capture
+            let start = log.index_of(label)
+
+            assert start >= 0 else "expected '{label}' in the analyser's log:\n{log}"
+
+            let digits = log.substring(start + label.length)
+
+            return int.parse(digits.substring(0, digits.index_of(" MB")))
+        si
+
+        // Each rebuild abandons the symbols of the one before. Were they
+        // kept, 27 rebuilds of the runtime's sources would add over 600 MB.
+        @test()
+        rebuilds_made_by_edits_should_not_keep_the_symbols_of_earlier_ones() is
+            let use analyser = ANALYSER_PROCESS()
+
+            rebuild(analyser, logged_rebuild)
+
+            analyser.send_heap_check()
+
+            let response = analyser.read_response()
+            assert isa Response.HEAP_CHECK(response) else "expected HEAP_CHECK response"
+
+            let baseline = logged_megabytes(analyser, "watchdog: baseline ")
+            let heap = logged_megabytes(analyser, "watchdog: heap ")
+
+            is_true(heap < baseline + 100, "the heap grew from {baseline} MB to {heap} MB over the rebuilds")
+        si
+
+        @test()
+        heap_growth_should_restart_an_analyser_sent_only_edits() is
+            let use analyser = ANALYSER_PROCESS()
+
+            rebuild(analyser, warm_up_rebuilds)
+
+            let source = Text.StringBuilder()
+
+            for i in 0..8000 do
+                source.append("class C{i} is\n    a: int\n    b: string\n    init(a: int, b: string) is self.a = a; self.b = b; si\n    f(x: int) -> int => x * a + {i}\nsi\n")
+            od
+
+            send_both(analyser, source.to_string(), "two() is si\n")
+
+            analyser.send_heap_check()
+
+            let response = analyser.read_response()
+
+            assert isa Response.RESTART(response) else "expected a restart\n"
+                "--- analyser stderr ---\n{analyser.stderr_capture}"
+        si
+    si
+si
