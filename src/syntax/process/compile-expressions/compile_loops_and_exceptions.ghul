@@ -131,10 +131,7 @@ namespace Syntax.Process is
 
             if !frame.body_seen then
                 frame.body_seen = true
-
-                if !_flow.is_unreachable then
-                    frame.can_complete = true
-                fi
+                frame.note_completion(_flow.current_env)
             fi
 
             // a catch can go on from anywhere in the body
@@ -182,9 +179,7 @@ namespace Syntax.Process is
                     _flow.forget_dead_ends_since(mark)
                 fi
 
-                if _flow.is_unreachable then
-                    frame.finally_diverges = true
-                fi
+                frame.finally_exit = _flow.current_env.copy()
             fi
 
             return true
@@ -207,15 +202,25 @@ namespace Syntax.Process is
 
             if frame? then
                 // Conservative: an exception can leave the try body
-                // at any point, so no narrowing survives the try —
-                // only the pre-try definite-assignment facts. When
-                // neither the body nor any handler can complete
-                // normally, or the finally cannot, control never
-                // falls through the try.
-                if frame.can_complete /\ !frame.finally_diverges then
-                    _flow.set_env(frame.entry.with_only_assigned())
-                else
+                // at any point, so no narrowing survives the try.
+                // Control reaches the code after it only once the
+                // body or a handler has completed, and then the
+                // finally, so what every such path assigned stays
+                // assigned. When neither the body nor any handler can
+                // complete normally, or the finally cannot, control
+                // never falls through the try.
+                let finally_exit = frame.finally_exit
+
+                if frame.completed.is_bottom \/ (finally_exit? /\ finally_exit.is_bottom) then
                     _flow.set_unreachable()
+                else
+                    let after = frame.completed.with_only_assigned()
+
+                    if finally_exit? then
+                        after.adopt_assigned(finally_exit)
+                    fi
+
+                    _flow.set_env(after)
                 fi
             else
                 _flow.set_env(NARROW_ENV())
@@ -242,10 +247,7 @@ namespace Syntax.Process is
             // whether the body can complete normally.
             if frame? /\ !frame.body_seen then
                 frame.body_seen = true
-
-                if !_flow.is_unreachable then
-                    frame.can_complete = true
-                fi
+                frame.note_completion(_flow.current_env)
             fi
 
             // A throw can land anywhere in the try body, so nothing
@@ -264,9 +266,7 @@ namespace Syntax.Process is
             // reaches the end of the try statement.
             let frame = _try_flow_frame
 
-            if frame? /\ !_flow.is_unreachable then
-                frame.can_complete = true
-            fi
+            frame?.note_completion(_flow.current_env)
 
             if !`catch.variable? then
                 return
@@ -366,24 +366,46 @@ namespace Syntax.Process is
 
                 `do.loop_effects = _flow.finish_loop(`do, `do, kept, mark)
 
-                if !`do.condition? /\ !`do.binding? /\ !_loop_body_has_break(`do.body) then
+                let at_breaks = current_loop_frame()?.at_breaks
+
+                if !`do.condition? /\ !`do.binding? /\ !at_breaks? then
                     // An unconditional loop with no `break` cannot
                     // be exited — control never falls through it.
                     _flow.set_unreachable()
                 else
+                    // Only a `break` leaves an endless loop, so what is
+                    // assigned at every one of them is assigned after it.
+                    if at_breaks? /\ _is_endless(`do) then
+                        kept.adopt_assigned(at_breaks)
+                    fi
+
                     _flow.set_env(kept)
                 fi
             fi
         si
 
-        // True iff `body` contains a `break` targeting the loop it
-        // is the body of — a `break` inside a nested loop does not
-        // count (it targets that inner loop).
-        _loop_body_has_break(body: Trees.Statements.LIST) -> bool is
-            let finder = LOOP_BREAK_FINDER()
-            body.walk(finder)
+        // Whether nothing but a `break`, a `return` or a `throw` ends the
+        // loop: it has no condition, or its condition is the literal `true`.
+        _is_endless(`do: Trees.Statements.DO) -> bool static is
+            if `do.binding? then
+                return false
+            fi
 
-            return finder.found
+            if let condition = `do.condition then
+                return isa Trees.Expressions.Literals.BOOLEAN(condition) /\ condition.value_string =~ "true"
+            fi
+
+            return true
+        si
+
+        // Records what is assigned where a `break` leaves the loop `target`,
+        // which can be further out than the innermost one.
+        note_break(target: Trees.Node?) is
+            for frame in _visitor.loop_value_frames do
+                if frame.node == target then
+                    frame.note_break(_flow.current_env)
+                fi
+            od
         si
 
         // --- loop-as-expression value machinery ---
@@ -517,6 +539,10 @@ namespace Syntax.Process is
         has_valued_break: bool public
         valued_break_location: Source.LOCATION? public
 
+        // What holds at every `break` that leaves the loop, or null
+        // until one is reached.
+        at_breaks: NARROW_ENV?
+
         init(
             node: Trees.Statements.Statement,
             label_name: string?,
@@ -532,6 +558,10 @@ namespace Syntax.Process is
             self.contributions = Collections.LIST[Semantic.Types.Type]()
             self.has_valued_break = false
             self.valued_break_location = null
+        si
+
+        note_break(env: NARROW_ENV) is
+            at_breaks = if at_breaks? then NARROW_ENV.join(at_breaks, env) else env.copy() fi
         si
 
         note_contribution(type: Semantic.Types.Type, location: Source.LOCATION) is
