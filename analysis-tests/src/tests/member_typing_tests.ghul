@@ -1,0 +1,211 @@
+namespace Analysis.Tests is
+    use Collections.LIST
+    use Collections.SET
+
+    use Ghul.Pipes
+
+    use Analysis.Protocol.ANALYSER_PROCESS
+    use Analysis.Protocol.EDIT_FILE
+    use Analysis.Protocol.Response
+
+    use Assertions
+
+    // Types a member into a class one character at a time, and after every
+    // character compares an analyser that is sent only the edited file, and
+    // so takes the incremental routes where it can, with one that is sent
+    // both files each time, which always rebuilds. The two have to report the
+    // same diagnostics and the same hovers, in the edited file and in another
+    // that uses the class.
+    //
+    // The class beside the edited one has a declaration in error, which has
+    // to go on being reported.
+    class MEMBER_TYPING_TESTS is
+        init() is si
+
+        _paths: string[] => ["edited.ghul", "user.ghul"]
+
+        _edited(member: string) -> string =>
+            "namespace MemberTyping is\n"
+            "    class BAD is\n"
+            "        _wrong: NOWHERE;\n"
+            "        init() is si\n"
+            "    si\n"
+            "\n"
+            "    class BOX is\n"
+            "        first: int;\n"
+            "\n"
+            "        {member}\n"
+            "\n"
+            "        last() -> int => first;\n"
+            "\n"
+            "        init() is\n"
+            "            first = 1;\n"
+            "        si\n"
+            "\n"
+            "        total() -> int is\n"
+            "            let a = size;\n"
+            "            let b = _kept;\n"
+            "            return first + twice(a);\n"
+            "        si\n"
+            "    si\n"
+            "si\n"
+
+        _user() -> string =>
+            "namespace MemberTyping is\n"
+            "    use_box(box: BOX) -> int is\n"
+            "        let s = box.size;\n"
+            "        let made = BOX();\n"
+            "        return s + box.twice(2) + made.first;\n"
+            "    si\n"
+            "si\n"
+
+        @test()
+        typing_a_field_matches_a_rebuild() is
+            _type_member("_kept: int", 0)
+        si
+
+        @test()
+        typing_a_property_used_from_another_file_matches_a_rebuild() is
+            _type_member("size: int public", 3)
+        si
+
+        @test()
+        typing_a_property_with_a_body_matches_a_rebuild() is
+            _type_member("size: int => first", 8)
+        si
+
+        // Until its `(` is typed, a method reads as a property.
+        @test()
+        typing_a_method_matches_a_rebuild() is
+            _type_member("twice(n: int) -> int => n * 2", 4)
+        si
+
+        // The other file has a function whose return type comes from the
+        // property, so its declarations change with it.
+        @test()
+        changing_a_property_another_file_infers_from_rebuilds() is
+            let use analyser = ANALYSER_PROCESS()
+
+            let class_source = (type: string) =>
+                "class BOX is\n"
+                "    size: {type}?;\n"
+                "    init() is si\n"
+                "si\n"
+
+            let user_source =
+                "size_of(box: BOX) => box.size;\n"
+                "\n"
+                "report(box: BOX) -> void is\n"
+                "    let n: int? = size_of(box);\n"
+                "si\n"
+
+            _edit(analyser, [EDIT_FILE("box.ghul", class_source("int")), EDIT_FILE("infers.ghul", user_source)])
+
+            assert _state(analyser, ["infers.ghul"]) |> all(line => !line.starts_with("diagnostic"))
+
+            assert_work(
+                analyser,
+                "changing the type of a property that another file infers a signature from",
+                [exactly("edit-declined-dependent-inferred-declarations", 1)],
+                () is
+                    _edit(analyser, [EDIT_FILE("box.ghul", class_source("string"))])
+                si
+            )
+
+            assert
+                _state(analyser, ["infers.ghul"]) |> any(line => line.starts_with("diagnostic"))
+            else
+                "the inferred signature kept the old type"
+        si
+
+        _type_member(member: string, start: int) is
+            // An edit for each character is enough full compiles for the analyser
+            // to restart itself when its heap has grown (issue #4721), which would
+            // end the test.
+            let use incremental = ANALYSER_PROCESS(["--no-analysis-heap-watchdog"])
+            let use rebuilding = ANALYSER_PROCESS(["--no-analysis-heap-watchdog"])
+
+            _edit(incremental, [EDIT_FILE("edited.ghul", _edited("")), EDIT_FILE("user.ghul", _user())])
+
+            let before = _incremental_edits(incremental)
+            let failures = LIST[string]()
+
+            for length in start::member.length do
+                let typed = member.substring(0, length)
+
+                _edit(incremental, [EDIT_FILE("edited.ghul", _edited(typed))])
+                _edit(rebuilding, [EDIT_FILE("edited.ghul", _edited(typed)), EDIT_FILE("user.ghul", _user())])
+
+                let actual = _state(incremental, _paths)
+                let expected = _state(rebuilding, _paths)
+
+                // While what was typed doesn't parse, the incremental routes
+                // keep the last types they had.
+                if expected |> any(line => line.contains("syntax error")) then
+                    continue
+                fi
+
+                for line in expected do
+                    if !actual.contains(line) then
+                        failures.add("'{typed}' lacks {line}")
+                    fi
+                od
+
+                for line in actual do
+                    if !expected.contains(line) then
+                        failures.add("'{typed}' has {line}")
+                    fi
+                od
+            od
+
+            assert failures.count == 0 else failures |> string("\n")
+
+            assert _incremental_edits(incremental) > before else "no edit took an incremental route"
+        si
+
+        _incremental_edits(analyser: ANALYSER_PROCESS) -> int is
+            let counts = analyser.stat_counts()
+
+            return if counts.contains_key(edit_path_interface_incremental) then counts[edit_path_interface_incremental] else 0 fi
+        si
+
+        _edit(analyser: ANALYSER_PROCESS, files: EDIT_FILE[]) is
+            analyser.send_edit_files(files)
+
+            let response = analyser.read_response()
+
+            assert isa Response.DIAGNOSTICS(response) else "expected diagnostics"
+        si
+
+        // What an editor shows after the compile that follows an edit. A hover
+        // is known by where it starts: a declaration that isn't finished can
+        // end in either of two places.
+        _state(analyser: ANALYSER_PROCESS, paths: string[]) -> SET[string] is
+            let result = SET[string]()
+
+            analyser.send_compile()
+
+            let response = analyser.read_response()
+
+            assert isa Response.DIAGNOSTICS(response) else "expected diagnostics"
+
+            for d in user_diagnostics_of(cast Response.DIAGNOSTICS(response)) do
+                result.add("diagnostic {d}")
+            od
+
+            for path in paths do
+                analyser.send_hover_map(path)
+
+                let hovers = analyser.read_query_response()
+
+                assert isa Response.HOVER_MAP(hovers) else "expected a hover map"
+
+                for entry in (cast Response.HOVER_MAP(hovers)).entries do
+                    result.add("hover {path} {entry.start_line},{entry.start_column} {entry.description}")
+                od
+            od
+
+            return result
+        si
+    si
+si
