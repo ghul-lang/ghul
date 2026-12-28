@@ -887,6 +887,11 @@ namespace Analysis is
         // are still valid). Null on a cold / first-parse EDIT.
         _retained: SOURCE_FILE?
 
+        // What the last build reported against the declarations of the file
+        // most recently parsed, taken before the parse cleared it. An
+        // incremental path walks only what changed, so it puts back the rest.
+        _retained_diagnostics: Logging.DIAGNOSTIC_MESSAGE[]
+
         // Where the collector does not collect in the background, the first
         // whole-project rebuild leaves most of a full collection's work
         // pending, and requests start straight after it, too close together
@@ -964,6 +969,7 @@ namespace Analysis is
         super()
 
         init(..) is
+            _retained_diagnostics = Collections.LIST[Logging.DIAGNOSTIC_MESSAGE]()
             _source_files_by_path = Collections.MAP[string,SOURCE_FILE]()
             _mentioned_names = Collections.MAP[string, (definition: Syntax.Trees.Definitions.Definition, text: string?, names: Collections.SET[string])]()
         si
@@ -993,6 +999,8 @@ namespace Analysis is
         si
 
         parse_and_add_file(path: string, reader: IO.TextReader, is_internal_file: bool) is
+            _retained_diagnostics = IoC.CONTAINER.instance.logger.declaration_diagnostics_for(path)
+
             IoC.CONTAINER.instance.logger.clear(path, false)
 
             // The re-parse replaces this file's tree; node-keyed state
@@ -1156,6 +1164,12 @@ namespace Analysis is
                 fi
             od
 
+            // What is appended may be what a declaration somewhere failed to
+            // find, and nothing here resolves a declaration again.
+            if _any_declaration_errors() then
+                return _decline(WORK_COUNTERS.DECLARATION_DIAGNOSTICS)
+            fi
+
             // Split the donor: the leading definitions pair with the
             // retained skeleton; the tail is the appended declarations.
             let appended = Collections.LIST[Syntax.Trees.Definitions.Definition]()
@@ -1305,8 +1319,8 @@ namespace Analysis is
             diagnostics: Collections.LIST[Protocol.DIAGNOSTIC],
             checked_paths: Collections.LIST[string]
         ) -> bool is
-            let retained_members = retained_body.definitions
-            let donor_members = donor_body.definitions
+            let retained_members = _written_members(retained_body)
+            let donor_members = _written_members(donor_body)
 
             let retained_count = retained_members.count
             let donor_count = donor_members.count
@@ -1346,18 +1360,57 @@ namespace Analysis is
                 fi
             fi
 
-            return _try_replace_functions(retained, donor_signature, chain, retained_body, donor_body, prefix, retained_window, donor_window, slice_class, diagnostics, checked_paths)
+            return _try_replace_members(retained, donor_signature, chain, retained_body, donor_body, retained_members, donor_members, prefix, retained_window, donor_window, slice_class, diagnostics, checked_paths)
+        si
+
+        // The members of a body, less those synthesized for one of its
+        // properties, which are added after all the others and come and go
+        // with the property.
+        _written_members(body: Syntax.Trees.Definitions.LIST) -> Collections.LIST[Syntax.Trees.Definitions.Definition] is
+            let companions = Collections.SET[Syntax.Trees.Definitions.Definition]()
+
+            for member in body.definitions do
+                for companion in _companions_of(member) do
+                    companions.add(companion)
+                od
+            od
+
+            return body.definitions |> filter(member => !companions.contains(member)) |> Collections.LIST()
+        si
+
+        // What was synthesized for a property, in the order it was added.
+        _companions_of(member: Syntax.Trees.Definitions.Definition) -> Collections.LIST[Syntax.Trees.Definitions.Definition] is
+            let result = Collections.LIST[Syntax.Trees.Definitions.Definition]()
+
+            if let property: Syntax.Trees.Definitions.PROPERTY = member then
+                if let variable = property.backing_variable then
+                    result.add(variable)
+                fi
+
+                if let read_function = property.read_function then
+                    result.add(read_function)
+                fi
+
+                if let assign_function = property.assign_function then
+                    result.add(assign_function)
+                fi
+            fi
+
+            return result
         si
 
         // Replace the changed window of a member list, when every member
-        // in it (both outgoing and incoming) is a function definition. All
-        // guards run before anything is mutated.
-        _try_replace_functions(
+        // in it (both outgoing and incoming) is a function definition or,
+        // in a class, a property or field. All guards run before anything
+        // is mutated.
+        _try_replace_members(
             retained: SOURCE_FILE,
             donor_signature: string,
             chain: Collections.LIST[Syntax.Trees.Definitions.Definition],
             retained_body: Syntax.Trees.Definitions.LIST,
             donor_body: Syntax.Trees.Definitions.LIST,
+            retained_members: Collections.LIST[Syntax.Trees.Definitions.Definition],
+            donor_members: Collections.LIST[Syntax.Trees.Definitions.Definition],
             prefix: int,
             retained_window: int,
             donor_window: int,
@@ -1365,9 +1418,6 @@ namespace Analysis is
             diagnostics: Collections.LIST[Protocol.DIAGNOSTIC],
             checked_paths: Collections.LIST[string]
         ) -> bool is
-            let retained_members = retained_body.definitions
-            let donor_members = donor_body.definitions
-
             // Texts for the body comparison in the identity adoption after
             // the reconcile: the outgoing members' spans index into the
             // text the retained tree was parsed from, the incoming
@@ -1378,6 +1428,18 @@ namespace Analysis is
             let incoming_text = find_source_file(retained.file_name)?.source_text
 
             let removed_functions = Collections.LIST[Semantic.Symbols.Function]()
+            let removed_function_definitions = Collections.LIST[Syntax.Trees.Definitions.Definition]()
+
+            // The outgoing properties, fields and backing variables.
+            let removed_variables = Collections.LIST[Semantic.Symbols.Symbol]()
+
+            // Every outgoing symbol, of either kind.
+            let outgoing_symbols = Collections.LIST[Semantic.Symbols.Symbol]()
+
+            let outgoing_members = retained_members |> skip(prefix) |> take(retained_window) |> Collections.LIST()
+            let incoming_members = donor_members |> skip(prefix) |> take(donor_window) |> Collections.LIST()
+
+            let replaces_properties = _any_property(outgoing_members) \/ _any_property(incoming_members)
 
             // Set when a body elsewhere in the edited file binds an
             // outgoing function: those bodies must re-compile against the
@@ -1387,8 +1449,23 @@ namespace Analysis is
             let needs_dependent_recompile mut = false
             let dependent_file_names = Collections.SET[string]()
 
-            for i in 0..retained_window do
-                let member = retained_members[prefix + i]
+            for member in outgoing_members do
+                if isa Syntax.Trees.Definitions.PROPERTY(member) /\ slice_class? then
+                    // Every symbol the property stands for goes, and the
+                    // file's bodies are all compiled again below.
+                    if let symbol = _symbol_for(member) then
+                        removed_variables.add(symbol)
+                    fi
+
+                    for companion in _companions_of(member) do
+                        if let accessor = _function_symbol_for(companion) then
+                            removed_functions.add(accessor)
+                            removed_function_definitions.add(companion)
+                        fi
+                    od
+
+                    continue
+                fi
 
                 let function = _function_symbol_for(member)
 
@@ -1460,13 +1537,27 @@ namespace Analysis is
                 od
 
                 removed_functions.add(function)
+                removed_function_definitions.add(member)
             od
 
-            for i in 0..donor_window do
-                if !isa Syntax.Trees.Definitions.FUNCTION(donor_members[prefix + i]) then
+            for member in incoming_members do
+                if
+                    !isa Syntax.Trees.Definitions.FUNCTION(member) /\
+                    !(isa Syntax.Trees.Definitions.PROPERTY(member) /\ slice_class?)
+                then
                     return _decline(WORK_COUNTERS.INCOMING_NOT_A_FUNCTION)
                 fi
             od
+
+            if slice_class? /\ _may_change_abstractness(slice_class, removed_functions, incoming_members) then
+                return _decline(WORK_COUNTERS.ABSTRACTNESS)
+            fi
+
+            // A declaration beside the changed ones may be in error because
+            // of them, or have been, and it isn't checked again here.
+            if _any_diagnostic_beside(retained_members, chain, outgoing_members) then
+                return _decline(WORK_COUNTERS.DECLARATION_DIAGNOSTICS)
+            fi
 
             // The implementor closure that must reset and re-pull around
             // the member swap. Collected before anything mutates - the
@@ -1484,38 +1575,73 @@ namespace Analysis is
                 return _decline(WORK_COUNTERS.UNRESETTABLE_CLOSURE)
             fi
 
+            for function in removed_functions do
+                outgoing_symbols.add(function)
+            od
+
+            if replaces_properties then
+                if
+                    !slice_class? \/
+                    !hierarchy_slice? \/
+                    !_can_replace_properties(chain, slice_class, hierarchy_slice, outgoing_members, incoming_members, removed_variables)
+                then
+                    return _decline(WORK_COUNTERS.PROPERTY_NOT_REPLACEABLE)
+                fi
+
+                needs_dependent_recompile = true
+
+                outgoing_symbols.add_range(removed_variables)
+
+                for variable in removed_variables do
+                    if let backing = slice_class.find_direct("${variable.name}") then
+                        outgoing_symbols.add(backing)
+                    fi
+                od
+
+                // A body in another file that uses one of them, or its
+                // accessors, compiles again against what replaces it.
+                for symbol in outgoing_symbols do
+                    for reference in IoC.CONTAINER.instance.symbol_use_locations.direct_references_to(symbol) do
+                        if reference.file_name !~ retained.file_name then
+                            if !find_source_file(reference.file_name)? then
+                                return _decline(WORK_COUNTERS.CROSS_FILE_UNKNOWN_FILE)
+                            fi
+
+                            dependent_file_names.add(reference.file_name)
+                        fi
+                    od
+                od
+            fi
+
+            // A file whose own declarations take their types from its bodies
+            // needs more than its bodies compiled again.
+            for dependent_file_name in dependent_file_names do
+                if let dependent = find_source_file(dependent_file_name) /\ _declares_from_bodies(dependent) then
+                    return _decline(WORK_COUNTERS.DEPENDENT_INFERRED_DECLARATIONS)
+                fi
+            od
+
             // Trim both windows so the remaining trees pair structurally
             // for the ordinary body re-walk; the outgoing members' spans
             // purge their side-table entries through the same
             // reconciliation that drops re-walked body spans.
-            let removed_definitions = Collections.LIST[Syntax.Trees.Definitions.Definition]()
             let added_definitions = Collections.LIST[Syntax.Trees.Definitions.Definition]()
 
-            let extra_purge_spans = Collections.LIST[Source.LOCATION]()
+            let extra_purge_spans = outgoing_members |> map(member => member.location) |> Collections.LIST()
 
-            for i in 0..retained_window do
-                let member = retained_members[prefix]
+            let retained_order = retained_body.definitions |> Collections.LIST()
+            let donor_order = donor_body.definitions |> Collections.LIST()
 
-                removed_definitions.add(member)
-                extra_purge_spans.add(member.location)
+            let removed_set = Collections.SET[Syntax.Trees.Definitions.Definition](_with_companions(outgoing_members))
+            let added_set = Collections.SET[Syntax.Trees.Definitions.Definition](_with_companions(incoming_members))
 
-                retained_members.remove_at(prefix)
-            od
-
-            for i in 0..donor_window do
-                added_definitions.add(donor_members[prefix])
-                donor_members.remove_at(prefix)
-            od
+            _set_members(retained_body, retained_order |> filter(member => !removed_set.contains(member)))
+            _set_members(donor_body, donor_order |> filter(member => !added_set.contains(member)))
 
             // A decline here was named by try_incremental_build itself.
             if !try_incremental_build(diagnostics, checked_paths, false, extra_purge_spans) then
-                for i in 0..retained_window do
-                    retained_members.insert(prefix + i, removed_definitions[i])
-                od
-
-                for i in 0..donor_window do
-                    donor_members.insert(prefix + i, added_definitions[i])
-                od
+                _set_members(retained_body, retained_order)
+                _set_members(donor_body, donor_order)
 
                 return false
             fi
@@ -1534,13 +1660,42 @@ namespace Analysis is
 
 
             for f in removed_functions do
+                if _makes_class_abstract(f) then
+                    (cast Semantic.Symbols.CLASS(f.owner)).unmark_has_bodyless_method()
+                fi
+
                 _remove_function_from_owner(f)
             od
 
+            IoC.CONTAINER.instance.symbol_use_locations.drop_symbols(outgoing_symbols)
 
-            for i in 0..donor_window do
-                retained_members.insert(prefix + i, added_definitions[i])
+            if slice_class? then
+                for variable in removed_variables do
+                    if slice_class.find_direct(variable.name) == variable then
+                        slice_class.remove_direct(variable.name)
+                        slice_class.remove_direct("${variable.name}")
+                    fi
+                od
+            fi
+
+            // The members go back in the order the new parse has them, which
+            // is the order the next edit's parse is paired with.
+            let unchanged = retained_body.definitions |> Collections.LIST()
+            let next_unchanged mut = 0
+
+            let merged = Collections.LIST[Syntax.Trees.Definitions.Definition]()
+
+            for member in donor_order do
+                if added_set.contains(member) then
+                    merged.add(member)
+                    added_definitions.add(member)
+                else
+                    merged.add(unchanged[next_unchanged])
+                    next_unchanged = next_unchanged + 1
+                fi
             od
+
+            _set_members(retained_body, merged)
 
             let added_list = Syntax.Trees.Definitions.LIST(retained_body.location, added_definitions)
 
@@ -1563,7 +1718,7 @@ namespace Analysis is
             // rebuild when nothing store-free-relevant changed.
             _adopt_replaced_identities(
                 removed_functions,
-                removed_definitions,
+                removed_function_definitions,
                 added_definitions,
                 outgoing_text,
                 incoming_text
@@ -1625,6 +1780,303 @@ namespace Analysis is
             DIAGNOSTICS_COLLECTOR.collect_into(IoC.CONTAINER.instance.logger, diagnostics, checked_paths)
 
             return true
+        si
+
+        // Whether a file has a function with an inferred signature, or a
+        // top-level variable that another file names.
+        _declares_from_bodies(source_file: SOURCE_FILE) -> bool =>
+            Syntax.Process.SYNTHESISE_TOP_LEVEL_ENTRY.has_inferred_signatures(source_file.definition) \/
+            _another_file_mentions_own_globals(source_file.file_name, source_file.definition, source_file.definition)
+
+        _makes_class_abstract(function: Semantic.Symbols.Function) -> bool =>
+            function.is_declared_without_body /\
+            function.is_instance /\
+            function.name !~ "init" /\
+            isa Semantic.Symbols.CLASS(function.owner)
+
+        // Whether replacing these methods could change whether their class is
+        // implicitly abstract, which is reported wherever the class is
+        // constructed. A method without a body makes it so, unless it
+        // overrides one that has a body; which it does is not worked out here,
+        // so an inherited name counts as a change.
+        _may_change_abstractness(
+            owner: Semantic.Symbols.Classy,
+            outgoing: Collections.LIST[Semantic.Symbols.Function],
+            incoming: Collections.LIST[Syntax.Trees.Definitions.Definition]
+        ) -> bool is
+            if !isa Semantic.Symbols.CLASS(owner) then
+                return false
+            fi
+
+            let `class = cast Semantic.Symbols.CLASS(owner)
+
+            if `class.is_abstract /\ !`class.is_implicitly_abstract then
+                return false
+            fi
+
+            let names = Collections.LIST[string]()
+            let outgoing_count mut = 0
+            let incoming_count mut = 0
+
+            for function in outgoing do
+                if _makes_class_abstract(function) then
+                    names.add(function.name)
+                    outgoing_count = outgoing_count + 1
+                fi
+            od
+
+            for member in incoming do
+                if let function: Syntax.Trees.Definitions.FUNCTION = member, name = function.name then
+                    let has_body = function.body? /\ !function.body.is_null
+
+                    if !has_body /\ !function.modifiers.is_static /\ name.name !~ "init" then
+                        names.add(name.name)
+                        incoming_count = incoming_count + 1
+                    fi
+                fi
+            od
+
+            if names |> any(name => _is_inherited(name, `class)) then
+                return true
+            fi
+
+            let others_count = `class.bodyless_method_count - outgoing_count
+
+            return others_count <= 0 /\ (outgoing_count > 0) != (incoming_count > 0)
+        si
+
+        _is_inherited(name: string, owner: Semantic.Symbols.Classy) -> bool =>
+            owner.ancestors |> any(ancestor => ancestor.find_member(name)?)
+
+        _any_property(members: Collections.LIST[Syntax.Trees.Definitions.Definition]) -> bool =>
+            members |> any(member => isa Syntax.Trees.Definitions.PROPERTY(member))
+
+        _with_companions(members: Collections.LIST[Syntax.Trees.Definitions.Definition]) -> Collections.LIST[Syntax.Trees.Definitions.Definition] is
+            let result = Collections.LIST[Syntax.Trees.Definitions.Definition](members)
+
+            for member in members do
+                result.add_range(_companions_of(member))
+            od
+
+            return result
+        si
+
+        _set_members(body: Syntax.Trees.Definitions.LIST, members: Collections.Iterable[Syntax.Trees.Definitions.Definition]) is
+            let new_members = members |> Collections.LIST()
+
+            body.clear_definitions()
+
+            for member in new_members do
+                body.add(member)
+            od
+        si
+
+        // Whether the properties and fields among a class's changed members
+        // can be replaced without anything outside the changed members and
+        // the bodies being checked again. A type built out of its fields, a
+        // subclass, a constructor's own declaration, and a name some other
+        // or inherited member also has are each left to the whole-project rebuild.
+        _can_replace_properties(
+            chain: Collections.LIST[Syntax.Trees.Definitions.Definition],
+            slice_class: Semantic.Symbols.Classy,
+            hierarchy_slice: Collections.LIST[Semantic.Symbols.Classy],
+            outgoing_members: Collections.LIST[Syntax.Trees.Definitions.Definition],
+            incoming_members: Collections.LIST[Syntax.Trees.Definitions.Definition],
+            removed_variables: Collections.LIST[Semantic.Symbols.Symbol]
+        ) -> bool is
+            let `class = cast Syntax.Trees.Definitions.CLASS?(chain[chain.count - 1])
+
+            if !`class? \/ `class.wants_equality \/ hierarchy_slice.count != 1 then
+                return false
+            fi
+
+            for member in outgoing_members do
+                if _is_constructor(member) then
+                    return false
+                fi
+
+                if let property: Syntax.Trees.Definitions.PROPERTY = member then
+                    // Declared under a name that another member also has, here or
+                    // in an ancestor.
+                    if let symbol = _symbol_for(member) then
+                        if slice_class.find_direct(symbol.name) != symbol \/ _is_inherited(symbol.name, slice_class) then
+                            return false
+                        fi
+                    elif property.name? then
+                        return false
+                    fi
+                fi
+            od
+
+            let names = Collections.SET[string]()
+
+            for member in incoming_members do
+                if _is_constructor(member) then
+                    return false
+                fi
+
+                let name =
+                    if let property: Syntax.Trees.Definitions.PROPERTY = member then
+                        property.name?.name
+                    elif let function: Syntax.Trees.Definitions.FUNCTION = member then
+                        function.name?.name
+                    else
+                        null
+                    fi
+
+                if !name? then
+                    continue
+                fi
+
+                if !names.add(name) then
+                    return false
+                fi
+
+                // A use in another file may be of the inherited one.
+                if isa Syntax.Trees.Definitions.PROPERTY(member) /\ _is_inherited(name, slice_class) then
+                    return false
+                fi
+
+                if let existing = slice_class.find_direct(name) then
+                    if _is_declared_in(existing, slice_class) /\ !(removed_variables |> any(variable => variable == existing)) then
+                        // An overload beside other functions of its name
+                        // clashes with none of them.
+                        if !isa Syntax.Trees.Definitions.FUNCTION(member) \/ !isa Semantic.Symbols.FUNCTION_GROUP(existing) then
+                            return false
+                        fi
+                    fi
+                fi
+            od
+
+            return true
+        si
+
+        _is_declared_in(symbol: Semantic.Symbols.Symbol, owner: Semantic.Symbols.Classy) -> bool =>
+            if let group: Semantic.Symbols.FUNCTION_GROUP = symbol then
+                group.functions |> any(function => function.owner == owner)
+            else
+                symbol.owner == owner
+            fi
+
+        _is_constructor(member: Syntax.Trees.Definitions.Definition) -> bool =>
+            if let function: Syntax.Trees.Definitions.FUNCTION = member then
+                (function.name?.name ?? "") =~ "init"
+            else
+                false
+            fi
+
+        _any_declaration_errors() -> bool =>
+            _retained_diagnostics |> any(d => d.severity == Logging.DiagnosticSeverity.ERROR) \/
+            IoC.CONTAINER.instance.logger.paths_with_errors |> any(path =>
+                IoC.CONTAINER.instance.logger.declaration_diagnostics_for(path) |> any(d => d.severity == Logging.DiagnosticSeverity.ERROR))
+
+        // Whether anything was reported against the declaration of the
+        // innermost container or of a member beside the changed ones. What is
+        // reported inside another type stays true, what is reported in a
+        // function's body is reported again when the body is walked, and the
+        // checks of names run over the whole file.
+        _any_diagnostic_beside(
+            members: Collections.LIST[Syntax.Trees.Definitions.Definition],
+            chain: Collections.LIST[Syntax.Trees.Definitions.Definition],
+            outgoing_members: Collections.LIST[Syntax.Trees.Definitions.Definition]
+        ) -> bool is
+            let container = chain[chain.count - 1]
+
+            for d in _retained_diagnostics do
+                let start = d.location.start
+
+                if !container.location.contains(start) \/ _is_reported_for_whole_file(d.code) then
+                    continue
+                fi
+
+                if outgoing_members |> any(member => member.location.contains(start)) then
+                    continue
+                fi
+
+                let member = members |> find(member => member.location.contains(start))
+
+                if member? then
+                    if isa Syntax.Trees.Definitions.Classy(member) \/ isa Syntax.Trees.Definitions.NAMESPACE(member) then
+                        continue
+                    fi
+
+                    if let function: Syntax.Trees.Definitions.FUNCTION = member, body = function.body /\ body.extent.contains(start) then
+                        continue
+                    fi
+                fi
+
+                return true
+            od
+
+            return false
+        si
+
+        _is_reported_for_whole_file(code: string?) -> bool =>
+            case code
+            when null then false
+            when "non-snake-case-name", "non-pascal-case-name", "non-upper-snake-case-name" then true
+            else false
+            esac
+
+        // The diagnostics of the retained declarations at their places in the
+        // new text, less those inside `body_spans`, which are reported again.
+        // Null if one of them can't be placed.
+        _shift_declaration_diagnostics(
+            body_spans: Source.BODY_SPANS,
+            old_text: string?,
+            new_text: string?
+        ) -> Collections.LIST[Logging.DIAGNOSTIC_MESSAGE]? is
+            let result = Collections.LIST[Logging.DIAGNOSTIC_MESSAGE]()
+
+            let kept = _retained_diagnostics |> filter(d => !body_spans.contains(d.location.start)) |> Collections.LIST()
+
+            if kept.count == 0 then
+                return result
+            fi
+
+            if !old_text? \/ !new_text? then
+                return null
+            fi
+
+            let shift = Source.TEXT_SHIFT(old_text, new_text)
+
+            for d in kept do
+                let location = shift.translate(d.location)
+
+                if !location? then
+                    return null
+                fi
+
+                let related: Collections.LIST[Logging.RELATED_LOCATION]? mut = null
+
+                if let old_related = d.related then
+                    related = Collections.LIST[Logging.RELATED_LOCATION]()
+
+                    for r in old_related do
+                        let related_location = if r.location.file_name =~ d.location.file_name then shift.translate(r.location) else r.location fi
+
+                        if !related_location? then
+                            return null
+                        fi
+
+                        related.add(Logging.RELATED_LOCATION(related_location, r.message))
+                    od
+                fi
+
+                result.add(Logging.DIAGNOSTIC_MESSAGE(d.is_analysis, d.is_compile_expressions, d.severity, location, d.code, d.text, related, d.hide_code))
+            od
+
+            return result
+        si
+
+        _symbol_for(definition: Syntax.Trees.Definitions.Definition) -> Semantic.Symbols.Symbol? is
+            let scope = _symbol_table.scope_for(definition)
+
+            if !scope? then
+                return null
+            fi
+
+            return cast Semantic.Symbols.Symbol?(scope.underlying_scope)
         si
 
         _recompile_file_expressions(source_file: SOURCE_FILE) is
@@ -2117,6 +2569,13 @@ namespace Analysis is
                 od
             fi
 
+            let kept_diagnostics = _shift_declaration_diagnostics(body_spans, retained.source_text, donor.source_text)
+
+            if !kept_diagnostics? then
+                _source_files_by_path[edited_path] = donor
+                return _decline(WORK_COUNTERS.DECLARATION_DIAGNOSTICS)
+            fi
+
             Syntax.BODY_SPLICE.apply(pairs)
 
             // The lockstep reconciliation walk: copies the donor's correct
@@ -2142,6 +2601,8 @@ namespace Analysis is
             retained.source_text = donor.source_text
 
             _compiler.rewalk_bodies(retained, correspondence, body_spans)
+
+            IoC.CONTAINER.instance.logger.restore(edited_path, kept_diagnostics)
 
             if want_collect then
                 DIAGNOSTICS_COLLECTOR.collect_into(IoC.CONTAINER.instance.logger, diagnostics, checked_paths)

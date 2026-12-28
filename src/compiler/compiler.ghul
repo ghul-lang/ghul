@@ -879,7 +879,7 @@ namespace Compiler is
                     continue
                 fi
 
-                logger.set_is_compiling_expressions(is_compiling_expressions)
+                _set_is_compiling_expressions(is_compiling_expressions)
 
                 pass.start()
 
@@ -903,7 +903,9 @@ namespace Compiler is
                 // written before the helper it delegates to, so the helper's
                 // summary does not exist until the pass is over.
                 if pass == _compile_expressions_pass /\ !(_is_building_libraries /\ _reached_bodies?) then
+                    _set_is_compiling_expressions(true)
                     container.compile_expressions.report_field_assignments()
+                    _set_is_compiling_expressions(false)
                 fi
 
                 pass.finish()
@@ -1059,7 +1061,7 @@ namespace Compiler is
             // pass the build skipped for a closed file.
             container.mark_boxed_locals.apply(source_file.definition, _want_boxing)
 
-            logger.set_is_compiling_expressions(true)
+            _set_is_compiling_expressions(true)
 
             let symbol_table = container.symbol_table
             let symbol_table_mark = symbol_table.mark_scope_stack()
@@ -1083,7 +1085,7 @@ namespace Compiler is
 
                 container.namespaces.pop_all_namespaces()
 
-                logger.set_is_compiling_expressions(false)
+                _set_is_compiling_expressions(false)
             yrt
 
             if did_work then
@@ -1097,12 +1099,30 @@ namespace Compiler is
             // never run - without this an on-demand recompile reports the
             // file differently from a whole-project build of the same
             // source.
+            _report_after_expressions(source_file)
+
+            _reached_file_boundary()
+        si
+
+        // Reports what depends on the walks over a file's expressions having
+        // finished. These are diagnostics of that walk: they go when it runs
+        // again.
+        _report_after_expressions(source_file: SOURCE_FILE) is
+            _set_is_compiling_expressions(true)
+
             container.compile_expressions.report_field_assignments()
 
             Syntax.Process.CHECK_DEPRECATED_USES(logger, container.symbol_use_locations)
                 .check(source_file)
 
-            _reached_file_boundary()
+            _set_is_compiling_expressions(false)
+        si
+
+        // Marks what is reported and recorded from here as the work of the walk
+        // over expressions, or as not.
+        _set_is_compiling_expressions(value: bool) is
+            logger.set_is_compiling_expressions(value)
+            container.symbol_use_locations.is_walking_expressions = value
         si
 
         _reached_file_boundary() is
@@ -1128,6 +1148,7 @@ namespace Compiler is
             ce_clear.apply(source_file.definition)
 
             container.state_store_registry.drop_file(source_file.file_name)
+            container.symbol_use_locations.drop_expression_uses(source_file.file_name)
 
             source_file.compiled_through = null
         si
@@ -1190,7 +1211,7 @@ namespace Compiler is
             let only = Collections.SET[Syntax.Trees.Definitions.FUNCTION]()
             only.add(function)
 
-            logger.set_is_compiling_expressions(true)
+            _set_is_compiling_expressions(true)
 
             container.compile_expressions.reset_between_walks()
 
@@ -1217,15 +1238,12 @@ namespace Compiler is
                 symbol_table.release_scope_stack(mark)
                 container.namespaces.pop_all_namespaces()
 
-                logger.set_is_compiling_expressions(false)
+                _set_is_compiling_expressions(false)
             yrt
 
-            container.compile_expressions.report_field_assignments()
-
-            // The re-walk records the bodies' uses afresh; report the
-            // deprecated ones among them, as a whole build does.
-            Syntax.Process.CHECK_DEPRECATED_USES(logger, container.symbol_use_locations)
-                .check(source_file)
+            // The re-walk records the bodies' uses afresh, and the
+            // deprecated ones among them are reported as a whole build does.
+            _report_after_expressions(source_file)
         si
 
         // Declare, resolve and compile just the definitions an append-only
@@ -1265,11 +1283,11 @@ namespace Compiler is
 
             _run_appended_pass(source_file, "mark-boxed-locals", () is container.mark_boxed_locals.apply(new_definitions, _want_boxing); si)
 
-            logger.set_is_compiling_expressions(true)
+            _set_is_compiling_expressions(true)
 
             _run_appended_pass(source_file, "compile-expressions", () is container.compile_expressions.apply(new_definitions); si)
 
-            logger.set_is_compiling_expressions(false)
+            _set_is_compiling_expressions(false)
         si
 
         // Declare and resolve a container's changed function members
@@ -1300,11 +1318,11 @@ namespace Compiler is
         ) is
             _run_positioned_pass(source_file, enclosing, "mark-boxed-locals", () is container.mark_boxed_locals.apply(members, _want_boxing); si)
 
-            logger.set_is_compiling_expressions(true)
+            _set_is_compiling_expressions(true)
 
             _run_positioned_pass(source_file, enclosing, "compile-expressions", () is container.compile_expressions.apply(members); si)
 
-            logger.set_is_compiling_expressions(false)
+            _set_is_compiling_expressions(false)
 
             // Same reasoning as build_appended: the replaced window's
             // members get no other pass over these two whole-file
@@ -1478,7 +1496,7 @@ namespace Compiler is
             // again for this file.
             container.check_name_conventions.apply(source_file)
 
-            logger.set_is_compiling_expressions(true)
+            _set_is_compiling_expressions(true)
 
             // The re-walk drives the visitor directly rather than through
             // its apply(), so the state apply() drops at a walk boundary
@@ -1499,7 +1517,7 @@ namespace Compiler is
 
             rewalk_pass(source_file, "compile-expressions", container.compile_expressions)
 
-            logger.set_is_compiling_expressions(false)
+            _set_is_compiling_expressions(false)
 
             // Every constructor this re-walk touched has a fresh
             // summary; without this, the field check's report() -
@@ -1508,10 +1526,7 @@ namespace Compiler is
             // a field a prior full build already flagged (or cleared)
             // stops tracking the source entirely once analysis mode
             // starts driving edits through incremental re-walk.
-            container.compile_expressions.report_field_assignments()
-
-            Syntax.Process.CHECK_DEPRECATED_USES(logger, container.symbol_use_locations)
-                .check(source_file)
+            _report_after_expressions(source_file)
         si
 
         // Run one body-visiting pass over the edited file's bodies only,
@@ -1852,8 +1867,12 @@ namespace Compiler is
                 return false
             fi
 
+            _set_is_compiling_expressions(true)
+
             Syntax.Process.CHECK_DEPRECATED_USES(logger, container.symbol_use_locations)
                 .check(source_file)
+
+            _set_is_compiling_expressions(false)
 
             return true
         si
@@ -2246,7 +2265,7 @@ namespace Compiler is
         // than against the declared-types-only approximation that is
         // all a pass before compile-expressions could have.
         run_post_effects_purity_checks(files: Collections.Iterable[SOURCE_FILE]) is
-            logger.set_is_compiling_expressions(true)
+            _set_is_compiling_expressions(true)
 
             Syntax.Process.PURE_SLOT_JUDGE(
                 container.logger,
@@ -2259,7 +2278,7 @@ namespace Compiler is
                 fi
             od
 
-            logger.set_is_compiling_expressions(false)
+            _set_is_compiling_expressions(false)
         si
 
         infer_effects_pass(source_file: SOURCE_FILE) -> bool is

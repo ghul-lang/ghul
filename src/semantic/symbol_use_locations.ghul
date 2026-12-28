@@ -133,7 +133,7 @@ namespace Semantic is
 
             _hover_info_map.put(
                 location,
-                HOVER_USE(symbol, null, type, IoC.CONTAINER.instance.symbol_table.current_scope)
+                HOVER_USE(symbol, null, type, IoC.CONTAINER.instance.symbol_table.current_scope, is_walking_expressions)
             )
         si
 
@@ -251,6 +251,91 @@ namespace Semantic is
             od
         si
 
+        // Whether what is recorded now comes from the walk over a file's
+        // expressions, which can run again on its own.
+        is_walking_expressions: bool public
+
+        // Drop what the walk over a file's expressions recorded. That walk is
+        // about to run again: an older entry at the same location would win
+        // over the new one, and one that is not recorded again would stay.
+        drop_expression_uses(file_name: string) is
+            let hover_entries = _hover_info_map.file_entries(file_name)
+
+            _hover_info_map.remove_file(file_name)
+
+            let dropped = Collections.MAP[Symbols.Symbol, Collections.SET[LOCATION]]()
+
+            for entry in hover_entries do
+                if !entry.value.is_from_expressions then
+                    _hover_info_map.put(entry.location, entry.value)
+
+                    continue
+                fi
+
+                let root = entry.value.symbol.root_specialized_from
+
+                if !dropped.contains_key(root) then
+                    dropped[root] = Collections.SET[LOCATION]()
+                fi
+
+                dropped[root].add(entry.location)
+            od
+
+            let use_entries = _symbol_use_map.file_entries(file_name)
+
+            _symbol_use_map.remove_file(file_name)
+
+            for entry in use_entries do
+                if let locations = dropped[?entry.value] /\ locations.contains(entry.location) then
+                    _get_references_or_empty(entry.value).remove(entry.location)
+                else
+                    _symbol_use_map.put(entry.location, entry.value)
+                fi
+            od
+        si
+
+        // Drop every entry for symbols that are being replaced, in every
+        // file. What is compiled again records its own entries, and an older
+        // one at the same location would win over them.
+        drop_symbols(symbols: Collections.Iterable[Symbols.Symbol]) is
+            let dropped = Collections.SET[Symbols.Symbol]()
+            let file_names = Collections.SET[string]()
+
+            for symbol in symbols do
+                let root = symbol.root_specialized_from
+
+                if dropped.add(root) then
+                    for location in _get_references_or_empty(root) do
+                        file_names.add(location.file_name)
+                    od
+
+                    _symbol_reference_map.remove(root)
+                fi
+            od
+
+            for file_name in file_names do
+                let use_entries = _symbol_use_map.file_entries(file_name)
+
+                _symbol_use_map.remove_file(file_name)
+
+                for entry in use_entries do
+                    if !dropped.contains(entry.value) then
+                        _symbol_use_map.put(entry.location, entry.value)
+                    fi
+                od
+
+                let hover_entries = _hover_info_map.file_entries(file_name)
+
+                _hover_info_map.remove_file(file_name)
+
+                for entry in hover_entries do
+                    if !dropped.contains(entry.value.symbol.root_specialized_from) then
+                        _hover_info_map.put(entry.location, entry.value)
+                    fi
+                od
+            od
+        si
+
         // A function's name used as a value. The name was recorded as a use
         // of its overload group, which has no declaration of its own; this
         // records the function that `value` refers to as well, if it was
@@ -294,7 +379,7 @@ namespace Semantic is
                 return
             fi
 
-            _hover_info_map.put_replacing(location, HOVER_USE(symbol, value, null, IoC.CONTAINER.instance.symbol_table.current_scope))
+            _hover_info_map.put_replacing(location, HOVER_USE(symbol, value, null, IoC.CONTAINER.instance.symbol_table.current_scope, is_walking_expressions))
 
             let root = symbol.root_specialized_from
 
@@ -346,7 +431,7 @@ namespace Semantic is
                     symbol_table.current_scope
                 fi
 
-            _hover_info_map.put(location, HOVER_USE(symbol, value, observed_type, render_scope))
+            _hover_info_map.put(location, HOVER_USE(symbol, value, observed_type, render_scope, is_walking_expressions))
 
             symbol = symbol.root_specialized_from
 
@@ -1032,12 +1117,16 @@ namespace Semantic is
         // is rather than fully qualified.
         scope: Scope? public
 
-        init(symbol: Symbols.Symbol, value: IR.Values.Value?, observed_type: Types.Type?, scope: Scope?) is
+        init(symbol: Symbols.Symbol, value: IR.Values.Value?, observed_type: Types.Type?, scope: Scope?, is_from_expressions: bool) is
             self.symbol = symbol
             self.value = value
             self.observed_type = observed_type
             self.scope = scope
+            self.is_from_expressions = is_from_expressions
         si
+
+        // Whether the walk over a file's expressions recorded this.
+        is_from_expressions: bool public
 
         // For a variable use, the resolved narrowed type — from the
         // recorded observed type or the use-site value — provided it's
