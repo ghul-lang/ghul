@@ -1,8 +1,9 @@
 #!/bin/bash
 # Checks that ghul-project.json still loads and describes the compiler as
 # its native build compiles it: ghul reads the manifest and writes its
-# response file, the manifest's source globs select exactly the files
-# build/llvm-self-sources.sh lists, and the options that change what is built
+# response file, the manifest's source globs and its ghul-link dependency
+# select exactly the files build/llvm-self-sources.sh lists, ghul-link is the
+# commit build/ghul-link.commit holds, and the options that change what is built
 # or reported are the ones build/llvm-build-pass.sh passes. build/llvm-build-pass.sh is
 # what CI builds with; the manifest follows it.
 #
@@ -20,8 +21,6 @@ trap 'rm -rf "$work"' EXIT
 
 cd "$root"
 
-build/ghul-link.sh > /dev/null
-
 echo "checking ghul-project.json with $(dotnet ghul --version | head -n 1)"
 
 dotnet ghul project response-file --output "$work/manifest.rsp" --source-globs "$work/globs.txt"
@@ -30,6 +29,14 @@ runtime=$(sed -n 's/^--library-source ghul-runtime@[^=]*=//p' "$work/manifest.rs
 
 if [ -z "$runtime" ]; then
     echo "ghul-project.json: the response file names no ghul-runtime library" >&2
+    exit 1
+fi
+
+# ghul keeps each release of a library in a directory named after its commit.
+linker=$(sed -n 's/^--library-source ghul-link@[^=]*=//p' "$work/manifest.rsp")
+
+if [ "$(basename "$linker")" != "$(cat build/ghul-link.commit)" ]; then
+    echo "ghul-project.json: ghul-link is ${linker:-not a library of the build}, not commit $(cat build/ghul-link.commit) as build/ghul-link.commit has it" >&2
     exit 1
 fi
 
@@ -61,13 +68,22 @@ fi
 
 shopt -s globstar nullglob
 
-while read -r glob; do
-    [ -n "$glob" ] || continue
+# The native build has its own copy of ghul-link, in libraries/.
+{
+    while read -r glob; do
+        [ -n "$glob" ] || continue
 
-    for file in $glob; do
-        echo "$root/$file"
-    done
-done < "$work/globs.txt" | sort -u > "$work/manifest-sources.txt"
+        for file in $glob; do
+            echo "$root/$file"
+        done
+    done < "$work/globs.txt"
+
+    while read -r file; do
+        case "$file" in
+            "$linker/"*) echo "$root/libraries/ghul-link/${file#"$linker/"}" ;;
+        esac
+    done < "$work/manifest.rsp"
+} | sort -u > "$work/manifest-sources.txt"
 
 # The native build compiles a generated file in place of a committed one of
 # the same name, which an analyser reads as committed.
