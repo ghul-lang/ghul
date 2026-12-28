@@ -633,6 +633,8 @@ In a refutable context (`if let`, or a `case` `when` pattern), a literal on the 
 
 Postfix `!` on a `T ref` or a `T ptr` dereferences it: `p!` reads the value, and `p! = v` writes the value. On a `T?`, postfix `!` asserts that the value is present and returns the value (see [optional types](#optional-types)). The parser produces the same node for both, and the compiler uses the operand type to choose the meaning. Outside a `deconstruct` body, you rarely need the dereference form: ghūl code usually takes a `ref` only to pass it to a .NET method that follows the try pattern.
 
+On the .NET target, you can't call a function value that has a `ref` parameter, because the .NET function types don't take references. This includes a nested function and a function literal. The compiler reports an error at the call. Use a method or a global function instead, or return the value.
+
 A `ref` refers to a local or a field. A `ref` to an element read through an indexer, such as `xs[i] ref` or `m[i, j] ref`, is an error, whatever the collection: an indexer gives a copy, and an array's elements are read-only.
 
 *More detail on this section: [language details](docs/details.md#types-and-literals).*
