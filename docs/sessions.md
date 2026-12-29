@@ -94,7 +94,7 @@ With `--x86-no-llvm` and `--llvm-collector ghul`, the compiler links each cell i
 - To load a later cell, map its segments, then give your unwinder its unwind table, which is the `PT_GNU_EH_FRAME` segment, then call its entry point. The entry point is a C function that doesn't have parameters, and returns an `int`. It tells the collector about the cell's variables, then runs the cell.
 - Never unmap a cell, because later cells and the collector still use it.
 - A later cell can only call the C functions that the first cell links.
-- The builds that one `--fork-server` runs can each give a different `--x86-base`.
+- The builds that one `--fork-server` runs can each give a different `--x86-base`, and a different `--optimise` level, which only applies to the cell's own code. For example, you can optimize programs, and not the short cells that somebody types.
 - `--first-cell-symbols <path>` names the first cell's `.symbols` file, if it isn't in the directory of the cell's output. Give it to every build of a later cell. If you give it to a `--fork-server` too, the server reads the file once, when it starts, instead of for each cell. Restart the server if you build the first cell again.
 - A `--fork-server` reads all the library files again before each build, to see whether one changed. With `--unchecked-libraries`, it doesn't. Restart the server when a library file changes, because it otherwise goes on using the library as it was.
 
