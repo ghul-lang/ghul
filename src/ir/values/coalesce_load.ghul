@@ -38,6 +38,10 @@ namespace IR.Values is
         _receiver_is_value_type: bool
         _receiver_consumed: bool
 
+        // What the call's arguments emit before their values, evaluated only
+        // where the receiver is present.
+        present_steps: BLOCK? public
+
         type: Type => _result_type
         is_lightweight_pure: bool => false
 
@@ -94,21 +98,22 @@ namespace IR.Values is
             let expansion = IR.EXPANSION(type)
             let has_result = !type.is_void
 
+            let reads_address = _receiver_is_value_type /\ receiver.has_address
+            let held = if reads_address then null else expansion.temp("coalesce.receiver", receiver.type!) fi
+
+            if held? then
+                expansion.store(held, receiver)
+            fi
+
             // A repeatable read of the receiver: its address for a value
             // type, its value for a reference.
             let read_receiver: () -> Value =
-                if _receiver_is_value_type /\ receiver.has_address then
+                if !held? then
                     () => cast Value(ADDRESS(receiver))
+                elif _receiver_is_value_type then
+                    () => cast Value(ADDRESS(held.load()))
                 else
-                    let held = expansion.temp("coalesce.receiver", receiver.type!)
-
-                    expansion.store(held, receiver)
-
-                    if _receiver_is_value_type then
-                        () => cast Value(ADDRESS(held.load()))
-                    else
-                        () => held.load()
-                    fi
+                    () => held.load()
                 fi
 
             let result: IR.LOCAL? = if has_result then expansion.temp("coalesce.result", type) else null fi
@@ -116,18 +121,30 @@ namespace IR.Values is
             let done = expansion.region()
             let absent = expansion.region()
 
+            if _receiver_is_value_type then
+                expansion.exit_if(absent, IR.BRANCH.Z, STEPS([read_receiver(), presence_test!]:Value))
+            else
+                expansion.exit_if(absent, IR.BRANCH.Z, read_receiver())
+            fi
+
+            if let steps = present_steps then
+                expansion.add(steps)
+
+                // The steps can suspend, which a local doesn't survive. The
+                // receiver is spilled ahead of them, so it can be read again.
+                if held? then
+                    expansion.store(held, receiver)
+                fi
+            fi
+
             let present: Value =
                 if _receiver_is_value_type then
-                    expansion.exit_if(absent, IR.BRANCH.Z, STEPS([read_receiver(), presence_test!]:Value))
-
                     if _receiver_consumed then
                         STEPS([read_receiver(), value_extract!, member_load]:Value)
                     else
                         member_load
                     fi
                 else
-                    expansion.exit_if(absent, IR.BRANCH.Z, read_receiver())
-
                     if _receiver_consumed then
                         STEPS([read_receiver(), member_load]:Value)
                     else

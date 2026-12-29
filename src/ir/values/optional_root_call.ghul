@@ -1,0 +1,92 @@
+namespace IR.Values is
+    use Collections.LIST
+
+    use Semantic.Types.Type
+
+    // A call to a member of the root type on an optional value type, made in
+    // a generic function. A present value is boxed, and its own member is
+    // called. An absent one has no text, hashes to zero and equals only
+    // another absent value, as `Nullable[T]` does on .NET.
+    class OPTIONAL_ROOT_CALL: Composite is
+        receiver: Value
+        receiver_type: Type
+        call: Call.INSTANCE
+
+        type: Type => call.type
+        is_lightweight_pure: bool => false
+
+        init(receiver: Value, receiver_type: Type, call: Call.INSTANCE) is
+            super.init()
+
+            self.receiver = receiver
+            self.receiver_type = receiver_type
+            self.call = call
+        si
+
+        // The expansion of `call` on `receiver`, or null where its type isn't
+        // an optional value type or the member isn't one of these.
+        try_create(receiver: Value, receiver_type: Type?, call: Call.INSTANCE) -> OPTIONAL_ROOT_CALL? static is
+            if !receiver_type? \/ !receiver_type.is_optional \/ !receiver_type.is_value_type \/ receiver_type.is_maybe then
+                return null
+            fi
+
+            let name = call.function.name
+            let count = call.arguments.count
+
+            if (count == 0 /\ (name =~ "to_string" \/ name =~ "get_hash_code")) \/ (count == 1 /\ _is_equality(name)) then
+                return OPTIONAL_ROOT_CALL(receiver, receiver_type, call)
+            fi
+
+            return null
+        si
+
+        _is_equality(name: string) -> bool static => name =~ "=~" \/ name =~ "equals"
+
+        expand() -> BLOCK is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let expansion = IR.EXPANSION(type)
+
+            let boxed = expansion.temp("optional.boxed", lookup.get_object_type())
+            let result = expansion.temp("optional.result", type)
+
+            expansion.store(boxed, BOX(receiver, receiver_type))
+
+            let arguments = LIST[Value]()
+
+            for argument in call.arguments do
+                let held = expansion.temp("optional.argument", argument.type!)
+
+                expansion.store(held, argument)
+                arguments.add(held.load())
+            od
+
+            let done = expansion.region()
+            let absent = expansion.region()
+
+            expansion.exit_if(absent, IR.BRANCH.Z, boxed.load())
+            expansion.store(result, Call.INSTANCE(boxed.load(), call.function, arguments, call.type))
+            expansion.exit(done)
+            expansion.close(absent)
+
+            if call.function.name =~ "to_string" then
+                expansion.store(result, Literal.STRING("", type))
+            elif arguments.count == 0 then
+                expansion.store(result, Literal.NUMBER(0, type))
+            else
+                let different = expansion.region()
+
+                expansion.store(result, Literal.NUMBER(0, type))
+                expansion.exit_if(different, IR.BRANCH.NZ, arguments[0])
+                expansion.store(result, Literal.NUMBER(1, type))
+                expansion.close(different)
+            fi
+
+            expansion.close(done)
+            expansion.add(result.load())
+
+            return expansion.result
+        si
+
+        to_string() -> string => "optional-root-call:[{type}]({receiver},{call.function.name})"
+    si
+si
