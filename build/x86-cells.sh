@@ -108,6 +108,11 @@ for scenario in "${scenarios[@]}"; do
         if [ -d "$source" ]; then
             named=(--cell-name "$name")
             files=("$source"/*.ghul)
+
+            if [ -f "$source/flags" ]; then
+                read -r -a own < "$source/flags"
+                named+=("${own[@]}")
+            fi
         fi
 
         printf '%s\n' "${options[@]}" "${flags[@]}" --cell-link ${#cells[@]} "${named[@]}" \
