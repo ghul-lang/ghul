@@ -173,6 +173,7 @@ namespace Syntax.Process is
 
         start_run() is
             _facts = Collections.MAP[Function, STORE_FREE_FACTS]()
+            _synthesised_in = Collections.MAP[Function, string]()
             _unfinished_files = Collections.SET[string]()
             _solved_over_facts = false
             _last_solution = null
@@ -196,28 +197,42 @@ namespace Syntax.Process is
         // installs nothing, leaving relations no retained fact backs.
         _solved_over_facts: bool
 
+        // Whether every file has been walked since the last start.
+        has_facts: bool => _facts.count > 0
+
         solved_over_facts: bool => _solved_over_facts /\ _facts.count > 0
 
         drop_file(file_name: string) is
+            drop_files(Collections.SET[string]([file_name]))
+        si
+
+        // The functions whose facts were dropped are the result.
+        drop_files(file_names: Collections.SET[string]) -> Collections.LIST[Function] is
             let stale = Collections.LIST[Function]()
 
             for function in _facts.keys do
-                if function.location.file_name =~ file_name then
+                if file_names.contains(_file_of(function)) then
                     stale.add(function)
                 fi
             od
 
             for function in stale do
                 _facts.remove(function)
+                _synthesised_in.remove(function)
             od
 
-            _unfinished_files.remove(file_name)
-            EFFECT_FACTS.drop_file(file_name)
-            function_values.drop_file(file_name)
+            for file_name in file_names do
+                _unfinished_files.remove(file_name)
+            od
+
+            EFFECT_FACTS.drop_files(file_names, stale)
+            function_values.drop_files(file_names)
 
             _typer.reset()
             _current = null
             _current_function = null
+
+            return stale
         si
 
         // The walk must survive incomplete and incorrect code — it
@@ -256,6 +271,21 @@ namespace Syntax.Process is
         // The file `apply` last started on. A synthesised function's own
         // location isn't in it.
         _walked_file: string?
+
+        // The files of the walked functions whose own location isn't in the
+        // file they were walked in.
+        _synthesised_in: Collections.MAP[Function, string]
+
+        _file_of(function: Function) -> string =>
+            _synthesised_in[?function] ?? function.location.file_name
+
+        _add_facts(function: Function, facts: STORE_FREE_FACTS) is
+            _facts[function] = facts
+
+            if let file_name = _walked_file /\ file_name !~ function.location.file_name then
+                _synthesised_in[function] = file_name
+            fi
+        si
 
         // Something at `location` can store what no function's record says,
         // so nothing can be concluded from the stores that are recorded.
@@ -321,11 +351,52 @@ namespace Syntax.Process is
         // that can differ from it. Only meaningful over relations
         // solved from these facts.
         resolve_effects_for(changed: Collections.SET[Function]) is
-            _solve_effects(true, changed)
+            _solve_effects(true, if _solved_over_facts then changed else null fi)
         si
 
-        // The last complete solve's rows, for the next solve to start
-        // from.
+        // Solve again after the files `names` were declared and walked again,
+        // with new symbols for all their functions, from the last solution
+        // where there is one.
+        //
+        // - overridden: the functions in other files whose overriders changed
+        solve_effects_after_replacing(
+            names: Collections.SET[string],
+            overridden: Collections.Iterable[Function],
+            complete: bool
+        ) is
+            let changed: Collections.SET[Function]? mut = null
+
+            if let last = _last_solution, passed = _passed_at_last_solve then
+                let result = EFFECT_FACTS.passed_from(names).differing_callees(passed.of(names))
+
+                for function in overridden do
+                    if let root: Function = function.root_specialized_from then
+                        result.add(root)
+                    fi
+                od
+
+                for function in last.write_sets.keys do
+                    if !_facts.contains_key(function) then
+                        result.add(function)
+                    fi
+                od
+
+                for function in _facts.keys do
+                    if names.contains(_file_of(function)) then
+                        result.add(function)
+                    fi
+                od
+
+                changed = result
+            fi
+
+            _solve_effects(complete, changed)
+        si
+
+        // What each file passed to functions when `_last_solution` was solved.
+        _passed_at_last_solve: PASSED_BY_FILE?
+
+        // The last solve's rows, for the next solve to start from.
         _last_solution: EFFECT_SOLUTION?
         _last_library_solution: EFFECT_SOLUTION?
 
@@ -454,7 +525,7 @@ namespace Syntax.Process is
 
                 let sw = Time.Stopwatch.start_new()
 
-                if changed? /\ _solved_over_facts then
+                if changed? then
                     if let previous = _last_solution then
                         study.seed_from(previous, changed)
                     fi
@@ -500,7 +571,8 @@ namespace Syntax.Process is
                     reads.sets, reads.unbounded, reads.reads_elements, reads.writes_elements,
                     study.sequence_functions)
 
-                _last_solution = if complete then solution else null fi
+                _last_solution = solution
+                _passed_at_last_solve = EFFECT_FACTS.passed_by_file
 
                 if changed? /\ Driver.COMPILER_ENVIRONMENT.effects_verify then
                     _verify_seeded_solve(solution)

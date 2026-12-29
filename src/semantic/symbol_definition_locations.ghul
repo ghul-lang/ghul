@@ -1,5 +1,6 @@
 namespace Semantic is
     use IO.Std
+    use Ghul.Pipes
 
     use Source
 
@@ -16,6 +17,13 @@ namespace Semantic is
         _definition_locations: Collections.MAP[string,Collections.LIST[LOCATION]]
         _workspace_definition_map: Collections.MAP[string,Collections.LIST[Symbols.Symbol]]
 
+        // The definitions at the compiler's internal location, which
+        // synthesised functions have. Only the replay reads these, and an edit
+        // to a file doesn't drop the ones its bodies made, so the symbols
+        // themselves, which would keep every table of their generation alive,
+        // aren't here.
+        _internal_definitions: Collections.LIST[(name: string, id: int)]
+
         init(..) is
             clear()
         si
@@ -29,8 +37,8 @@ namespace Semantic is
             _symbol_definition_map = Collections.MAP[string,Collections.LIST[Symbols.Symbol]]()
             _definition_locations = Collections.MAP[string,Collections.LIST[LOCATION]]()
             _workspace_definition_map = Collections.MAP[string,Collections.LIST[Symbols.Symbol]]()
+            _internal_definitions = Collections.LIST[(name: string, id: int)]()
         si
-
 
         // One declaration of the previous generation, in the order it was
         // recorded, for the replay below.
@@ -53,27 +61,81 @@ namespace Semantic is
 
             let replay = Collections.MAP[string, Collections.LIST[(location: LOCATION, name: string, id: int)]]()
 
-            for entry in _symbol_definition_map do
-                if edited.contains(entry.key) then
-                    continue
+            for file_name in _symbol_definition_map.keys do
+                if !edited.contains(file_name) then
+                    replay[file_name] = _sequence_of(file_name)
                 fi
-
-                let sequence = Collections.LIST[(location: LOCATION, name: string, id: int)]()
-                let locations = _definition_locations[entry.key]
-
-                for i in 0..entry.value.count do
-                    let symbol = entry.value[i]
-
-                    sequence.add((location = locations[i], name = symbol.name, id = symbol.id))
-                od
-
-                replay[entry.key] = sequence
             od
+
+            replay[LOCATION.internal.file_name] =
+                _internal_definitions |>
+                map(d => (location = LOCATION.internal, name = d.name, id = d.id)) |>
+                Collections.LIST()
 
             clear()
 
             _replay = replay
             _replay_cursor = Collections.MAP[string, int]()
+        si
+
+        // The same for some of the files, ahead of declaring only those
+        // again. The definitions in every other file are kept.
+        //
+        // - files: the files to forget the definitions of
+        // - edited_files: those whose declarations get fresh ids
+        drop_and_replay_ids(files: Collections.Iterable[string], edited_files: Collections.SET[string]) is
+            let replay = Collections.MAP[string, Collections.LIST[(location: LOCATION, name: string, id: int)]]()
+
+            for file_name in files do
+                if !_symbol_definition_map.contains_key(file_name) then
+                    continue
+                fi
+
+                for symbol in _symbol_definition_map[file_name] do
+                    Symbols.STORE_FREE_BITS.forget(symbol.id)
+                od
+
+                if !edited_files.contains(file_name) then
+                    replay[file_name] = _sequence_of(file_name)
+                fi
+
+                _symbol_definition_map.remove(file_name)
+                _definition_locations.remove(file_name)
+                _workspace_definition_map.remove(file_name)
+            od
+
+            _drop_internal_after(_internal_of_libraries)
+
+            _replay = replay
+            _replay_cursor = Collections.MAP[string, int]()
+        si
+
+        // How many of the internal definitions are the libraries'.
+        _internal_of_libraries: int
+
+        // Every definition made so far is one of the libraries'.
+        begin_program() is
+            _internal_of_libraries = _internal_definitions.count
+        si
+
+        _drop_internal_after(count: int) is
+            for i in count.._internal_definitions.count do
+                Symbols.STORE_FREE_BITS.forget(_internal_definitions[i].id)
+            od
+
+            _internal_definitions.remove_range(count, _internal_definitions.count - count)
+        si
+
+        _sequence_of(file_name: string) -> Collections.LIST[(location: LOCATION, name: string, id: int)] is
+            let result = Collections.LIST[(location: LOCATION, name: string, id: int)]()
+            let symbols = _symbol_definition_map[file_name]
+            let locations = _definition_locations[file_name]
+
+            for i in 0..symbols.count do
+                result.add((location = locations[i], name = symbols[i].name, id = symbols[i].id))
+            od
+
+            return result
         si
 
         _adopt_replayed_id(location: LOCATION, symbol: Symbols.Symbol) is
@@ -104,6 +166,12 @@ namespace Semantic is
         si
         add_symbol_definition(location: LOCATION, symbol: Symbols.Symbol) is
             _adopt_replayed_id(location, symbol)
+
+            if location.is_internal then
+                _internal_definitions.add((name = symbol.name, id = symbol.id))
+
+                return
+            fi
 
             get_symbol_list_for_file_name(location.file_name).add(symbol)
             _definition_locations[location.file_name].add(location)

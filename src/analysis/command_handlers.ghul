@@ -1037,6 +1037,7 @@ namespace Analysis is
             // rewrites its state before reading it, so dropping the
             // whole file is safe on the incremental paths too.
             IoC.CONTAINER.instance.state_store_registry.drop_file(path)
+            IoC.CONTAINER.instance.compile_expressions.forget_fused_iterables(path)
 
             let previous = find_source_file(path)
 
@@ -2655,6 +2656,51 @@ namespace Analysis is
             return true
         si
 
+        // Answers an edit of a session that changes only cells, new ones
+        // included, by building the cells again against the libraries' symbols.
+        _try_rebuild_cells(
+            paths: Collections.LIST[string],
+            diagnostics: Collections.LIST[Protocol.DIAGNOSTIC],
+            checked_paths: Collections.LIST[string]
+        ) -> bool is
+            let edited = Collections.SET[string](paths)
+
+            if !_compiler.can_rebuild_cells(_source_files_by_path.values, edited) then
+                return false
+            fi
+
+            let logger = IoC.CONTAINER.instance.logger
+
+            for file in _source_files_by_path.values do
+                file.want_compile_up_to_expressions = true
+
+                if !file.library? then
+                    file.want_compile_expressions = true
+
+                    logger.clear_global_declaration_diagnostics(file.file_name)
+
+                    Syntax.Process.CLEAR_STATE_VISITOR().apply(file.definition)
+
+                    file.compiled_through = null
+                fi
+            od
+
+            // Only the other incremental paths read the pre-edit file, and its
+            // tree holds the symbols about to be abandoned.
+            _retained = null
+
+            logger.start_analysis()
+
+            _compiler.queue(self)
+            _compiler.rebuild_cells(edited)
+
+            _watchdog.note_full_compile()
+
+            DIAGNOSTICS_COLLECTOR.collect_into(logger, diagnostics, checked_paths)
+
+            return true
+        si
+
         handle_request(request: Protocol.Request.EDIT, writer: IO.TextWriter) is
             _is_interface_changed = false
             _retained = null
@@ -2779,7 +2825,17 @@ namespace Analysis is
                         _compiler.is_full_compile_needed = true
                     fi
 
-                    if !handled_by_body_rewalk /\ !handled_by_interface_path then
+                    let handled_by_cells_path =
+                        !handled_by_body_rewalk /\
+                        !handled_by_interface_path /\
+                        _build_flags.want_incremental_analysis /\
+                        _try_rebuild_cells(paths, diagnostics, checked_paths)
+
+                    if handled_by_cells_path then
+                        _timers.bump(WORK_COUNTERS.EDIT_PATH_CELLS)
+                    fi
+
+                    if !handled_by_body_rewalk /\ !handled_by_interface_path /\ !handled_by_cells_path then
                         _timers.bump(WORK_COUNTERS.EDIT_PATH_FULL_REBUILD)
 
                         // Exactly one reason per rebuilt edit: the guard

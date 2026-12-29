@@ -215,6 +215,39 @@ namespace Syntax.Process is
         si
     si
 
+    // What each file's calls pass to functions, as it was at one moment.
+    class PASSED_BY_FILE(
+        _passed: Collections.MutableMap[string, Collections.MutableList[(callee: Function, value: Function)]],
+        _opaque: Collections.MutableMap[string, Collections.MutableList[Function]]
+    ) is
+        of(files: Collections.Iterable[string]) -> PASSED_CONTRIBUTIONS =>
+            contributions(files, _passed, _opaque)
+
+        contributions(
+            files: Collections.Iterable[string],
+            passed: Collections.MutableMap[string, Collections.MutableList[(callee: Function, value: Function)]]?,
+            opaque: Collections.MutableMap[string, Collections.MutableList[Function]]?
+        ) -> PASSED_CONTRIBUTIONS static is
+            let result = PASSED_CONTRIBUTIONS()
+
+            for file_name in files do
+                if passed? /\ passed.contains_key(file_name) then
+                    for pair in passed[file_name] do
+                        result.add(pair.callee, pair.value)
+                    od
+                fi
+
+                if opaque? /\ opaque.contains_key(file_name) then
+                    for callee in opaque[file_name] do
+                        result.add_opaque(callee)
+                    od
+                fi
+            od
+
+            return result
+        si
+    si
+
     // The registry those facts live in, plus the function values the
     // walk saw flowing into function-typed parameters. Keyed on root
     // symbols. Populated while `collecting` (set by the infer-effects
@@ -306,12 +339,13 @@ namespace Syntax.Process is
         // passed - so a re-walk of that file replaces its contribution
         // rather than adding to it. The passed tables are rebuilt from
         // the other files' contributions.
-        drop_file(file_name: string) static is
+        // - functions: those that were walked in the files
+        drop_files(file_names: Collections.SET[string], functions: Collections.Iterable[Function]) static is
             if let records = _records then
-                let stale = Collections.LIST[Function]()
+                let stale = Collections.LIST[Function](functions)
 
                 for function in records.keys do
-                    if function.location.file_name =~ file_name then
+                    if file_names.contains(function.location.file_name) then
                         stale.add(function)
                     fi
                 od
@@ -324,19 +358,20 @@ namespace Syntax.Process is
             let passed_by_file = _passed_by_file
             let opaque_by_file = _opaque_by_file
 
-            let had_passed = passed_by_file? /\ passed_by_file.contains_key(file_name)
-            let had_opaque = opaque_by_file? /\ opaque_by_file.contains_key(file_name)
+            let had_any mut = false
 
-            if !had_passed /\ !had_opaque then
+            for file_name in file_names do
+                if passed_by_file? /\ passed_by_file.remove(file_name) then
+                    had_any = true
+                fi
+
+                if opaque_by_file? /\ opaque_by_file.remove(file_name) then
+                    had_any = true
+                fi
+            od
+
+            if !had_any then
                 return
-            fi
-
-            if passed_by_file? then
-                passed_by_file.remove(file_name)
-            fi
-
-            if opaque_by_file? then
-                opaque_by_file.remove(file_name)
             fi
 
             let passed = Collections.MAP[Function, Collections.SET[Function]]()
@@ -366,27 +401,16 @@ namespace Syntax.Process is
         // unnameable one, by call sites in these files: what a re-walk
         // of the files has to reproduce for the solve inputs to be
         // unchanged.
-        passed_from(files: Collections.Iterable[string]) -> PASSED_CONTRIBUTIONS static is
-            let result = PASSED_CONTRIBUTIONS()
-            let passed_by_file = _passed_by_file
-            let opaque_by_file = _opaque_by_file
+        passed_from(files: Collections.Iterable[string]) -> PASSED_CONTRIBUTIONS static =>
+            PASSED_BY_FILE.contributions(files, _passed_by_file, _opaque_by_file)
 
-            for file_name in files do
-                if passed_by_file? /\ passed_by_file.contains_key(file_name) then
-                    for pair in passed_by_file[file_name] do
-                        result.add(pair.callee, pair.value)
-                    od
-                fi
-
-                if opaque_by_file? /\ opaque_by_file.contains_key(file_name) then
-                    for callee in opaque_by_file[file_name] do
-                        result.add_opaque(callee)
-                    od
-                fi
-            od
-
-            return result
-        si
+        // What every file passes now. A file walked again gets a new list, so
+        // this stays as it is.
+        passed_by_file: PASSED_BY_FILE static =>
+            PASSED_BY_FILE(
+                Collections.MAP[string, Collections.MutableList[(callee: Function, value: Function)]](_passed_by_file ?? []),
+                Collections.MAP[string, Collections.MutableList[Function]](_opaque_by_file ?? [])
+            )
 
         // ==== function values flowing into parameters ====
 
