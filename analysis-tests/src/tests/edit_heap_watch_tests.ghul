@@ -73,6 +73,122 @@ namespace Analysis.Tests is
             is_true(heap < baseline + 100, "the heap grew from {baseline} MB to {heap} MB over the rebuilds")
         si
 
+        // Declarations enough for a rebuild that keeps the symbols of the one
+        // before to add megabytes, and a narrowing by elimination, whose type
+        // a session records.
+        padding(prefix: string) -> string is
+            let source = Text.StringBuilder()
+
+            source.append("union {prefix}Tree is\n    NODE(left: {prefix}Tree, right: {prefix}Tree);\n    LEAF(value: int);\nsi\n")
+            source.append("{prefix}total(tree: {prefix}Tree) -> int =>\n    if let node: {prefix}Tree.NODE = tree then {prefix}total(node.left) else tree.value fi\n")
+
+            for i in 0..300 do
+                source.append("class {prefix}C{i} is\n    a: int\n    b: string\n    init(a: int, b: string) is self.a = a; self.b = b; si\n    f(x: int) -> int => x * a + {i}\nsi\n")
+            od
+
+            return source.to_string()
+        si
+
+        // What is typed at the end of a file, in turn: a function, one of its
+        // parameters, a class, which rebuilds the whole project, an unfinished
+        // statement and a name that doesn't exist.
+        typed(i: int) -> string =>
+            case i % 5
+            when 0 then "added_{i}() -> int => {i}\n"
+            when 1 then "added(n{i}: int) -> int => n{i}\n"
+            when 2 then "class Added{i} is si\n"
+            when 3 then "write_line(\"{{lat"
+            else "added() -> int => missing_{i}\n"
+            esac
+
+        // Makes edits, each with a compile after it, until the watchdog logs
+        // the heap, which is after 32 compiles and rebuilds.
+        assert_heap_stays_level(analyser: ANALYSER_PROCESS, edit: int -> EDIT_FILE[]) is
+            for i in 0..2 * logged_rebuild do
+                analyser.send_edit_files(edit(i))
+                expect_diagnostics(analyser)
+
+                if is_heap_logged(analyser, i) then
+                    break
+                fi
+
+                analyser.send_compile()
+                expect_diagnostics(analyser)
+
+                if is_heap_logged(analyser, i) then
+                    break
+                fi
+            od
+
+            let first = logged_megabytes(analyser, "watchdog: baseline ")
+            let last = logged_megabytes(analyser, "watchdog: heap ")
+
+            // On llvm the heap swings by up to 60 MB with nothing kept. What
+            // was kept before added 120 MB on .NET, and more on llvm.
+            is_true(last < first + 90, "the heap grew from {first} MB to {last} MB over the edits")
+        si
+
+        expect_diagnostics(analyser: ANALYSER_PROCESS) is
+            let response = analyser.read_response()
+
+            assert isa Response.DIAGNOSTICS(response) else "expected DIAGNOSTICS response\n"
+                "--- analyser stderr ---\n{analyser.stderr_capture}"
+        si
+
+        // Asks for the heap to be checked, once enough edits were made for
+        // the watchdog to log it, and returns whether it was logged.
+        is_heap_logged(analyser: ANALYSER_PROCESS, edits: int) -> bool is
+            // Each edit makes at most two.
+            if edits < logged_rebuild / 2 - 1 then
+                return false
+            fi
+
+            analyser.send_heap_check()
+
+            let response = analyser.read_response()
+
+            assert isa Response.HEAP_CHECK(response) else "expected HEAP_CHECK response"
+
+            return analyser.stderr_capture.contains("watchdog: heap ")
+        si
+
+        @test()
+        edits_to_a_script_in_a_session_should_not_add_to_the_heap() is
+            let use analyser = ANALYSER_PROCESS(["--submission", "input"])
+            let script = "use default\n{padding("S")}write_line(\"start\")\n"
+
+            assert_heap_stays_level(analyser, i => [EDIT_FILE("input.ghul", "{script}{typed(i)}")])
+        si
+
+        @test()
+        edits_to_a_project_should_not_add_to_the_heap() is
+            let use analyser = ANALYSER_PROCESS()
+            let library = padding("L")
+            let program = "use default\nwrite_line(\"start\")\n"
+
+            assert_heap_stays_level(
+                analyser,
+                i =>
+                    if i % 2 == 0 then
+                        [EDIT_FILE("library.ghul", "{library}extra_{i}() -> int => {i}\n"), EDIT_FILE("program.ghul", program)]
+                    else
+                        [EDIT_FILE("program.ghul", "{program}{typed(i)}")]
+                    fi)
+        si
+
+        @test()
+        edits_to_the_text_after_a_shells_cells_should_not_add_to_the_heap() is
+            let use analyser = ANALYSER_PROCESS(["--session"])
+            let cell = padding("C")
+
+            assert_heap_stays_level(
+                analyser,
+                i => [
+                    EDIT_FILE("cell-1.ghul", cell),
+                    EDIT_FILE("input.ghul", "use default\nuse cell_1.Ctotal\n{typed(i)}")
+                ])
+        si
+
         @test()
         heap_growth_should_restart_an_analyser_sent_only_edits() is
             let use analyser = ANALYSER_PROCESS()
