@@ -392,6 +392,8 @@ namespace Compiler is
         // over. Symbols of an edited file get fresh ids.
         clear_symbols(edited_files: Collections.Iterable[string]) is
             are_tables_current = false
+            _are_libraries_reusable = false
+            Semantic.Symbols.INHERITANCE_JOURNAL.forget_program()
 
             // The retained effect facts describe the symbols being
             // abandoned, and what the solve reads off a symbol - its
@@ -659,13 +661,177 @@ namespace Compiler is
                     _is_building_libraries = false
                 yrt
 
+                _begin_program()
+
                 build(_per_file_passes, _files_where(false))
                 build(_whole_program_passes, source_files)
+
+                _note_what_program_changes()
             else
                 build(build_passes, source_files)
             fi
 
             are_tables_current = true
+        si
+
+        // Whether the libraries' symbols are kept, with nothing in them that a
+        // program file put there other than what `rebuild_cells` takes out.
+        _are_libraries_reusable: bool
+
+        _begin_program() is
+            container.namespaces.begin_program()
+            container.state_store_registry.begin_program()
+            container.symbol_definition_locations.begin_program()
+            Semantic.Symbols.INHERITANCE_JOURNAL.begin_program()
+        si
+
+        _note_what_program_changes() is
+            _are_libraries_reusable = _files_where(false) |> Ghul.Pipes.all(f => _is_separate_cell(f))
+        si
+
+        // Whether a file is a cell of a session, in a namespace that no
+        // library has, that changes nothing outside itself.
+        _is_separate_cell(file: SOURCE_FILE) -> bool is
+            if Syntax.Process.CHANGES_OTHER_FILES().is_true_of(file.definition) then
+                return false
+            fi
+
+            if let list: Syntax.Trees.Definitions.LIST = file.definition then
+                for definition in list do
+                    if let `namespace: Syntax.Trees.Definitions.NAMESPACE = definition.without_pragmas /\
+                        `namespace.is_session_cell /\
+                        !container.namespaces.is_of_libraries(`namespace.name.name)
+                    then
+                        continue
+                    fi
+
+                    return false
+                od
+
+                return true
+            fi
+
+            return false
+        si
+
+        // Whether an edit of `edited` can be answered by `rebuild_cells`: the
+        // last build kept the libraries' symbols, and no library file changed.
+        //
+        // - files: every file, after the edit
+        // - edited: the names of the files that changed
+        can_rebuild_cells(files: Collections.Iterable[SOURCE_FILE], edited: Collections.SET[string]) -> bool =>
+            are_tables_current /\
+            _are_libraries_reusable /\
+            (files |> Ghul.Pipes.all(f =>
+                if f.library? then
+                    !edited.contains(f.file_name)
+                else
+                    _is_separate_cell(f)
+                fi))
+
+        // Builds a session's cells again, keeping the libraries' symbols. No
+        // library can refer to a cell, so an edit of a cell changes nothing in
+        // them but the links from a class or function to those that derive from
+        // it, which are taken out first.
+        //
+        // - edited: the names of the cells that changed
+        rebuild_cells(edited: Collections.SET[string]) is
+            let cells = _files_where(false)
+            let names = Collections.SET[string](cells |> Ghul.Pipes.map(f => f.file_name))
+
+            are_tables_current = false
+            _want_entry_point_selection = false
+
+            let overridden = Semantic.Symbols.INHERITANCE_JOURNAL.overridden_by_program()
+
+            _remove_cells(names, edited)
+
+            for property in overridden.properties do
+                property.read_function?.forget_property_overridden()
+            od
+
+            _move_top_level_entry_file_first()
+
+            build(_per_file_passes, cells)
+
+            let overridden_now = Semantic.Symbols.INHERITANCE_JOURNAL.overridden_by_program()
+
+            // What a library function reads through a property is expanded to
+            // the properties that override it as the function is walked.
+            let are_library_facts_stale =
+                !container.infer_store_free.has_facts \/
+                (_effects_stale_files |> Ghul.Pipes.any(name => !names.contains(name))) \/
+                (overridden.properties |> Ghul.Pipes.any(p => !names.contains(p.location.file_name))) \/
+                (overridden_now.properties |> Ghul.Pipes.any(p => !names.contains(p.location.file_name)))
+
+            if are_library_facts_stale then
+                build([_infer_effects_pass], source_files)
+            else
+                _run_cells_effects_round(
+                    cells,
+                    names,
+                    overridden.functions |> Ghul.Pipes.cat(overridden_now.functions) |> Ghul.Pipes.filter(f => !names.contains(f.location.file_name))
+                )
+            fi
+
+            build([_verify_compile_state_pass], cells)
+
+            are_tables_current = true
+        si
+
+        // Takes everything the cells declared back out.
+        _remove_cells(names: Collections.SET[string], edited: Collections.SET[string]) is
+            Semantic.Symbols.INHERITANCE_JOURNAL.undo_program()
+
+            container.namespaces.remove_program()
+
+            for name in names do
+                container.symbol_use_locations.drop_file(name)
+                Syntax.Process.PURE_SLOTS.clear_for(name)
+            od
+
+            container.state_store_registry.drop_program(names)
+
+            container.symbol_definition_locations.drop_and_replay_ids(names, edited)
+
+            Syntax.Process.KILL_LEDGER.clear_for(names)
+
+            Semantic.Types.NAMED.clear_cache()
+            Semantic.KNOWN_MEMBERS.clear_cache()
+            container.complement_singletons.clear()
+
+            container.compile_expressions.forget_symbols()
+            container.backend.reset()
+        si
+
+        _run_cells_effects_round(
+            cells: Collections.LIST[SOURCE_FILE],
+            names: Collections.SET[string],
+            overridden: Collections.Iterable[Semantic.Symbols.Function]
+        ) is
+            _effects_stale_files.clear()
+
+            Syntax.Process.EFFECT_FACTS.collecting = true
+
+            container.infer_store_free.set_resolved_mode(true)
+            container.infer_store_free.drop_files(names)
+
+            for cell in cells do
+                infer_effects_pass(cell)
+            od
+
+            container.infer_store_free.solve_effects_after_replacing(
+                names,
+                overridden,
+                _all_compiled_through_expressions(source_files)
+            )
+
+            container.infer_store_free.set_resolved_mode(false)
+
+            Syntax.Process.EFFECT_FACTS.collecting = false
+
+            run_combined_solve_rounds(source_files)
+            run_post_effects_purity_checks(cells)
         si
 
         // A build where the core library is compiled from source: the
@@ -1206,7 +1372,7 @@ namespace Compiler is
             fi
 
             logger.clear_expression_diagnostics_within(file_name, span)
-            container.symbol_use_locations.drop_within(file_name, span)
+            container.symbol_use_locations.drop_expression_uses_within(file_name, span)
             Syntax.Process.PURE_SLOTS.clear_within(file_name, span)
 
             let only = Collections.SET[Syntax.Trees.Definitions.FUNCTION]()
@@ -1435,6 +1601,7 @@ namespace Compiler is
             _effects_stale_files.add(source_file.file_name)
 
             Syntax.Process.KILL_LEDGER.clear_for(source_file.file_name)
+            Syntax.Process.PURE_SLOTS.clear_for(source_file.file_name)
 
             // Definition reconciliation first — it classifies symbols by
             // their pre-edit location, before the use reconciliation moves

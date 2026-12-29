@@ -69,9 +69,7 @@ namespace Semantic is
 
             while i >= 0 do
                 let entry = frame[i]
-                if let references = _symbol_reference_map[?entry.key] then
-                    references.remove(entry.value)
-                fi
+                _remove_reference(entry.key, entry.value)
 
                 i = i - 1
             od
@@ -203,6 +201,10 @@ namespace Semantic is
                 fi
                 // else: inside a re-walked body — dropped; the re-walk
                 // re-records it in current coordinates.
+
+                if references.count == 0 then
+                    _symbol_reference_map.remove(symbol.root_specialized_from)
+                fi
             od
 
             let hover_entries = _hover_info_map.file_entries(file_name)
@@ -220,35 +222,15 @@ namespace Semantic is
             od
         si
 
-        // Drop every use and hover entry recorded inside `span`: a body
-        // about to be re-walked re-records its own, and the older
-        // entry would otherwise win the same-location tie and keep
-        // reporting the shape the first walk saw.
-        drop_within(file_name: string, span: LOCATION) is
-            let use_entries = _symbol_use_map.file_entries(file_name)
+        // Drop everything recorded in one file, ahead of declaring it again.
+        // A symbol with no use left in any file is forgotten.
+        drop_file(file_name: string) is
+            for entry in _symbol_use_map.file_entries(file_name) do
+                _remove_reference(entry.value, entry.location)
+            od
 
             _symbol_use_map.remove_file(file_name)
-
-            for entry in use_entries do
-                let location = entry.location
-                let symbol = entry.value
-
-                if span.contains(location) then
-                    _get_references_or_empty(symbol).remove(location)
-                else
-                    _symbol_use_map.put(location, symbol)
-                fi
-            od
-
-            let hover_entries = _hover_info_map.file_entries(file_name)
-
             _hover_info_map.remove_file(file_name)
-
-            for entry in hover_entries do
-                if !span.contains(entry.location) then
-                    _hover_info_map.put(entry.location, entry.value)
-                fi
-            od
         si
 
         // Whether what is recorded now comes from the walk over a file's
@@ -259,6 +241,17 @@ namespace Semantic is
         // about to run again: an older entry at the same location would win
         // over the new one, and one that is not recorded again would stay.
         drop_expression_uses(file_name: string) is
+            _drop_expression_uses(file_name, null)
+        si
+
+        // The same inside `span`, for one body about to be walked again.
+        // What earlier passes recorded there, such as the names of types,
+        // stays, since those passes don't run again.
+        drop_expression_uses_within(file_name: string, span: LOCATION) is
+            _drop_expression_uses(file_name, span)
+        si
+
+        _drop_expression_uses(file_name: string, span: LOCATION?) is
             let hover_entries = _hover_info_map.file_entries(file_name)
 
             _hover_info_map.remove_file(file_name)
@@ -266,7 +259,7 @@ namespace Semantic is
             let dropped = Collections.MAP[Symbols.Symbol, Collections.SET[LOCATION]]()
 
             for entry in hover_entries do
-                if !entry.value.is_from_expressions then
+                if !entry.value.is_from_expressions \/ (span? /\ !span.contains(entry.location)) then
                     _hover_info_map.put(entry.location, entry.value)
 
                     continue
@@ -287,7 +280,7 @@ namespace Semantic is
 
             for entry in use_entries do
                 if let locations = dropped[?entry.value] /\ locations.contains(entry.location) then
-                    _get_references_or_empty(entry.value).remove(entry.location)
+                    _remove_reference(entry.value, entry.location)
                 else
                     _symbol_use_map.put(entry.location, entry.value)
                 fi
@@ -862,6 +855,21 @@ namespace Semantic is
             fi
 
             return Collections.SET[LOCATION]()
+        si
+
+        // A symbol with no uses left has no entry: one would keep a symbol
+        // that a re-walk has replaced, and every table of its generation,
+        // alive.
+        _remove_reference(symbol: Symbols.Symbol, location: LOCATION) is
+            let root = symbol.root_specialized_from
+
+            if let references = _symbol_reference_map[?root] then
+                references.remove(location)
+
+                if references.count == 0 then
+                    _symbol_reference_map.remove(root)
+                fi
+            fi
         si
 
         _get_references_set(symbol: Symbols.Symbol mut) -> Collections.SET[LOCATION] is

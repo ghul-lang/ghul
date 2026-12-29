@@ -1,0 +1,249 @@
+namespace Analysis.Tests is
+    use Analysis.Protocol.ANALYSER_PROCESS
+    use Analysis.Protocol.EDIT_FILE
+    use Analysis.Protocol.Response
+    use Collections.LIST
+    use Ghul.Pipes
+
+    use Assertions
+
+    // An edit of a shell session's cells, where the libraries are compiled from
+    // source: the libraries' symbols are kept and only the cells are built
+    // again. What the analyser says afterwards has to be what a new analyser,
+    // given the same cells, says.
+    class CELL_REBUILD_TESTS is
+        init() is si
+
+        arguments: string[] static => ["--cell-link", "0"]
+
+        path(cell: int) -> string static => "cell{cell}.ghul"
+
+        // A cell, as the shell sends it.
+        source(text: string) -> string static => "use default\n{text}\n"
+
+        // Sends the cells at `changed`, and returns the diagnostics of all of
+        // them.
+        send(analyser: ANALYSER_PROCESS, cells: LIST[string], changed: int[]) -> string static is
+            analyser.send_edit_files(changed |> map(i => EDIT_FILE(path(i), source(cells[i]))) |> LIST())
+
+            let response = analyser.read_response()
+
+            assert isa Response.DIAGNOSTICS(response) else "expected DIAGNOSTICS response, got {response}\n"
+                "--- analyser stderr ---\n{analyser.stderr_capture}"
+
+            return response.diagnostics |> map(d => "{d}") |> sort() |> join("\n")
+        si
+
+        // What the analyser says about a position: the hover and the
+        // completions, with their types.
+        describe(analyser: ANALYSER_PROCESS, cell: int, line: int, column: int) -> string static is
+            analyser.send_hover(path(cell), line, column)
+
+            let hover = analyser.read_query_response()
+
+            assert isa Response.HOVER(hover) else "expected HOVER response, got {hover}"
+
+            analyser.send_completion(path(cell), line, column)
+
+            let completion = analyser.read_query_response()
+
+            assert isa Response.COMPLETION(completion) else "expected COMPLETION response, got {completion}"
+
+            let items = completion.items |> map(i => "{i.name}: {i.description}") |> sort() |> join("\n")
+
+            return "{hover.signature}\n{items}"
+        si
+
+        // Checks what `analyser` said, and says about positions in each cell,
+        // against a new analyser given every cell at once.
+        compare_with_new(analyser: ANALYSER_PROCESS, cells: LIST[string], diagnostics: string, after: string) static is
+            let use fresh = ANALYSER_PROCESS(arguments)
+
+            let shown = cells |> join("\n--\n")
+            let expected = send(fresh, cells, 0..cells.count |> LIST())
+
+            are_equal(expected, diagnostics, "diagnostics after {after}, of cells\n{shown}")
+
+            for (cell, text) in cells |> index() |> map(c => (c.index, c.value)) do
+                // the first name of the cell, and the end of its first line
+                for column in [5, (text.split(['\n']) |> first())!.length + 1] do
+                    are_equal(
+                        describe(fresh, cell, 2, column),
+                        describe(analyser, cell, 2, column),
+                        "cell {cell}, column {column} after {after}, of cells\n{shown}")
+                od
+            od
+        si
+
+        // Makes one edit of a session that starts with `cells`, and checks how
+        // it was handled and what the analyser says after it.
+        check_edit(cells: LIST[string], changed: int, text: string, expected_path: string) static is
+            let use analyser = ANALYSER_PROCESS(arguments)
+
+            send(analyser, cells, 0..cells.count |> LIST())
+
+            if changed == cells.count then
+                cells.add(text)
+            else
+                cells[changed] = text
+            fi
+
+            let diagnostics mut = ""
+
+            // An analyser that reads the libraries from assemblies builds them
+            // all again.
+            let handled = if ANALYSER_PROCESS.reads_library_sources then expected_path else edit_path_full_rebuild fi
+
+            assert_work(
+                analyser,
+                "an edit of cell {changed}",
+                [exactly(handled, 1)],
+                () is
+                    diagnostics = send(analyser, cells, [changed])
+                si)
+
+            compare_with_new(analyser, cells, diagnostics, "an edit of cell {changed}")
+        si
+
+        @test()
+        a_new_cell__builds_only_the_cells() is
+            check_edit(LIST(["let word = \"abc\"", "length_of(s: string) -> int => s.length"]), 2, "let letters = length_of(word)", edit_path_cells)
+        si
+
+        @test()
+        a_type_defined_again_in_a_later_cell__is_the_one_later_cells_see() is
+            check_edit(
+                LIST(["class Thing(v: int public)", "let thing = Thing(1)", "class Thing(name: string public)"]),
+                3,
+                "let again = Thing(\"x\").name",
+                edit_path_cells)
+        si
+
+        @test()
+        replacing_a_cell_with_another_kind__changes_what_later_cells_see() is
+            check_edit(
+                LIST(["let thing = 1", "let after = thing", "write_line(\"{{after}}\")"]),
+                0,
+                "class Thing is si\nlet thing = LIST[Thing]()",
+                edit_path_cells)
+        si
+
+        @test()
+        removing_a_cell__makes_its_names_unknown() is
+            check_edit(LIST(["class Gone(v: int public)", "let gone = Gone(1)", "let v = gone.v"]), 0, "// gone", edit_path_cells)
+        si
+
+        // A class of a cell that implements a library trait is linked from the
+        // trait, and is taken out of it before the cell is built again.
+        @test()
+        replacing_a_class_that_implements_a_library_trait__leaves_nothing_of_the_old_one() is
+            check_edit(
+                LIST([
+                    "class Held: Disposable is\n    init() is si\n    dispose() is si\nsi",
+                    "let use held = Held()"
+                ]),
+                0,
+                "class Held is\n    init() is si\nsi",
+                edit_path_cells)
+        si
+
+        // What a function in one cell stores into decides which narrowings a
+        // later cell keeps over a call to it.
+        @test()
+        replacing_a_function_with_one_that_stores__ends_a_later_narrowing() is
+            check_edit(
+                LIST([
+                    "class Holder(v: string? public)",
+                    "poke(h: Holder) is\n    write_line(\"quiet\")\nsi",
+                    "outer(h: Holder) is\n    poke(h)\nsi",
+                    "look(h: Holder) is\n    if h.v? then\n        outer(h)\n        write_line(h.v)\n    fi\nsi"
+                ]),
+                1,
+                "class Changed is si\npoke(h: Holder) is\n    h.v = null\nsi",
+                edit_path_cells)
+        si
+
+        // A `partial` changes a type that another file declares.
+        @test()
+        a_cell_with_a_partial__builds_everything() is
+            check_edit(LIST(["class Thing(v: int public)"]), 1, "partial Thing is\n    twice() -> int => v * 2\nsi", edit_path_full_rebuild)
+        si
+
+        // A cell with declarations that use names other cells make.
+        random_cell(next: int -> int) -> string static is
+            let name = "abc"[next(3)]
+            let other = "abc"[next(3)]
+            let third = "abc"[next(3)]
+            let number = next(9)
+
+            return
+                case next(16)
+                when 0 then "let {name} = {number}"
+                when 1 then "let {name} mut = \"s{number}\""
+                when 2 then "let {name} = [{number}, 2] |> map(x => x * 2) |> list()"
+                when 3 then "f_{name}(x: int) -> int => x + {number}"
+                when 4 then "f_{name}(x: string) -> string => x"
+                when 5 then "class T_{name}(v: int public) is\n    to_string() -> string => \"T{{v}}\"\nsi"
+                when 6 then "class T_{name}: Disposable is\n    init() is si\n    dispose() is si\nsi"
+                when 7 then "union U_{name} is\n    ONE(v: int);\n    TWO;\nsi"
+                when 8 then "struct S_{name}(x: int public, y: int public)"
+                when 9 then "write_line(\"{{{name}}} {{f_{other}({number})}}\")"
+                when 10 then "let q = T_{name}({number})\nwrite_line(\"{{q}}\")"
+                when 11 then "class H_{name}(v: string? public)"
+                when 12 then "poke_{name}(h: H_{other}) is\n    h.v = null\nsi"
+                when 13 then "poke_{name}(h: H_{other}) is\n    poke_{third}(h)\nsi"
+                when 14 then "look_{name}(h: H_{other}) is\n    if h.v? then\n        poke_{third}(h)\n        write_line(h.v)\n    fi\nsi"
+                else "class G_{name}[T](v: T public) is\n    get() -> T => v\nsi\nlet g_{name} = G_{name}({number}).get()"
+                esac
+        si
+
+        // Adds, replaces and removes cells, and compares after each edit.
+        check_random_session(seed: int) static is
+            let state mut = long(seed) * 7919L + 1L
+
+            let next = (limit: int) -> int is
+                state = (state * 1103515245L + 12345L) % 2147483648L
+
+                return int((state / 65536L) % long(limit))
+            si
+
+            let use analyser = ANALYSER_PROCESS(arguments)
+
+            let cells = LIST(["write_line(\"hello\")"])
+
+            send(analyser, cells, [0])
+
+            for step in 0..14 do
+                let kind = next(10)
+
+                let changed =
+                    if kind < 6 then
+                        cells.add(random_cell(next))
+                        cells.count - 1
+                    else
+                        let cell = next(cells.count)
+                        cells[cell] = if kind == 9 then "// gone" else random_cell(next) fi
+                        cell
+                    fi
+
+                let diagnostics = send(analyser, cells, [changed])
+
+                compare_with_new(analyser, cells, diagnostics, "step {step} of session {seed}, an edit of cell {changed}")
+            od
+
+            if ANALYSER_PROCESS.reads_library_sources then
+                is_true(analyser.stat_count(edit_path_cells) > 5, "most edits should build only the cells")
+            fi
+        si
+
+        @test()
+        a_random_session__matches_a_new_analyser_after_each_edit() is
+            check_random_session(1)
+        si
+
+        @test()
+        another_random_session__matches_a_new_analyser_after_each_edit() is
+            check_random_session(2)
+        si
+    si
+si
