@@ -14,10 +14,17 @@ namespace IR.LLVMTarget is
     ///
     /// Where the compiler links each cell itself, the file is beside the cell
     /// and has everything it defines that another can refer to, each with the
-    /// address it is loaded at.
+    /// address it is loaded at. `--first-cell-symbols` can name the first
+    /// cell's file somewhere else.
     class CELL_SYMBOLS is
         _names: SET[string]
         _addresses: MAP[string, long]
+
+        // What the first cell defines, if it was read apart from the rest.
+        _first: CELL_SYMBOLS?
+
+        // What `load_first` read.
+        _loaded_first: CELL_SYMBOLS? static
 
         init() is
             _names = SET[string]()
@@ -27,10 +34,27 @@ namespace IR.LLVMTarget is
         /// Where `name` is loaded, or null if no earlier cell that was linked
         /// defines it.
         address_of(name: string) -> long? =>
-            if _addresses.contains_key(name) then _addresses[name] else null fi
+            _first?.address_of(name) ?? (if _addresses.contains_key(name) then _addresses[name] else null fi)
 
         /// Whether an earlier cell defines `name`.
-        contains(name: string) -> bool => _names.contains(name)
+        contains(name: string) -> bool => (_first?.contains(name) ?? false) \/ _names.contains(name)
+
+        /// Reads what `--first-cell-symbols` names, if it is given, so that the
+        /// builds of later cells in this process, and in the ones forked from
+        /// it, don't have to.
+        load_first() static is
+            if let path = IoC.CONTAINER.instance.build_flags.first_cell_symbols then
+                let result = CELL_SYMBOLS()
+
+                try
+                    result._read(path)
+                catch failed: IO.IOException
+                    throw LinkFailedException("can't read {path}: {failed.message}")
+                yrt
+
+                _loaded_first = result
+            fi
+        si
 
         /// What the cells before the one being built define, which is nothing
         /// in a build that is not of one cell.
@@ -42,19 +66,35 @@ namespace IR.LLVMTarget is
                 return result
             fi
 
-            for i in 0..flags.previous_cells do
+            let has_first = flags.first_cell_symbols? /\ flags.previous_cells > 0
+
+            if has_first then
+                if !_loaded_first? then
+                    load_first()
+                fi
+
+                result._first = _loaded_first
+            fi
+
+            for i in (if has_first then 1 else 0 fi)..flags.previous_cells do
                 if let path = _path_for(flags.session_cell_names[i]) /\ IO.File.exists(path) then
-                    for line in IO.File.read_all_lines(path) do
-                        if flags.want_x86_cell then
-                            result._add_address(line, path)
-                        else
-                            result._names.add(line)
-                        fi
-                    od
+                    result._read(path)
                 fi
             od
 
             return result
+        si
+
+        _read(path: string) is
+            let has_addresses = IoC.CONTAINER.instance.build_flags.want_x86_cell
+
+            for line in IO.File.read_all_lines(path) do
+                if has_addresses then
+                    _add_address(line, path)
+                else
+                    _names.add(line)
+                fi
+            od
         si
 
         // A line is an address, as 16 hexadecimal digits, a space and a

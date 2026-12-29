@@ -94,6 +94,8 @@ With `--x86-no-llvm` and `--llvm-collector ghul`, the compiler links each cell i
 - Never unmap a cell, because later cells and the collector still use it.
 - A later cell can only call the C functions that the first cell links.
 - The builds that one `--fork-server` runs can each give a different `--x86-base`.
+- `--first-cell-symbols <path>` names the first cell's `.symbols` file, if it isn't in the directory of the cell's output. Give it to every build of a later cell. If you give it to a `--fork-server` too, the server reads the file once, when it starts, instead of for each cell. Restart the server if you build the first cell again.
+- A `--fork-server` reads all the library files again before each build, to see whether one changed. With `--unchecked-libraries`, it doesn't. Restart the server when a library file changes, because it otherwise goes on using the library as it was.
 
 `build/cell_loader.ghul` is a first cell that loads the others on Linux, and `build/x86-cells.sh` tests cells with it.
 
