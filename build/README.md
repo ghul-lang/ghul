@@ -5,7 +5,7 @@ Scripts required for local and CI builds. Most of these scripts are internal to 
 Bootstraps the compiler by compiling it with itself, then checks that the result reproduces itself: it runs three pack-and-install passes and compares the assemblies passes 2 and 3 produced byte for byte, which must be identical. Where those differ it runs a fourth pass and compares that with pass 3 instead, since a source change that fixes the compiler's own emission reaches the fixed point a pass later. That is a fair comparison only because emission is deterministic — the module version id is a hash of the content and the PE stamp comes from the same hash, so nothing carries the clock, and every pass stamps the same assembly version. Must be run with the working directory set to the root of the repo.
 
 ## Checks to run before a runtime release
-No CI run includes the four below. Run them by hand, before a release of ghul-runtime or after a change to what the compiler writes into a library, to the optimized native target or to its warnings.
+CI doesn't run the four below. Run them by hand, before a release of ghul-runtime or after a change to what the compiler writes into a library, to the optimized native target or to its warnings.
 
 ### `rebuilt-runtime-tests.sh`
 Builds ghul-runtime from a checkout with a published compiler, and runs the .NET and cross-assembly tests with it. CI tests a compiler with a released runtime, which an older compiler built, so a fault in what a compiler writes into a library would otherwise first show in the next runtime release. `runtime-package.sh` builds the package.
