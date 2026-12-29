@@ -23,9 +23,96 @@ namespace Syntax.Process is
             super.pre(call)
 
             call.function.walk(self)
-            call.arguments.walk(self)
+
+            if let operand = call.conditional_arguments then
+                let arguments = call.arguments.expressions
+                let first = if call.is_thread_first then 1 else 0 fi
+
+                for i in 0..first do
+                    arguments[i].walk(self)
+                od
+
+                _walk_conditional_operand(
+                    operand,
+                    () is
+                        for i in first..arguments.count do
+                            arguments[i].walk(self)
+                        od
+                    si)
+            else
+                call.arguments.walk(self)
+            fi
 
             return true
+        si
+
+        visit(call: Trees.Expressions.CALL) is
+            if let operand = call.conditional_arguments then
+                _emit_conditional_expression(call, call.value, operand)
+            fi
+        si
+
+        pre(binary: Trees.Expressions.BINARY) -> bool is
+            let operand = binary.conditional_operand
+
+            if !operand? then
+                return false
+            fi
+
+            binary.left.walk(self)
+
+            _walk_conditional_operand(operand, () is binary.right.walk(self) si)
+
+            return true
+        si
+
+        visit(binary: Trees.Expressions.BINARY) is
+            if let operand = binary.conditional_operand then
+                _emit_conditional_expression(binary, binary.value, operand)
+            fi
+        si
+
+        // Emits what `walk` emits into the operand's steps, and not here,
+        // where it would run on every path.
+        _walk_conditional_operand(operand: CONDITIONAL_OPERAND, walk: () -> void) is
+            operand.steps.values.clear()
+
+            enter_block(operand.steps)
+            walk()
+            leave_block()
+        si
+
+        // Emits an expression with a conditional operand, and leaves
+        // `result`, the block compile-expressions put in its place, to load
+        // its value.
+        _emit_conditional_expression(node: Trees.Node, result: Value?, operand: CONDITIONAL_OPERAND) is
+            let expression = operand.expression
+
+            if !expression? \/ !result? \/ !isa Values.BLOCK(result) then
+                return
+            fi
+
+            result.values.clear()
+
+            // Expanded here, so that the points where the function resumes
+            // are in the open for every target.
+            let expanded = if let composite: Values.Composite = expression then composite.expand() else expression fi
+
+            if expression.type!.is_void then
+                add(expanded)
+                return
+            fi
+
+            let held = TEMP(current_block, "conditional", expanded)
+
+            let spiller = COMPOSITE_VALUE_SPILLER(self, node, result, _current_state_machine_frame())
+
+            if spiller.is_spilling then
+                spiller.emit_value(held.load())
+                spiller.leave()
+            else
+                result.add(held.load())
+            fi
         si
 
         // A failed `!` that returns its error: the operand is held, and
