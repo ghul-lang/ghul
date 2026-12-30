@@ -1,0 +1,156 @@
+namespace Analysis.Tests is
+    use Analysis.Protocol.ANALYSER_PROCESS
+    use Analysis.Protocol.Response
+
+    use Collections.LIST
+    use Ghul.Pipes
+
+    use Assertions
+
+    class FORMAT_ON_TYPE_TESTS is
+        init() is si
+
+        // Checks how the line with the `|`, which is where the typing ended,
+        // is indented afterwards. Each case has the lines above it, the line
+        // itself and the indentation that it should have.
+        _check(typed: string, cases: (above: string, line: string, expected: int)[]) is
+            let use analyser = ANALYSER_PROCESS()
+            let wrong = LIST[string]()
+
+            for (above, line, expected) in cases do
+                let row = (above |> count(c => c == '\n')) + 1
+                let column = line.index_of('|') + 1
+                let text = line.replace("|", "")
+
+                analyser.send_edit("main.ghul", "{above}{text}\n")
+                analyser.send_format_on_type("main.ghul", row, column, typed)
+
+                // The answer comes before the edit's diagnostics.
+                let response = analyser.read_response()
+                assert isa Response.FORMAT_ON_TYPE(response) else "expected FORMAT_ON_TYPE, got {response.get_type().name}"
+
+                let found =
+                    if response.edits.count > 0 then
+                        response.edits[0].new_text.length
+                    else
+                        text.length - text.trim_start().length
+                    fi
+
+                if found != expected then
+                    wrong.add("{found}, not {expected}, for '{line}' after:\n{above}")
+                fi
+
+                do
+                    let next = analyser.read_response()
+
+                    if isa Response.DIAGNOSTICS(next) then
+                        break
+                    fi
+                od
+            od
+
+            are_equal("", wrong |> join("\n"))
+        si
+
+        @test()
+        newline__in_something_unfinished__is_one_step_in() is
+            _check(
+                "\n",
+                [
+                    ("namespace N is\n", "|", 4),
+                    ("class C is\n", "|", 4),
+                    ("partial C is\n", "|", 4),
+                    ("union U is\n", "|", 4),
+                    ("f() is\n", "|", 4),
+                    ("f() =>\n", "|", 4),
+                    ("class C is\n    f(\n", "|", 8),
+                    ("f(\n    a: int, b: int,\n    c: int\n) -> int is\n", "|", 4),
+                    ("f(\n    a: int,\n", "|", 4),
+                    ("f() is\n    if a then\n", "|", 8),
+                    ("f() is\n    if a then\n        b()\n    else\n", "|", 8),
+                    ("f() is\n    for x in xs do\n", "|", 8),
+                    ("f() is\n    try\n", "|", 8),
+                    ("f() is\n    try\n        b()\n    catch e: Ghul.Exception\n", "|", 8),
+                    ("f() is\n    case x\n", "|", 4),
+                    ("f() is\n    case x\n    when 1 then\n", "|", 8),
+                    ("f() is\n    let g = () is\n", "|", 8),
+                    ("f() is\n    let y =\n", "|", 8),
+                    ("f() is\n    y =\n", "|", 8),
+                    ("f() is\n    g(\n", "|", 8),
+                    ("f() is\n    g(a,\n", "|", 8),
+                    ("f() is\n    let xs = [\n", "|", 8)
+                ]
+            )
+        si
+
+        @test()
+        newline__after_something_finished__is_level_with_it() is
+            _check(
+                "\n",
+                [
+                    ("f() is\n    g()\n", "|", 4),
+                    ("f() is\n    let y = 1\n", "|", 4),
+                    ("f() is\n    if a then\n        b()\n    fi\n", "|", 4),
+                    ("f() is\n    // why\n", "|", 4),
+                    ("f() is\n    g()\n\n", "|", 4),
+                    ("class C is\n    f() => 1\n", "|", 4),
+                    ("f() => 1\n", "|", 0),
+                    ("f() is\nsi\n", "|", 0)
+                ]
+            )
+        si
+
+        @test()
+        newline__before_a_closing_word__is_level_with_the_start() is
+            _check(
+                "\n",
+                [
+                    ("f() is\n    if a then\n", "|fi", 4),
+                    ("f() is\n    g(\n", "|)", 4),
+                    ("f() is\n    let xs = [\n", "|]", 4),
+                    ("f() is\n", "|si", 0)
+                ]
+            )
+        si
+
+        @test()
+        last_letter_of_a_word__lines_it_up() is
+            _check("i", [("f() is\n    if a then\n        b()\n", "        fi|", 4), ("f() is\n    b()\n", "    si|", 0)])
+
+            _check(
+                "e",
+                [
+                    ("f() is\n    if a then\n        b()\n", "        else|", 4),
+                    ("f() is\n    case a\n    when 1 then\n        if b then\n            c()\n        fi\n", "        else|", 4)
+                ]
+            )
+
+            _check("n", [("f() is\n    case a\n    when 1 then\n        b()\n", "        when|", 4)])
+            _check("d", [("f() is\n    for x in xs do\n        b()\n", "        od|", 4)])
+        si
+
+        // The next letter of a name that starts with such a word.
+        @test()
+        letter_after_a_word__puts_a_name_back() is
+            _check("r", [("f() is\n    if a then\n", "    fir|", 8)])
+            _check("s", [("f() is\n    if a then\n", "        firs|", 8), ("f() is\n", "  firs|", 2)])
+        si
+
+        @test()
+        word_that_closes_nothing__stays_where_it_is() is
+            _check("i", [("f() is\n    b()\n", "        fi|", 8), ("f() is\n    if a then\n", "        b fi|", 8)])
+        si
+
+        @test()
+        file_that_was_never_sent__gives_nothing() is
+            let use analyser = ANALYSER_PROCESS()
+
+            analyser.send_format_on_type("main.ghul", 1, 1, "\n")
+
+            let response = analyser.read_response()
+            assert isa Response.FORMAT_ON_TYPE(response) else "expected FORMAT_ON_TYPE, got {response.get_type().name}"
+
+            are_equal(0, response.edits.count)
+        si
+    si
+si

@@ -29,6 +29,10 @@ namespace Analysis is
         // compile. See serve_pending_queries for what qualifies.
         _interleavable: Collections.SET[Ghul.Type]
 
+        // The request variants that are answered from a file's text alone,
+        // at any point of a build.
+        _text_only: Collections.SET[Ghul.Type]
+
         _last_report_time: Time.DateTime
 
         _listening: bool
@@ -52,6 +56,7 @@ namespace Analysis is
             _last_progress_time = Time.DateTime.now
             _command_map = Collections.MAP[Ghul.Type,CommandHandler]()
             _interleavable = Collections.SET[Ghul.Type]()
+            _text_only = Collections.SET[Ghul.Type]()
 
             _reader.start()
         si
@@ -89,6 +94,14 @@ namespace Analysis is
             if can_interleave then
                 _interleavable.add(request_variant)
             fi
+        si
+
+        // Register a handler that reads only the text of files, not what a
+        // build makes of them.
+        add_text_handler(request_variant: Ghul.Type, command_handler: CommandHandler) is
+            add_handler(request_variant, command_handler, true)
+
+            _text_only.add(request_variant)
         si
 
         // Wait for the next frame the reader thread queued, exiting
@@ -194,6 +207,11 @@ namespace Analysis is
                 // it asks, neither frame is written: a client that does not
                 // know them would read them as a protocol error.
                 listen_capabilities.add("progress-frames")
+
+                // How to indent a line after typing in it, answered before an
+                // edit in front of the request is checked. An analyser
+                // without the capability fails the request as unknown.
+                listen_capabilities.add("format-on-type")
 
                 // A client adding references to a running analyser: an
                 // analyser without it fails the request as unknown. Only a
@@ -329,6 +347,28 @@ namespace Analysis is
                     isa Protocol.Request.EDIT(r) \/
                     isa Protocol.Request.EDIT_DELTA(r)
             )
+
+        // Answer the requests at the head of the queue that only need the
+        // text of files. Called once an edit's text is read, and between the
+        // files of each build pass. A request that was sent after a later
+        // edit is behind that edit in the queue, so it isn't taken here.
+        serve_text_queries() is
+            if _serving_pending then
+                return
+            fi
+
+            _serving_pending = true
+
+            try
+                while let request = _reader.take_if(r => _text_only.contains(r.get_type())) do
+                    _timers.bump("text-query")
+
+                    despatch(request)
+                od
+            finally
+                _serving_pending = false
+            yrt
+        si
 
         // Answer the queries already waiting on the pipe, from the state
         // the analyser holds right now, and return to what was being done.
