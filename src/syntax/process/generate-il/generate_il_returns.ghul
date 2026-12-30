@@ -96,6 +96,24 @@ namespace Syntax.Process is
 
                 assert frame? else "async state machine has no frame at return emission"
 
+                // From where a `finally` can replace this return, or from
+                // inside a `finally`, it goes out one try at a time, and
+                // reaches the success label after the outermost.
+                if _loops.try_holding_jump(0)? then
+                    let result_type = frame.result_type
+
+                    _emit_return(
+                        if returned? /\ result_type? then
+                            _boxer.box_if_needed(returned, result_type)
+                        elif result_type? then
+                            IR.Values.DEFAULT(result_type)
+                        else
+                            null
+                        fi)
+
+                    return
+                fi
+
                 if returned? then
                     let result_field = frame.result_field
                     let class_result_type = frame.class_result_type
@@ -184,11 +202,8 @@ namespace Syntax.Process is
 
                 current_try.return_needed!.store_in(current_block, Literal.NUMBER(1, _innate_symbol_lookup.get_bool_type()))
 
-                if current_try.is_in_finally then
-                    add(Values.BREAK(current_try.finally_region!).mark_source_exit(null))
-                else
-                    add(Values.BREAK(current_try.structured_try!).mark_source_exit(null))
-                fi
+                _forget_pending_jump(current_try)
+                _leave_held(current_try)
             elif value? then
                 _add_function_return(value)
             else
@@ -313,7 +328,7 @@ namespace Syntax.Process is
                     _build_frame_field_store(
                         _current_state_machine_frame()!, spill_field, stored))
 
-                add(Values.BREAK(frame.region!).mark_source_exit(null))
+                _add_jump(Values.BREAK(frame.region!).mark_source_exit(null), frame.enclosing_try_count)
             elif !crosses_try then
                 // Capture mode no-cross-try: push the value and
                 // `br` end_label — the join shape if / case use.
@@ -326,7 +341,7 @@ namespace Syntax.Process is
                 // to carry, `leave end_label` directly. (end_label
                 // sits outside any inner try because the frame
                 // cached enclosing_try_count.)
-                add(Values.BREAK(frame.region!).mark_source_exit(null))
+                _add_jump(Values.BREAK(frame.region!).mark_source_exit(null), frame.enclosing_try_count)
             else
                 // Capture mode cross-try, value val-block: stash
                 // value into the pre-allocated cross_try_temp,
@@ -338,7 +353,7 @@ namespace Syntax.Process is
 
                 frame.cross_try_used = true
                 frame.cross_try_temp!.store_in(current_block, value)
-                add(Values.BREAK(frame.cross_try_join_region!).mark_source_exit(null))
+                _add_jump(Values.BREAK(frame.cross_try_join_region!).mark_source_exit(null), frame.enclosing_try_count)
             fi
         si
 

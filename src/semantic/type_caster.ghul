@@ -113,6 +113,17 @@ namespace Semantic is
         ) -> IR.Values.Value is
             let need_conditional_unbox = false
 
+            // An object never holds a `MAYBE[T]` for a type parameter's `T?`:
+            // what it can hold is the `T`.
+            if
+                target_type.is_maybe /\
+                !value.type!.is_optional /\
+                (!value.type!.is_value_type \/ value.type!.is_type_variable) /\
+                let inner = target_type.optional_inner_type in inner? /\ inner.is_type_variable
+            then
+                return _cast_to_maybe(value, target_type, target_type.optional_inner_type!)
+            fi
+
             if value.type!.is_type_variable /\ target_type.is_type_variable then
                 if !quiet then
                     _logger.error(location, "cannot-convert-type", "cannot convert '{value.type}' to '{target_type}'{UNION_VARIANCE_EXPLANATION.why_not(value.type, target_type)}")
@@ -348,6 +359,39 @@ namespace Semantic is
             block.add(result.load())
 
             _block_context.leave_block()
+
+            return block
+        si
+
+        // `value` as a present `maybe_type` if it holds an `inner`, and an absent one if not.
+        _cast_to_maybe(value: IR.Values.Value, maybe_type: Types.Type, inner: Types.Type) -> IR.Values.Value is
+            let block = _block_context.enter_block(maybe_type)
+            let void_type = _innate_symbol_lookup.get_void_type()
+
+            let temp = TYPE_WRAPPER(_innate_symbol_lookup.get_object_type(), CAST(inner, value, false)).get_temp_copier(block, "cast")
+
+            let done = IR.Values.REGION(IR.LABEL(), void_type)
+            let present = IR.Values.REGION(IR.LABEL(), void_type)
+
+            block.add(done)
+            block.open_body(done.body)
+            block.add(present)
+            done.body.open_body(present.body)
+
+            block.add(IR.Values.BREAK(present, BRANCH.Z, temp()))
+            block.add(IR.Values.CONSTRUCT_MAYBE(maybe_type, UNBOX(TYPE_WRAPPER(inner, temp()))))
+            block.add(IR.Values.BREAK(done))
+
+            done.body.close_body(present.body)
+            present.close()
+
+            block.add(IR.Values.DEFAULT(maybe_type))
+
+            block.close_body(done.body)
+            done.close()
+
+            _block_context.leave_block()
+            IR.Values.CONSTRUCT_MAYBE.note_constructor(maybe_type)
 
             return block
         si

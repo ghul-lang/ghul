@@ -21,7 +21,10 @@ namespace Syntax.Process is
             return true
         si
 
-        get_exception_handler_temps() -> (outer_try: LOOP_LABELS?, return_needed: TEMP, return_value: TEMP?) is
+        // `finally_can_leave` is whether the try's `finally` can be left by a
+        // jump. Such a try, and one inside a `finally`, has temporaries of
+        // its own: a return pending outside it is not its own to carry on.
+        get_exception_handler_temps(finally_can_leave: bool) -> (outer_try: LOOP_LABELS?, return_needed: TEMP, return_value: TEMP?) is
             // A return inside a generator's try answers MoveNext, whose
             // result is a bool, rather than the generator function's own
             // return type. One inside an asynchronous function's try
@@ -41,7 +44,7 @@ namespace Syntax.Process is
 
             let outer_try = _loops.get_current_try()
 
-            if outer_try? then
+            if outer_try? /\ !finally_can_leave /\ !outer_try.is_in_finally then
                 // get_current_try returns only try-form labels, whose init sets return_needed
                 return_needed = outer_try.return_needed!
                 return_value = outer_try.return_value
@@ -51,15 +54,73 @@ namespace Syntax.Process is
                 if return_type? /\ !return_type.matches(_innate_symbol_lookup.get_void_type()) then
                     return_value = TEMP(current_block, "return", return_type)
                 fi
+
+                // What an earlier pass through the same try left there is
+                // not this one's: an exception can have ended that pass.
+                if outer_try? \/ finally_can_leave then
+                    return_needed.store_in(current_block, Literal.NUMBER(0, _innate_symbol_lookup.get_bool_type()))
+                fi
             fi
 
             return (outer_try, return_needed, return_value)
+        si
+
+        // Leave for `exit`, whose target has `enclosing_try_count` trys
+        // around it. Where a try on the way holds jumps, `exit` is added
+        // after its `finally` instead, and replaces any jump or return
+        // already pending there.
+        _add_jump(exit: Value, enclosing_try_count: int) is
+            let holder = _loops.try_holding_jump(enclosing_try_count)
+
+            if !holder? then
+                add(exit)
+                return
+            fi
+
+            holder.jumps.add(PENDING_JUMP(exit, enclosing_try_count))
+
+            holder.jump_needed!.store_in(current_block, Literal.NUMBER(holder.jumps.count, _innate_symbol_lookup.get_int_type()))
+            holder.return_needed!.store_in(current_block, Literal.NUMBER(0, _innate_symbol_lookup.get_bool_type()))
+
+            _leave_held(holder)
+        si
+
+        // Leave the part of `holder` being generated, for the end of its
+        // `finally`.
+        _leave_held(holder: LOOP_LABELS) is
+            let target: Values.Breakable = if holder.is_in_finally then holder.finally_region! else holder.structured_try! fi
+
+            add(Values.BREAK(target).mark_source_exit(null))
+        si
+
+        // A return replaces a jump pending in the same try.
+        _forget_pending_jump(label: LOOP_LABELS) is
+            if let jump_needed = label.jump_needed then
+                jump_needed.store_in(current_block, Literal.NUMBER(0, _innate_symbol_lookup.get_int_type()))
+            fi
+        si
+
+        // After the structured try for `label` has closed: carry on the
+        // jump pending there, if any.
+        _gen_pending_jumps(label: LOOP_LABELS) is
+            for i in 0..label.jumps.count do
+                let jump = label.jumps[i]
+                let skip = _open_region(LABEL())
+
+                add(Values.BREAK(skip, BRANCH.NE, label.jump_needed!.load(), Literal.NUMBER(i + 1, _innate_symbol_lookup.get_int_type())))
+
+                _add_jump(jump.exit, jump.enclosing_try_count)
+
+                _close_structured(skip)
+            od
         si
 
         // After the structured try for `label` has closed: when a
         // return inside it is pending, carry it on out through any
         // enclosing try, or return.
         gen_exception_handler_exit(outer_try: LOOP_LABELS?, label: LOOP_LABELS, return_value: TEMP?) is
+            _gen_pending_jumps(label)
+
             let no_return = _open_region(label.end)
 
             add(Values.BREAK(no_return, BRANCH.Z, label.return_needed!.load()))
@@ -70,8 +131,13 @@ namespace Syntax.Process is
                     outer_try.return_value.store_in(current_block, return_value.load())
                 fi
 
-                if outer_try.is_in_finally then
+                if outer_try.return_needed != label.return_needed then
                     outer_try.return_needed!.store_in(current_block, Literal.NUMBER(1, _innate_symbol_lookup.get_bool_type()))
+                fi
+
+                _forget_pending_jump(outer_try)
+
+                if outer_try.is_in_finally then
                     add(Values.BREAK(outer_try.finally_region!))
                 else
                     add(Values.BREAK(outer_try.structured_try!))
@@ -120,9 +186,15 @@ namespace Syntax.Process is
                 return
             fi
 
-            let (outer_try, return_needed, return_value) = get_exception_handler_temps()
+            let finally_can_leave = FINALLY_EXIT_SCANNER().can_leave(`try.`finally)
+
+            let (outer_try, return_needed, return_value) = get_exception_handler_temps(finally_can_leave)
 
             let label = _loops.enter_try(return_needed, return_value)
+
+            if finally_can_leave then
+                label.jump_needed = TEMP(current_block, "need_jump", Literal.NUMBER(0, _innate_symbol_lookup.get_int_type()))
+            fi
 
             let need_double_try = `try.catches.count > 0 /\ `try.`finally?
 
