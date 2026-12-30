@@ -31,7 +31,7 @@ GHUL.md covers the language that ordinary programs use. Seven further files cove
 | --- | --- | --- |
 | [docs/narrowing.md](docs/narrowing.md) | narrowing in depth: heap facts and crossings, `pure` and `stable`, getters, closure-assigned locals, nested optionals and `Result` coalescing | you need to know why a value is or is not narrowed, or you are changing the compiler's flow analysis |
 | [docs/generics.md](docs/generics.md) | argument packs, variance, generic-math operator imports, open generics in `typeof`, `size_of` | you are writing generic library code |
-| [docs/async.md](docs/async.md) | the awaiter pattern, task-like return types and their builders, asynchronous function literals | you are writing a coroutine library or a custom task type |
+| [docs/async.md](docs/async.md) | the awaiter pattern, task-like return types and their builders, asynchronous function literals, time limits and cancellation | you are writing a coroutine library or a custom task type, or you want to cancel asynchronous code |
 | [docs/sessions.md](docs/sessions.md) | `--submission`, `--cells`, `--session` and `--cell-link`, and the checks each one adds | you are working on the REPL, a notebook kernel or the playground |
 | [docs/dotnet.md](docs/dotnet.md) | the core type names, attributes and pragmas (`@intrinsic`, `@trusted_store_free()`, `@widening()`, `@widen_operands()`, `@widened_form()`, `@finalizer()`, `@reassociate()`), `DllImport`, `StructLayout`, `IL.name`, operators declared by .NET types | you are calling .NET libraries beyond the common cases |
 | [docs/targets.md](docs/targets.md) | what each target supports, conditional compilation, what differs on wasm, `@extern` on each target, `@no_allocate()`, `@export` and objects for C, the options for a native build | you are building for WebAssembly or native executables |
@@ -2147,7 +2147,7 @@ A program that changes a value while another thread reads or changes it, without
 
 ### network connections
 
-`Net` opens TCP connections on the `dotnet` and `native` targets, and on `wasm` under Node. In a browser every operation fails with `IO.Error.UNSUPPORTED`, because a program there can't open a connection. Each operation gives a `Concurrency.Future` of a `Result`, so a failure a program is expected to handle, such as a refused connection, is an `IO.Error` variant, the type every `IO`, `Net` and `Process` operation fails with: `NOT_FOUND`, `REFUSED`, `UNREACHABLE`, `TIMED_OUT`, `ADDRESS_IN_USE`, `PERMISSION_DENIED`, `BROKEN`, `CLOSED`, `LINE_TOO_LONG`, `UNSUPPORTED` or `OTHER`. An operation on a listener or connection that the program has closed fails with `CLOSED`, and so does one that was waiting when it closed, so a server can stop accepting cleanly. If the program has a bug, such as starting a second receive while one is waiting, the operation throws instead.
+`Net` opens TCP connections on the `dotnet` and `native` targets, and on `wasm` under Node. In a browser every operation fails with `IO.Error.UNSUPPORTED`, because a program there can't open a connection. Each operation gives a `Concurrency.Future` of a `Result`, so a failure that a program is expected to handle, such as a refused connection, is an `IO.Error`. Every `IO`, `Net` and `Process` operation fails with this type. Its variants are `NOT_FOUND`, `REFUSED`, `UNREACHABLE`, `TIMED_OUT`, `ADDRESS_IN_USE`, `PERMISSION_DENIED`, `BROKEN`, `CLOSED`, `LINE_TOO_LONG`, `TIME_LIMIT`, `UNSUPPORTED` and `OTHER`. An operation on a listener or connection that the program has closed fails with `CLOSED`, and so does one that was waiting when it closed, so a server can stop accepting cleanly. If the program has a bug, such as starting a second receive while one is waiting, the operation throws instead.
 
 - `Net.resolve(host)` gives the addresses a name looks up to. An `Address` is version 4 or version 6 (`is_v6`); `Address.parse(text)` reads one written out, and `Address.LOOPBACK`, `LOOPBACK_V6`, `ANY` and `ANY_V6` are the usual ones. An `Endpoint(address, port)` is one end of a connection.
 - `Tcp.connect(host, port)` tries each address `host` looks up to in turn; `Tcp.connect(endpoint)` connects to one endpoint.
@@ -2181,6 +2181,8 @@ Concurrency.detach(echo(connection))
 await client.send_line("hello")!
 write_line("{await client.receive_line()!}")   // hello
 ```
+
+To give asynchronous code a time limit, use `Concurrency.timeout(milliseconds, body)`. To cancel it yourself, run it in a `Concurrency.Scope`. See [time limits and cancellation](docs/async.md#time-limits-and-cancellation).
 
 ### signals and processor time
 
