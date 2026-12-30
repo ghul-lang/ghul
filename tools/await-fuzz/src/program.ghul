@@ -1,0 +1,264 @@
+namespace AwaitFuzz is
+    use default
+    use Concurrency.Future
+    use IO.File
+
+    /// A function under test, in both forms.
+    class Test(id: int public, node: Node public);
+
+    /// What went wrong with a test.
+    ///
+    /// - kind: what sort of failure it is
+    /// - detail: the diagnostic, or the two traces
+    class Finding(id: int public, kind: string public, detail: string public) is
+        /// The same for two findings that have the same cause, as far as the
+        /// text of a diagnostic can tell.
+        key: string => "{kind}: {detail_key}"
+
+        detail_key: string =>
+            if kind.contains("differ") then ""
+            else first_line |> filter(c => c < '0' \/ c > '9') |> string() fi
+
+        first_line: string => detail.split(['\n'])[0]
+    si
+
+    class Settings(
+        work: string public,
+        support: string public,
+        targets: Collections.List[string] public,
+        native_compiler: string public,
+        dotnet_compiler: string public,
+        optimise: string public
+    );
+
+    shell(command: string) -> Future[Process.Output] is
+        return await Process.run("bash", ["-c", command])!
+    si
+
+    /// Writes, builds and runs one program that holds many tests.
+    class Program(settings: Settings, name: string) is
+        _settings: Settings
+        _directory: string
+
+        // The target and the number of tests of the build that the directory holds.
+        _built: string
+
+        /// The tests that the compiler rejects in both forms, with what it says.
+        invalid: Collections.LIST[Finding]
+        findings: Collections.LIST[Finding]
+
+        init(..) is
+            _settings = settings
+            _directory = IO.Path.combine(settings.work, name)
+            _built = ""
+            invalid = LIST[Finding]()
+            findings = LIST[Finding]()
+        si
+
+        /// Builds and runs the tests on every target.
+        run(tests: Collections.List[Test]) -> Future is
+            let left mut = tests
+            let outputs = MAP[string, MAP[int, string]]()
+
+            for target in _settings.targets do
+                left = await _build(left, target)
+            od
+
+            // Outside the first loop, so that every target runs the same tests.
+            for target in _settings.targets do
+                outputs[target] = await _run_all(left, target)
+            od
+
+            let first = outputs[_settings.targets[0]]
+
+            for target in _settings.targets |> skip(1) do
+                for test in left do
+                    let a = first[?test.id]
+                    let b = outputs[target][?test.id]
+
+                    if a? /\ b? then
+                        if !(a =~ b) /\ !a.contains("@differs") /\ !b.contains("@differs") then
+                            findings.add(Finding(test.id, "{_settings.targets[0]} and {target} differ", _first_difference(a, b)))
+                        fi
+                    fi
+                od
+            od
+        si
+
+        _write(tests: Collections.List[Test]) is
+            if IO.Directory.exists(_directory) then IO.Directory.delete(_directory, true) fi
+            IO.Directory.create_directory(_directory)
+
+            let header = "use default\nuse Concurrency.Future\nuse Ghul.Result\n\n"
+            let main = Text.StringBuilder("use default\n\nregister() -> void is\n")
+
+            for test in tests do
+                IO.File.write_all_text(IO.Path.combine(_directory, "t{test.id}_a.ghul"), "{header}{render(test.node, true)}")
+                IO.File.write_all_text(IO.Path.combine(_directory, "t{test.id}_s.ghul"), "{header}{render(test.node, false)}")
+                main.append("    CHECK.add({test.id}, start_{test.id}_a, start_{test.id}_s)\n")
+            od
+
+            main.append("si\n")
+            IO.File.write_all_text(IO.Path.combine(_directory, "main.ghul"), main.to_string())
+            IO.File.write_all_text(IO.Path.combine(_directory, "support.ghul"), IO.File.read_all_text(_settings.support))
+            IO.File.write_all_text(IO.Path.combine(_directory, "ghul-project.json"), "{{ \"name\": \"tests\", \"kind\": \"program\", \"targets\": [\"native\", \"wasm\", \"dotnet\"], \"sources\": [\"*.ghul\"], \"dependencies\": {{ \"ghul-runtime\": {{ \"version\": \">=65.0.0\" }} }} }}\n")
+        si
+
+        // Builds the tests, leaving out those that the compiler rejects.
+        // Answers the ones that are left.
+        _build(tests: Collections.List[Test], target: string) -> Future[Collections.List[Test]] is
+            let build = "{target} {tests.count}"
+
+            if tests.count == 0 \/ build =~ _built then return tests fi
+
+            _built = ""
+            _write(tests)
+
+            let compiler = if target =~ "dotnet" then _settings.dotnet_compiler else _settings.native_compiler fi
+            let named = if compiler =~ "" then "" else "GHUL_COMPILER='{compiler}' " fi
+            let optimise = if target =~ "native" /\ !(_settings.optimise =~ "") then " --optimise {_settings.optimise}" else "" fi
+            let built = await shell("cd '{_directory}' && {named}timeout 600 ghul build --target {target}{optimise} 2>&1")
+
+            if built.exit_code == 0 then
+                _built = build
+                return tests
+            fi
+
+            let errors = MAP[string, string]()
+
+            for line in built.output.split(['\n']) do
+                let at = line.index_of(": error: ")
+                let file = line.index_of("/t")
+
+                if at > 0 /\ line.starts_with(_directory) then
+                    let name = line.substring(_directory.length + 1).split(['.'])[0]
+
+                    if !errors.contains_key(name) then errors[name] = line.substring(at + 9) fi
+                fi
+            od
+
+            let left = LIST[Test]()
+
+            for test in tests do
+                let waits = errors[?"t{test.id}_a"]
+                let plain = errors[?"t{test.id}_s"]
+
+                if plain? then
+                    invalid.add(Finding(test.id, "invalid on {target}", plain))
+                elif waits? then
+                    findings.add(Finding(test.id, "rejected on {target}", waits))
+                else
+                    left.add(test)
+                fi
+            od
+
+            if left.count < tests.count then return await _build(left, target) fi
+
+            // An error without a place in a test: halve the program until one test is left.
+            if tests.count == 1 then
+                let reason = built.output.split(['\n']) |> filter(l => l.contains("internal") \/ l.contains("exception") \/ l.contains("rror")) |> first()
+
+                findings.add(Finding(tests[0].id, "build failed on {target}", (reason ?? built.output).replace(_directory, "")))
+                return LIST[Test]()
+            fi
+
+            let half = tests.count / 2
+            let good = LIST[Test]()
+            good.add_range(await _build(tests |> take(half) |> LIST(), target))
+            good.add_range(await _build(tests |> skip(half) |> LIST(), target))
+
+            // The build that is left in the directory has to have all of them.
+            if good.count > 0 then
+                return await _build(good, target)
+            fi
+
+            return good
+        si
+
+        // Runs every test, going on after one that crashes or hangs. Answers
+        // what each one wrote.
+        _run_all(tests: Collections.List[Test], target: string) -> Future[MAP[int, string]] is
+            let result = MAP[int, string]()
+
+            if tests.count == 0 then return result fi
+
+            // A later target can have left out tests that this build still has.
+            let kept = await _build(tests, target)
+            let program = if target =~ "native" then "./out/native/tests" elif target =~ "wasm" then "node out/wasm/tests.mjs" else "dotnet out/dotnet/tests.exe" fi
+            let from mut = 0
+
+            while from < kept.count do
+                let ran = await shell("cd '{_directory}' && timeout 60 {program} {from} 2>&1")
+                let ended mut = false
+                let last mut = from - 1
+
+                for part in ran.output.split("@case ") |> skip(1) do
+                    let line = part.index_of('\n')
+                    if line < 0 then continue fi
+                    let words = part.substring(0, line).split([' '])
+                    last = int.parse(words[0])
+                    let id = int.parse(words[1])
+                    let end_mark = part.index_of("@end")
+                    ended = end_mark >= 0
+                    result[id] = if ended then part.substring(0, end_mark) else part fi
+                od
+
+                if !ended then
+                    if last < from then
+                        findings.add(Finding(kept[from].id, "didn't start on {target}", ran.output))
+                        last = from
+                    else
+                        let id = kept[last].id
+                        findings.add(Finding(id, if ran.exit_code == 124 then "hangs on {target}" else "crashes on {target}" fi, "exit status {ran.exit_code}\n{_tail(result[id], 30)}"))
+                        result.remove(id)
+                    fi
+
+                    from = last + 1
+                else
+                    from = kept.count
+                fi
+            od
+
+            for test in kept do
+                if let text = result[?test.id] /\ text.contains("@differs") then
+                    findings.add(Finding(test.id, "await and plain differ on {target}", _difference(text)))
+                fi
+            od
+
+            return result
+        si
+
+        _tail(text: string, count: int) -> string is
+            let lines = text.trim().split(['\n'])
+            return lines |> skip(if lines.count > count then lines.count - count else 0 fi) |> join("\n")
+        si
+
+        // The first run whose traces differ, both of them from shortly before
+        // the first line that does.
+        _difference(text: string) -> string is
+            for run in text.split("@run ") |> skip(1) do
+                let at = run.index_of("@differs")
+
+                if at >= 0 then
+                    let name_end = run.index_of('\n')
+
+                    return "run {run.substring(0, name_end)}\n{_first_difference(run.substring(name_end + 1, at - name_end - 1), run.substring(at + 9))}"
+                fi
+            od
+
+            return ""
+        si
+
+        _first_difference(a: string, b: string) -> string is
+            let left = a.trim().split(['\n'])
+            let right = b.trim().split(['\n'])
+            let at mut = 0
+
+            while at < left.count /\ at < right.count /\ left[at] =~ right[at] do at = at + 1 od
+
+            let from = if at > 3 then at - 3 else 0 fi
+
+            return "first:\n{left |> skip(from) |> take(8) |> join("\n")}\nsecond:\n{right |> skip(from) |> take(8) |> join("\n")}"
+        si
+    si
+si

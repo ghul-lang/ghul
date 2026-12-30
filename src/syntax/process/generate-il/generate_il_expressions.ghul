@@ -268,7 +268,16 @@ namespace Syntax.Process is
             fi
 
             let operand_value = spill.operand.value
-            if !operand_value? then return; fi
+            if !operand_value? \/ operand_value == spill_wrapper then return; fi
+
+            let held =
+                if let hole = spill.hole /\ spill.holds_text then
+                    _rendered_hole(
+                        spill.location,
+                        Expressions.INTERPOLATION_FRAGMENT(true, spill.operand, hole.alignment, hole.format))
+                else
+                    operand_value
+                fi
 
             let casm = _current_async_state_machine
 
@@ -276,7 +285,7 @@ namespace Syntax.Process is
             // has to be off the stack while a protected region opens,
             // and a local holds it.
             if !casm? \/ current_function != casm.function \/ !spill.spill_field? then
-                spill_wrapper.value = IR.TEMP(current_block, "spill", operand_value).load()
+                spill_wrapper.value = IR.TEMP(current_block, "spill", held).load()
                 return
             fi
 
@@ -288,7 +297,7 @@ namespace Syntax.Process is
 
             assert spill_field? else "spill has no frame field at IL generation"
 
-            add(_build_frame_field_store(frame, spill_field, operand_value))
+            add(_build_frame_field_store(frame, spill_field, held))
 
             spill_wrapper.value =
                 IR.Values.Load.INSTANCE_FIELD(
@@ -439,7 +448,7 @@ namespace Syntax.Process is
                     )
                 )
 
-            for eaf in interpolation.values do
+            for eaf in _written_fragments(interpolation) do
                 _append_fragment(interpolation.location, interpolator, eaf)
             od
 
@@ -487,7 +496,7 @@ namespace Syntax.Process is
             let location = interpolation.location
             let pieces = Collections.LIST[DraftPiece]()
 
-            for eaf in interpolation.values do
+            for eaf in _written_fragments(interpolation) do
                 if !eaf.is_expression \/ _is_plain_string_literal_hole(eaf) then
                     let literal = cast Expressions.Literals.STRING?(eaf.expression)!
 
@@ -695,6 +704,14 @@ namespace Syntax.Process is
         // A hole read into a string of its own, as the builder would append
         // it, for a draft to copy.
         _render_hole(location: Source.LOCATION, eaf: Expressions.INTERPOLATION_FRAGMENT) -> TEMP is
+            let optional_string = _innate_symbol_lookup.get_string_type().as_optional()
+
+            return TEMP(current_block, "hole", _type_caster.cast_value(location, _rendered_hole(location, eaf), optional_string, true, false))
+        si
+
+        _rendered_hole(location: Source.LOCATION, eaf: Expressions.INTERPOLATION_FRAGMENT) -> Value is
+            ensure_runtime_symbols_are_materialized()
+
             let int_type = _innate_symbol_lookup.get_int_type()
             let string_type = _innate_symbol_lookup.get_string_type()
 
@@ -712,9 +729,7 @@ namespace Syntax.Process is
 
             _append_fragment(location, rendered, eaf)
 
-            let text = Values.RUNTIME(IR.RuntimeOperation.BUILD_STRING, rendered.load(), string_type)
-
-            return TEMP(current_block, "hole", _type_caster.cast_value(location, text, string_type.as_optional(), true, false))
+            return Values.RUNTIME(IR.RuntimeOperation.BUILD_STRING, rendered.load(), string_type)
         si
 
         // The literal `true` or `false` as the bool `value` reads, which
@@ -831,7 +846,7 @@ namespace Syntax.Process is
             let holes mut = 0
             let any_text mut = false
 
-            for eaf in interpolation.values do
+            for eaf in _written_fragments(interpolation) do
                 if !eaf.is_expression \/ _is_plain_string_literal_hole(eaf) then
                     let literal = cast Expressions.Literals.STRING?(eaf.expression)!
 
@@ -863,13 +878,29 @@ namespace Syntax.Process is
         _is_plain_string_literal_hole(eaf: Expressions.INTERPOLATION_FRAGMENT) -> bool =>
             eaf.is_expression /\ !eaf.format? /\ !eaf.alignment? /\ isa Expressions.Literals.STRING(eaf.expression)
 
+        // The pieces of an interpolation to write. A hole whose text was held
+        // across a wait is that text, which has its alignment and format.
+        _written_fragments(interpolation: Expressions.STRING_INTERPOLATION) -> Expressions.INTERPOLATION_FRAGMENT[] is
+            let result = Collections.LIST[Expressions.INTERPOLATION_FRAGMENT](interpolation.values.count)
+
+            for eaf in interpolation.values do
+                if let spill: Expressions.SPILL = eaf.expression /\ spill.holds_text then
+                    result.add(Expressions.INTERPOLATION_FRAGMENT(true, spill, null, null))
+                else
+                    result.add(eaf)
+                fi
+            od
+
+            return result
+        si
+
         // The number of code units an interpolation is predicted to take:
         // its literal text, and for each value the most its type usually
         // writes, at least the width an alignment pads it to.
         _estimated_capacity(interpolation: Expressions.STRING_INTERPOLATION) -> int is
             let total mut = interpolation.literal_length
 
-            for eaf in interpolation.values do
+            for eaf in _written_fragments(interpolation) do
                 if !eaf.is_expression then
                     continue
                 fi
