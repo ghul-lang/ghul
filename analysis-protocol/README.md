@@ -11,9 +11,10 @@ Published as the `ghul.analysis.protocol` NuGet package. The package version
 matches the `ghul.compiler` release built from the same commit, so it
 identifies the protocol revision the library speaks.
 
-`ghul-project.json` makes the requests and responses a source library for native
-programs, `ghul-analysis-protocol`, without `ANALYSER_PROCESS`: such a program
-starts the compiler and moves the lines itself.
+Native programs can use the requests and responses as a source library,
+`ghul-analysis-protocol`, from `ghul-project.json`. It doesn't include
+`ANALYSER_PROCESS`, so your program has to start the compiler, and send and
+read the messages itself.
 
 Consumers in this repository: the compiler itself (server-side types),
 `analysis-tests/`, and the analysis profiler harness.
