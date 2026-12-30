@@ -1,0 +1,192 @@
+namespace Analysis.UnitTests is
+    use Analysis.TEXT_STRUCTURE
+
+    use Ghul.Pipes
+
+    use Assertions
+
+    // In each source, `|` is the place asked about, and isn't in the text.
+    class TEXT_STRUCTURE_TESTS is
+        init() is si
+
+        _place(source: string) -> (text: string, line: int, column: int) static is
+            let at = source.index_of('|')
+            let before = source.substring(0, at)
+
+            return (
+                text = "{before}{source.substring(at + 1)}",
+                line = 1 + (before |> count(c => c == '\n')),
+                column = at - before.last_index_of('\n')
+            )
+        si
+
+        // The text of each word of the block, with its line.
+        _words(source: string) -> string static is
+            let (text, line, column) = _place(source)
+            let lines = text.split('\n')
+
+            return TEXT_STRUCTURE(text).words_at(line, column) |>
+                map(w => "{w.start_line}:{lines[w.start_line - 1].substring(w.start_column - 1, w.end_column - w.start_column)}") |>
+                join(" ")
+        si
+
+        // The line at the place, after the edits for typing the character
+        // in front of it, or a newline if there are only spaces there.
+        _typed(source: string) -> string static is
+            let (text, line, column) = _place(source)
+            let before = text.split('\n')[line - 1].substring(0, column - 1)
+            let typed = if string.is_null_or_white_space(before) then "\n" else before.substring(column - 2) fi
+            let edits = TEXT_STRUCTURE(text).edits_after(line, column, typed)
+            let result = text.split('\n')[line - 1]
+
+            if edits.count == 0 then
+                return result
+            fi
+
+            are_equal(1, edits.count)
+            are_equal(edits[0].replaces!, result.substring(0, edits[0].end_column - 1))
+
+            return "{edits[0].new_text}{result.substring(edits[0].end_column - 1)}"
+        si
+
+        _folds(text: string) -> string static => TEXT_STRUCTURE(text).folding_ranges() |> join(" ")
+
+        @test()
+        words_at__every_word_of_an_if__gives_the_whole_block() is
+            let expected = "1:if 1:then 3:elif 3:then 5:else 7:fi"
+
+            are_equal(expected, _words("|if a then\n    b\nelif c then\n    d\nelse\n    e\nfi"))
+            are_equal(expected, _words("if a then|\n    b\nelif c then\n    d\nelse\n    e\nfi"))
+            are_equal(expected, _words("if a then\n    b\nel|if c then\n    d\nelse\n    e\nfi"))
+            are_equal(expected, _words("if a then\n    b\nelif c then\n    d\nelse\n    e\nfi|"))
+        si
+
+        @test()
+        words_at__other_blocks__gives_their_words() is
+            are_equal("1:is 1:si", _words("f() i|s g() si"))
+            are_equal("1:do 1:od", _words("while a do g() |od"))
+            are_equal("1:try 1:catch 1:finally 1:yrt", _words("|try a() catch e: E b() finally c() yrt"))
+            are_equal("1:case 1:when 1:then 1:when 1:then 1:else 1:esac", _words("|case a when 1 then b when 2 then c else d esac"))
+            are_equal("1:( 1:)", _words("f|(a, (b))"))
+            are_equal("1:[ 1:]", _words("let a = [1, 2]|"))
+        si
+
+        @test()
+        words_at__a_place_between_two_words__takes_the_one_that_starts_there() is
+            are_equal("1:( 1:)", _words("f(a)|(b)"))
+            are_equal("1:( 2:)", _words("f(a)|(b\n)"))
+        si
+
+        @test()
+        words_at__a_name_or_an_unfinished_block__gives_nothing() is
+            are_equal("", _words("if a|b then c fi"))
+            are_equal("", _words("f() is|"))
+            are_equal("", _words("let a = \"|if then fi\""))
+            are_equal("", _words("// |if then fi"))
+        si
+
+        @test()
+        words_at__a_comprehension__has_an_if_without_an_end() is
+            are_equal("1:if 1:then 1:fi", _words("|if [x for x in y if x > 0].count > 0 then a fi"))
+            are_equal("", _words("if [x for x in y |if x > 0].count > 0 then a fi"))
+        si
+
+        @test()
+        words_at__an_assertion__keeps_its_else() is
+            are_equal("1:if 2:then 4:fi", _words("|if a\nthen\n    assert b else \"c\"\nfi"))
+            are_equal("1:if 1:then 3:else 5:fi", _words("|if a then\n    assert b\nelse\n    c\nfi"))
+            are_equal("1:if 1:then 1:else 1:fi", _words("|if a then assert b; else c fi"))
+        si
+
+        @test()
+        words_at__code_in_a_string__is_on_its_own() is
+            are_equal("1:if 1:then 1:else 1:fi", _words("f(\"a {{if b then \"c\" |else \"d\" fi}} e\")"))
+            are_equal("1:( 1:)", _words("f|(\"a {{if b then}} e\")"))
+        si
+
+        @test()
+        words_at__a_block_without_its_end__does_not_take_the_one_outside() is
+            are_equal("1:is 4:si", _words("f() |is\n    if a then\n        b\nsi"))
+            are_equal("1:if 1:then 5:fi", _words("|if a then\n    g(() is\n        fi\n    si)\nfi"))
+        si
+
+        @test()
+        folding_ranges__the_line_of_the_next_word_stays_visible() is
+            are_equal("1..2 3..4", _folds("if a then\n    b\nelse\n    c\nfi"))
+            are_equal("1..4 2..3", _folds("f() is\n    if a then\n        b\n    fi\nsi"))
+            are_equal("1..5 2..3 4..5", _folds("case a\nwhen 1 then\n    b\nwhen 2 then\n    c\nesac"))
+        si
+
+        @test()
+        folding_ranges__brackets_and_what_follows_them__share_a_line() is
+            are_equal("1..2 3..4", _folds("f(\n    a: int\n) is\n    b\nsi"))
+            are_equal("1..2", _folds("each(x is\n    b\nsi)"))
+            are_equal("1..2", _folds("f(a,\n    b)"))
+            are_equal("", _folds("f(a) is b si"))
+        si
+
+        @test()
+        folding_ranges__comments__fold_together() is
+            are_equal("1..3 comment", _folds("// a\n// b\n// c\nf()"))
+            are_equal("1..3 comment", _folds("/* a\n b\n*/\nf()"))
+            are_equal("", _folds("f() // a\n// b\nf()"))
+        si
+
+        @test()
+        edits_after__a_newline_after_the_start_of_a_block__indents() is
+            are_equal("    ", _typed("f() is\n|"))
+            are_equal("        b", _typed("    if a then\n    |b"))
+            are_equal("    ", _typed("else\n|"))
+            are_equal("    ", _typed("let a =\n|"))
+            are_equal("    ", _typed("f(\n|"))
+            are_equal("    ", _typed("f() is // why\n|"))
+            are_equal("    ", _typed("catch e: E\n|"))
+            are_equal("\t\t", _typed("\tdo\n|"))
+        si
+
+        @test()
+        edits_after__a_newline_elsewhere__keeps_the_indentation() is
+            are_equal("    ", _typed("    a()\n|"))
+            are_equal("    ", _typed("    a()\n\n|"))
+            are_equal("    ", _typed("    // is\n|"))
+            are_equal("    ", _typed("    let a = \"then\"\n|"))
+            are_equal("", _typed("\n|"))
+        si
+
+        @test()
+        edits_after__a_newline_before_the_end_of_a_block__aligns_with_its_start() is
+            are_equal("    )", _typed("    f(\n|)"))
+            are_equal("fi", _typed("if a then\n    b\n    |fi"))
+        si
+
+        @test()
+        edits_after__a_newline_after_a_block_of_several_lines__goes_on_from_its_start() is
+            are_equal("    ", _typed("    f(a,\n      b)\n|"))
+            are_equal("    ", _typed("    f(a,\n      b);\n|"))
+            are_equal("        ", _typed("    if a /\\\n            b then\n|"))
+        si
+
+        @test()
+        edits_after__the_last_character_of_a_word__aligns_the_line() is
+            are_equal("    fi", _typed("    if a then\n        b\n        fi|"))
+            are_equal("    else", _typed("    if a then\n        b\n        else|"))
+            are_equal("    when", _typed("    case a\n        when|"))
+            are_equal("    )", _typed("    f(\n        a\n        )|"))
+            are_equal("si", _typed("f() is\n    a\n    si|"))
+        si
+
+        @test()
+        edits_after__a_word_that_does_not_decide__changes_nothing() is
+            are_equal("        f", _typed("    if a then\n        f|"))
+            are_equal("        b fi", _typed("    if a then\n        b fi|"))
+            are_equal("        fi", _typed("        fi|"))
+            are_equal("    then", _typed("if a\n    then|"))
+            are_equal("    else", _typed("assert a\n    else|"))
+        si
+
+        @test()
+        edits_after__in_a_comment__changes_nothing() is
+            are_equal("", _typed("/* a (\n|\n*/"))
+        si
+    si
+si

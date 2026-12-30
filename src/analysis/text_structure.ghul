@@ -1,0 +1,491 @@
+namespace Analysis is
+    use Lexical.TOKEN
+    use Lexical.TOKEN_PAIR
+    use Lexical.TRIVIA
+
+    use Collections.LIST
+    use Collections.MAP
+
+    use Protocol.FIX_EDIT
+    use Protocol.FOLDING_RANGE
+    use Protocol.TEXT_RANGE
+
+    use Ghul.Pipes
+
+    // A token of a file. Lines and columns are 1-based, and `end_column` is
+    // the column after the token's last character.
+    class STRUCTURE_TOKEN(
+        token: TOKEN public,
+        line: int public,
+        column: int public,
+        end_line: int public,
+        end_column: int public
+    ) is
+        // The block that the token is a word of.
+        block: TEXT_BLOCK? public
+    si
+
+    // A block of source, such as `if` to `fi` or `(` to `)`, and the words
+    // that belong to it, in order.
+    class TEXT_BLOCK(start: STRUCTURE_TOKEN) is
+        words: LIST[STRUCTURE_TOKEN]
+
+        first: STRUCTURE_TOKEN => words[0]
+        last: STRUCTURE_TOKEN => words[words.count - 1]
+        opener: TOKEN => first.token
+
+        init(..) is
+            words = LIST[STRUCTURE_TOKEN]()
+            add(start)
+        si
+
+        add(word: STRUCTURE_TOKEN) is
+            words.add(word)
+            word.block = self
+        si
+
+        // The word before one of the block's words.
+        before(word: STRUCTURE_TOKEN) -> STRUCTURE_TOKEN? is
+            let index = words.index_of(word)
+
+            return if index > 0 then words[index - 1] else null fi
+        si
+    si
+
+    // Where the blocks of a file are, read from its tokens alone. It needs
+    // neither a tree nor symbols, so it can be made from text that doesn't
+    // parse, and at any point of a build.
+    class TEXT_STRUCTURE is
+        _lines: string[]
+
+        // The first and the last line of each comment.
+        _comments: LIST[(start: int, end: int)]
+
+        // The first token that starts on each line, and the last that ends
+        // on it, leaving out semicolons.
+        _first_on_line: MAP[int, STRUCTURE_TOKEN]
+        _last_on_line: MAP[int, STRUCTURE_TOKEN]
+
+        _blocks: LIST[TEXT_BLOCK]
+
+        // The blocks that are open where the scan has got to.
+        _open: LIST[TEXT_BLOCK]
+
+        init(text: string) is
+            _lines = text.split('\n') |> map(line => line.trim_end(['\r'])) |> ARRAY()
+            _comments = LIST[(start: int, end: int)]()
+            _first_on_line = MAP[int, STRUCTURE_TOKEN]()
+            _last_on_line = MAP[int, STRUCTURE_TOKEN]()
+            _blocks = LIST[TEXT_BLOCK]()
+            _open = LIST[TEXT_BLOCK]()
+
+            // What is wrong with the text is reported by the build.
+            let tokenizer = Lexical.TOKENIZER(Logging.DIAGNOSTICS_STORE(), "", IO.StringReader(text), false)
+
+            do
+                let pair = tokenizer.read_token()
+
+                if pair.token == TOKEN.END_OF_INPUT then
+                    break
+                fi
+
+                let location = pair.location
+
+                _add(
+                    STRUCTURE_TOKEN(
+                        pair.token,
+                        location.start_line,
+                        location.start_column,
+                        location.end_line,
+                        location.end_column + 1
+                    )
+                )
+            od
+
+            for item in tokenizer.trivia do
+                let start = item.location.start_line
+
+                // A comment's location is where it starts.
+                if let block: TRIVIA.BLOCK_COMMENT = item then
+                    _comments.add((start = start, end = start + (block.text |> count(c => c == '\n'))))
+                elif isa TRIVIA.LINE_COMMENT(item) \/ isa TRIVIA.DOC_COMMENT(item) then
+                    _comments.add((start = start, end = start))
+                fi
+            od
+        si
+
+        // The words of the block that the word at a place belongs to, or
+        // nothing if there isn't one. The place can also be just after the
+        // word.
+        words_at(line: int, column: int) -> LIST[TEXT_RANGE] is
+            let result = LIST[TEXT_RANGE]()
+            let found: TEXT_BLOCK? mut = null
+
+            for block in _blocks do
+                for word in block.words do
+                    if word.line == line /\ word.column <= column /\ column <= word.end_column then
+                        // Of two words that meet here, the one that starts here.
+                        if !found? \/ column < word.end_column then
+                            found = block
+                        fi
+                    fi
+                od
+            od
+
+            if let block = found /\ block.words.count > 1 then
+                for word in block.words do
+                    result.add(TEXT_RANGE(word.line, word.column, word.end_line, word.end_column))
+                od
+            fi
+
+            return result
+        si
+
+        // The ranges of lines that can be folded, by their first line. The
+        // line that a block goes on or ends in stays visible.
+        folding_ranges() -> LIST[FOLDING_RANGE] is
+            let ends = MAP[int, int]()
+
+            let note = (start: int, end: int) is
+                if end > start /\ (!ends.contains_key(start) \/ ends[start] < end) then
+                    ends[start] = end
+                fi
+            si
+
+            for block in _blocks do
+                for i in 1..block.words.count do
+                    note(block.words[i - 1].line, _last_line_before(block.words[i]))
+                od
+
+                if block.opener == TOKEN.CASE /\ block.last.token == TOKEN.ESAC then
+                    note(block.first.line, _last_line_before(block.last))
+                fi
+            od
+
+            let result = LIST[FOLDING_RANGE]()
+
+            for pair in ends do
+                result.add(FOLDING_RANGE(pair.key, pair.value, null))
+            od
+
+            _add_comments_to(result)
+
+            return result |> sort((a: FOLDING_RANGE, b: FOLDING_RANGE) => a.start_line - b.start_line) |> LIST()
+        si
+
+        // The edits that indent a line after something was typed in it.
+        //
+        // - line, column: the place just after what was typed
+        // - typed: a newline, which the line starts after, or the last
+        //   character of a word
+        edits_after(line: int, column: int, typed: string) -> LIST[FIX_EDIT] is
+            let result = LIST[FIX_EDIT]()
+
+            if line < 1 \/ line > _lines.count \/ _is_in_comment(line) then
+                return result
+            fi
+
+            let is_new_line = typed.ends_with('\n')
+            let wanted: string? mut = null
+
+            if let first = _token_at_start(line), start = _line_to_align_with(first) then
+                if is_new_line \/ (first.end_line == line /\ first.end_column == column) then
+                    wanted = _indentation(start)
+                fi
+            elif is_new_line then
+                wanted = _indentation_after(line)
+            fi
+
+            if wanted? then
+                let current = _indentation(line)
+
+                if wanted !~ current then
+                    result.add(FIX_EDIT(line, 1, line, current.length + 1, current, wanted))
+                fi
+            fi
+
+            return result
+        si
+
+        _add(token: STRUCTURE_TOKEN) is
+            if token.token == TOKEN.SEMICOLON then
+                // `assert a; else`: the `else` isn't the assertion's.
+                if _open.count > 0 /\ _open[_open.count - 1].opener == TOKEN.ASSERT then
+                    _open.remove_at(_open.count - 1)
+                fi
+
+                return
+            fi
+
+            let is_first = !_first_on_line.contains_key(token.line)
+
+            if is_first then
+                _first_on_line[token.line] = token
+            fi
+
+            _last_on_line[token.end_line] = token
+
+            case token.token
+            when
+                TOKEN.IS, TOKEN.IF, TOKEN.CASE, TOKEN.TRY, TOKEN.DO,
+                TOKEN.PAREN_OPEN, TOKEN.BRACE_OPEN,
+                TOKEN.SQUARE_OPEN, TOKEN.SQUARE_OPEN_QUESTION, TOKEN.SQUARE_OPEN_TICK,
+                // These two only show what belongs to them: `assert` can
+                // have an `else`, and the code in a string is on its own.
+                TOKEN.ASSERT, TOKEN.ENTER_STRING
+            then
+                let block = TEXT_BLOCK(token)
+
+                _open.add(block)
+
+                if token.token != TOKEN.ASSERT /\ token.token != TOKEN.ENTER_STRING then
+                    _blocks.add(block)
+                fi
+
+            when TOKEN.ELSE then
+                _add_else(token, is_first)
+
+            when TOKEN.THEN then _continue(token, [TOKEN.IF, TOKEN.CASE])
+            when TOKEN.ELIF then _continue(token, [TOKEN.IF])
+            when TOKEN.WHEN then _continue(token, [TOKEN.CASE])
+            when TOKEN.CATCH, TOKEN.FINALLY then _continue(token, [TOKEN.TRY])
+
+            when TOKEN.SI then _close(token, [TOKEN.IS])
+            when TOKEN.FI then _close(token, [TOKEN.IF])
+            when TOKEN.ESAC then _close(token, [TOKEN.CASE])
+            when TOKEN.YRT then _close(token, [TOKEN.TRY])
+            when TOKEN.OD then _close(token, [TOKEN.DO])
+            when TOKEN.PAREN_CLOSE then _close(token, [TOKEN.PAREN_OPEN])
+            when TOKEN.BRACE_CLOSE then _close(token, [TOKEN.BRACE_OPEN])
+            when TOKEN.SQUARE_CLOSE then
+                _close(token, [TOKEN.SQUARE_OPEN, TOKEN.SQUARE_OPEN_QUESTION, TOKEN.SQUARE_OPEN_TICK])
+            when TOKEN.EXIT_STRING, TOKEN.CANCEL_STRING then _close(token, [TOKEN.ENTER_STRING])
+            else
+            esac
+        si
+
+        // The place in `_open` of the innermost block that one of `openers`
+        // starts, or -1. A block can be missing its end, so the ones inside
+        // are passed over, but nothing outside an `is` or a string is found.
+        _innermost(openers: TOKEN[]) -> int is
+            for back in 1::_open.count do
+                let index = _open.count - back
+                let opener = _open[index].opener
+
+                if openers |> any(o => o == opener) then
+                    return index
+                elif opener == TOKEN.IS \/ opener == TOKEN.ENTER_STRING then
+                    return -1
+                fi
+            od
+
+            return -1
+        si
+
+        _continue(token: STRUCTURE_TOKEN, openers: TOKEN[]) is
+            let index = _innermost(openers)
+
+            if index >= 0 then
+                _open.remove_range(index + 1, _open.count - index - 1)
+                _open[index].add(token)
+            fi
+        si
+
+        _close(token: STRUCTURE_TOKEN, openers: TOKEN[]) is
+            let index = _innermost(openers)
+
+            if index >= 0 then
+                _open[index].add(token)
+                _open.remove_range(index, _open.count - index)
+            fi
+        si
+
+        // An `else` belongs to an `if`, a `case` or an `assert`. As the
+        // parser has it, one that starts a line farther out than an
+        // assertion's line doesn't belong to the assertion.
+        _add_else(token: STRUCTURE_TOKEN, is_first: bool) is
+            do
+                let index = _innermost([TOKEN.IF, TOKEN.CASE, TOKEN.ASSERT])
+
+                if index < 0 then
+                    return
+                fi
+
+                let block = _open[index]
+
+                if block.opener != TOKEN.ASSERT then
+                    _continue(token, [block.opener])
+
+                    return
+                fi
+
+                _open.remove_range(index, _open.count - index)
+
+                if !is_first \/ token.column > _indentation(block.first.line).length then
+                    return
+                fi
+            od
+        si
+
+        _token_at_start(line: int) -> STRUCTURE_TOKEN? =>
+            if _first_on_line.contains_key(line) then _first_on_line[line] else null fi
+
+        // Whether a token goes on with or ends a block, with the end of the
+        // block at the indentation of its start.
+        _is_after_body(token: STRUCTURE_TOKEN) -> bool =>
+            token.block? /\ token.block.first != token /\ token.token != TOKEN.THEN
+
+        // The line whose indentation a line has if `first` starts it, or
+        // null if `first` doesn't decide that.
+        _line_to_align_with(first: STRUCTURE_TOKEN) -> int? =>
+            if _is_after_body(first) /\ first.block!.first.line != first.line then
+                first.block!.first.line
+            else
+                null
+            fi
+
+        _indentation(line: int) -> string =>
+            _lines[line - 1] |> take_while(c => c == ' ' \/ c == '\t') |> string()
+
+        // The indentation of a new line that goes on after the lines above.
+        _indentation_after(line: int) -> string is
+            let above mut = line - 1
+
+            while above > 0 /\ string.is_null_or_white_space(_lines[above - 1]) do
+                above = above - 1
+            od
+
+            if above == 0 then
+                return ""
+            fi
+
+            if !_last_on_line.contains_key(above) then
+                return _indentation(above)
+            fi
+
+            let last = _last_on_line[above]
+
+            if _opens(last) \/ _token_at_start(above)?.token =~ TOKEN.CATCH then
+                let start = if last.token == TOKEN.THEN then last.block?.before(last)?.line ?? above else above fi
+                let outer = _indentation(start)
+
+                return "{outer}{if outer.contains('\t') then "\t" else "    " fi}"
+            fi
+
+            // After a block that started on an earlier line, go on from there.
+            if let block = last.block /\ block.last == last /\ block.words.count > 1 then
+                return _indentation(block.first.line)
+            fi
+
+            return _indentation(above)
+        si
+
+        // Whether the line after one that ends in this token starts farther in.
+        _opens(token: STRUCTURE_TOKEN) -> bool =>
+            case token.token
+            when
+                TOKEN.IS, TOKEN.THEN, TOKEN.ELSE, TOKEN.DO, TOKEN.TRY, TOKEN.FINALLY,
+                TOKEN.ASSIGN, TOKEN.ARROW_FAT,
+                TOKEN.PAREN_OPEN, TOKEN.BRACE_OPEN,
+                TOKEN.SQUARE_OPEN, TOKEN.SQUARE_OPEN_QUESTION, TOKEN.SQUARE_OPEN_TICK
+            then true
+            else false
+            esac
+
+        // The last line to hide in front of a word that a block goes on or
+        // ends with.
+        _last_line_before(word: STRUCTURE_TOKEN) -> int is
+            let first = _token_at_start(word.line)!
+
+            return if first == word \/ _is_after_body(first) then word.line - 1 else word.line fi
+        si
+
+        _is_in_comment(line: int) -> bool =>
+            _comments |> any(c => c.start < line /\ line <= c.end)
+
+        // A comment of several lines, or several lines that are comments and
+        // nothing else.
+        _add_comments_to(ranges: LIST[FOLDING_RANGE]) is
+            let start mut = 0
+            let end mut = 0
+
+            for comment in _comments do
+                if _first_on_line.contains_key(comment.start) then
+                    continue
+                fi
+
+                if start > 0 /\ comment.start == end + 1 then
+                    end = comment.end
+                else
+                    if end > start then
+                        ranges.add(FOLDING_RANGE(start, end, "comment"))
+                    fi
+
+                    start = comment.start
+                    end = comment.end
+                fi
+            od
+
+            if end > start then
+                ranges.add(FOLDING_RANGE(start, end, "comment"))
+            fi
+        si
+    si
+
+    // The structure of the file that was asked about last, kept until its
+    // text changes.
+    class TEXT_STRUCTURES(_files: SourceFileLookup) is
+        _text: string?
+        _structure: TEXT_STRUCTURE?
+
+        // Null for a file whose text no edit has given.
+        of(path: string) -> TEXT_STRUCTURE? is
+            let text = _files.find_source_file(path)?.source_text
+
+            if !text? then
+                return null
+            fi
+
+            if let structure = _structure /\ _text == text then
+                return structure
+            fi
+
+            let result = TEXT_STRUCTURE(text)
+
+            _text = text
+            _structure = result
+
+            return result
+        si
+    si
+
+    class BLOCKS_HANDLER(_structures: TEXT_STRUCTURES): RequestHandler[Protocol.Request.BLOCKS] is
+        super()
+
+        handle_request(request: Protocol.Request.BLOCKS, writer: IO.TextWriter) is
+            let words = _structures.of(request.path)?.words_at(request.line, request.column) ?? LIST[TEXT_RANGE]()
+
+            Protocol.JSON_PROTOCOL.write_response(writer, Protocol.Response.BLOCKS(words))
+        si
+    si
+
+    class FOLDING_HANDLER(_structures: TEXT_STRUCTURES): RequestHandler[Protocol.Request.FOLDING] is
+        super()
+
+        handle_request(request: Protocol.Request.FOLDING, writer: IO.TextWriter) is
+            let ranges = _structures.of(request.path)?.folding_ranges() ?? LIST[FOLDING_RANGE]()
+
+            Protocol.JSON_PROTOCOL.write_response(writer, Protocol.Response.FOLDING(ranges))
+        si
+    si
+
+    class FORMAT_ON_TYPE_HANDLER(_structures: TEXT_STRUCTURES): RequestHandler[Protocol.Request.FORMAT_ON_TYPE] is
+        super()
+
+        handle_request(request: Protocol.Request.FORMAT_ON_TYPE, writer: IO.TextWriter) is
+            let edits = _structures.of(request.path)?.edits_after(request.line, request.column, request.typed) ?? LIST[FIX_EDIT]()
+
+            Protocol.JSON_PROTOCOL.write_response(writer, Protocol.Response.FORMAT_ON_TYPE(edits))
+        si
+    si
+si
