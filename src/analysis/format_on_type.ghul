@@ -1,0 +1,134 @@
+namespace Analysis is
+    use Collections.LIST
+
+    use Lexical.TOKEN
+    use Source.LOCATION
+    use Syntax.Trees
+
+    use Ghul.Pipes
+
+    use Compiler.COMPILER
+    use Protocol.FIX_EDIT
+
+    // Finds the innermost construct in the text above a line that goes on
+    // into that line. If the line starts with a word, that is the innermost
+    // one that the word closes or continues.
+    class OPEN_CONSTRUCT_FINDER(_line: int, _word: TOKEN?): Syntax.Visitor is
+        found: LOCATION?
+
+        // Whether what comes next in it is one step further in.
+        is_inside: bool
+
+        super()
+
+        _try(location: LOCATION, words: TOKEN[], is_inside: bool) -> bool is
+            if location.start_line < _line /\ location.end_line >= _line /\ (!_word? \/ (words |> any(w => w == _word))) then
+                found = location
+                self.is_inside = is_inside
+            fi
+
+            return false
+        si
+
+        _try(location: LOCATION, words: TOKEN[]) -> bool => _try(location, words, true)
+
+        pre(n: Definitions.NAMESPACE) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.CLASS) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.TRAIT) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.STRUCT) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.UNION) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.ENUM) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.PARTIAL) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.IMPL) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Definitions.FUNCTION) -> bool => _try(n.location.start_position::n.arguments.location, [TOKEN.PAREN_CLOSE])
+
+        pre(n: Bodies.BLOCK) -> bool => _try(n.location, [TOKEN.SI])
+        pre(n: Bodies.EXPRESSION) -> bool => _try(n.extent, [])
+
+        pre(n: Statements.IF) -> bool => _try(n.location, [TOKEN.ELSE, TOKEN.ELIF, TOKEN.FI])
+        pre(n: Statements.DO) -> bool => _try(n.location, [TOKEN.OD])
+        pre(n: Statements.FOR) -> bool => _try(n.location, [TOKEN.OD])
+        pre(n: Statements.TRY) -> bool => _try(n.location, [TOKEN.CATCH, TOKEN.FINALLY, TOKEN.YRT])
+        pre(n: Statements.CASE) -> bool =>
+            _try(n.location, [TOKEN.WHEN, TOKEN.ELSE, TOKEN.ESAC], n.matches |> any(m => m.location.start_line < _line))
+        pre(n: Statements.LET) -> bool => _try(n.location, [])
+        pre(n: Statements.ASSIGNMENT) -> bool => _try(n.location, [])
+
+        pre(n: Expressions.CALL) -> bool => _try(n.location, [TOKEN.PAREN_CLOSE])
+        pre(n: Expressions.TUPLE) -> bool => _try(n.location, [TOKEN.PAREN_CLOSE])
+        pre(n: Expressions.SEQUENCE) -> bool => _try(n.location, [TOKEN.SQUARE_CLOSE])
+    si
+
+    // Says how to indent a line after a newline, or the last character of
+    // a word such as `fi`, was typed.
+    class FORMAT_ON_TYPE_HANDLER(_compiler: COMPILER, _files: SourceFileLookup): RequestHandler[Protocol.Request.FORMAT_ON_TYPE] is
+        super()
+
+        handle_request(request: Protocol.Request.FORMAT_ON_TYPE, writer: IO.TextWriter) is
+            let edits = LIST[FIX_EDIT]()
+
+            if let text = _files.find_source_file(request.path)?.source_text then
+                let lines = text.replace("\r\n", "\n").split(['\n'])
+
+                if request.line > 1 /\ request.line <= lines.count then
+                    let current = _indentation(lines[request.line - 1])
+                    let wanted = _wanted(lines, request)
+
+                    if wanted? /\ !(wanted =~ current) then
+                        edits.add(FIX_EDIT(request.line, 1, request.line, current.length + 1, current, wanted))
+                    fi
+                fi
+            fi
+
+            Protocol.JSON_PROTOCOL.write_response(writer, Protocol.Response.FORMAT_ON_TYPE(edits))
+        si
+
+        _indentation(line: string) -> string => line.substring(0, line.length - line.trim_start().length)
+
+        // Null to leave the line as it is.
+        _wanted(lines: string[], request: Protocol.Request.FORMAT_ON_TYPE) -> string? is
+            let line = lines[request.line - 1]
+            let is_newline = request.typed =~ "\n"
+            let word = _compiler.first_token(line).token
+            let closes = _is_closing(word)
+
+            if !is_newline then
+                let typed = line.substring(0, Ghul.Math.min(request.column - 1, line.length)).trim_start()
+
+                // A name such as `first` starts with a word that closes
+                // something, so its next letter puts the line back.
+                let was_closing =
+                    word == TOKEN.IDENTIFIER /\ typed.length > 1 /\
+                    _is_closing(_compiler.first_token(typed.substring(0, typed.length - 1)).token)
+
+                if _compiler.first_token(typed).location.end_column != typed.length \/ !(closes \/ was_closing) then
+                    return null
+                fi
+            fi
+
+            let above = lines |> take(request.line - 1) |> LIST()
+            let finder = OPEN_CONSTRUCT_FINDER(request.line, if closes then word else null fi)
+
+            _compiler.parse_alone(request.path, "{above |> join("\n")}\n")?.walk(finder)
+
+            if let found = finder.found then
+                let start = _indentation(lines[found.start_line - 1])
+
+                return if finder.is_inside /\ !closes then "{start}    " else start fi
+            elif !is_newline then
+                return null
+            fi
+
+            let filled = above |> filter(l => l.trim().length > 0) |> LIST()
+
+            return if filled.count > 0 then _indentation(filled[filled.count - 1]) else "" fi
+        si
+
+        _is_closing(token: TOKEN) -> bool =>
+            case token
+            when TOKEN.SI, TOKEN.FI, TOKEN.ELSE, TOKEN.ELIF, TOKEN.OD, TOKEN.CATCH, TOKEN.FINALLY, TOKEN.YRT then true
+            when TOKEN.WHEN, TOKEN.ESAC, TOKEN.PAREN_CLOSE, TOKEN.SQUARE_CLOSE then true
+            else false
+            esac
+    si
+si
