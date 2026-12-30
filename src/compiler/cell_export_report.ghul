@@ -10,15 +10,25 @@ namespace Compiler is
     class CELL_EXPORTS(cells: LIST[CELL_EXPORT] public)
 
     // One cell's exportable names, those of them that name global
-    // functions, the type of the value its final statement gives, as
+    // functions, each overload of those, the type of the value its final statement gives, as
     // hover would show it, or null where it gives none, and the types it
     // declares again that earlier cells' exports still use.
     class CELL_EXPORT(
         cell: string public,
         exports: LIST[string] public,
         functions: LIST[string] public,
+        signatures: LIST[CELL_FUNCTION] public,
         value_type: string? public,
         replaced: LIST[CELL_REPLACEMENT] public
+    )
+
+    // One overload of a global function: its name, its declaration's head,
+    // its `///` comment and its parameters.
+    class CELL_FUNCTION(
+        name: string public,
+        label: string public,
+        doc: string? public,
+        parameters: LIST[Semantic.SIGNATURE_PARAMETER] public
     )
 
     // A type a cell declares again, by its name, and the names earlier
@@ -34,6 +44,15 @@ namespace Compiler is
     // shape is the manifest's, so the manifest can carry the same fields
     // when it exists.
     class CELL_EXPORT_REPORT is
+        // Reports each `--report-namespace` that isn't a namespace.
+        check(logger: Logging.Logger) static is
+            for name in IoC.CONTAINER.instance.build_flags.report_namespaces do
+                if !IoC.CONTAINER.instance.namespaces.try_find_namespace(".{name}")? then
+                    logger.error(Source.LOCATION.internal, "report-namespace-not-found", "--report-namespace argument '{name}' must be a namespace")
+                fi
+            od
+        si
+
         // The report for the cells this build registered: for each cell
         // namespace, the names a later cell can write after `use cellK.` -
         // the types declared directly in the namespace, the global
@@ -41,13 +60,22 @@ namespace Compiler is
         // underscore names too, since a later cell of the same session
         // reaches them as a later part of one file could. The entry a
         // host calls itself is left out, and so is anything the compiler
-        // generated: a `$` in a name marks it.
+        // generated: a `$` in a name marks it. `libraries` are namespaces
+        // that aren't cells, each of which gets an entry of its own, first.
         build(
             symbol_table: Semantic.SYMBOL_TABLE,
+            libraries: Collections.Iterable[string],
             cell_names: LIST[string],
-            source_files: Collections.Iterable[SOURCE_FILE]
+            source_files: Collections.Iterable[SOURCE_FILE],
+            parameters: Semantic.SIGNATURE_PARAMETERS
         ) -> CELL_EXPORTS static is
             let cells = LIST[CELL_EXPORT]()
+
+            for name in libraries do
+                // A cell isn't part of the library, so it can't use its underscore names.
+                cells.add(_entry(name, IoC.CONTAINER.instance.namespaces.find_namespace(".{name}"), true, null, LIST[CELL_REPLACEMENT](), parameters))
+            od
+
             let value_types = CELL_VALUE_TYPES.of(source_files)
             let earlier = LIST[NAMESPACE]()
 
@@ -58,35 +86,51 @@ namespace Compiler is
                     continue
                 fi
 
-                let exports = LIST[string]()
-                let functions = LIST[string]()
+                let value_type = if value_types.contains_key(name) then value_types[name] else null fi
 
-                for symbol in cell.symbols do
-                    // The cell's global functions and variables sit in
-                    // the synthesised `$globals` class rather than the
-                    // namespace itself, so its members are the cell's as
-                    // much as the namespace's own symbols are.
-                    if isa Classy(symbol) /\ symbol.name =~ "$globals" then
-                        for member in (cast Classy(symbol)).symbols do
-                            _add_export(exports, functions, member)
-                        od
-                    else
-                        _add_export(exports, functions, symbol)
-                    fi
-                od
-
-                exports.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
-                functions.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
-
-                let replaced = _replacements(cell, earlier)
-
-                cells.add(CELL_EXPORT(name, exports, functions, if value_types.contains_key(name) then value_types[name] else null fi, replaced))
+                cells.add(_entry(name, cell, false, value_type, _replacements(cell, earlier), parameters))
 
                 earlier.add(cell)
             od
 
             return CELL_EXPORTS(cells)
         si
+
+        _entry(
+            name: string,
+            cell: NAMESPACE,
+            is_library: bool,
+            value_type: string?,
+            replaced: LIST[CELL_REPLACEMENT],
+            parameters: Semantic.SIGNATURE_PARAMETERS
+        ) -> CELL_EXPORT static is
+            let exports = LIST[string]()
+            let functions = LIST[string]()
+            let signatures = LIST[CELL_FUNCTION]()
+
+            for symbol in _exported_symbols(cell) |> filter(s => !is_library \/ !s.name.starts_with('_')) do
+                _add_once(exports, symbol.name)
+
+                if isa Function(symbol) \/ isa FUNCTION_GROUP(symbol) then
+                    _add_once(functions, symbol.name)
+                fi
+
+                for function in _overloads(symbol) do
+                    signatures.add(CELL_FUNCTION(function.name, function.short_description, function.doc, parameters.of(function)))
+                od
+            od
+
+            exports.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
+            functions.sort((a: string, b: string) -> int => string.compare_ordinal(a, b))
+
+            return CELL_EXPORT(name, exports, functions, signatures, value_type, replaced)
+        si
+
+        _overloads(symbol: Symbol) -> Collections.Iterable[Function] static =>
+            if let function: Function = symbol then [function]
+            elif let group: FUNCTION_GROUP = symbol then group.functions
+            else []
+            fi
 
         // The types `cell` declares whose names an earlier cell declares
         // too, each with the earlier cells' exports that use the latest
@@ -143,8 +187,10 @@ namespace Compiler is
             return null
         si
 
-        // The symbols a cell exports, its global functions and variables
-        // included.
+        // The symbols a cell exports. Its global functions and variables sit
+        // in the synthesised `$globals` class rather than the namespace
+        // itself, so its members are the cell's as much as the namespace's
+        // own symbols are.
         _exported_symbols(cell: NAMESPACE) -> LIST[Symbol] static is
             let result = LIST[Symbol]()
 
@@ -215,18 +261,6 @@ namespace Compiler is
             return t.arguments |> any(a => _mentions(a, type, depth + 1))
         si
 
-        _add_export(exports: LIST[string], functions: LIST[string], symbol: Symbol) static is
-            if !_is_export(symbol) then
-                return
-            fi
-
-            _add_once(exports, symbol.name)
-
-            if isa GLOBAL_FUNCTION(symbol) \/ isa FUNCTION_GROUP(symbol) then
-                _add_once(functions, symbol.name)
-            fi
-        si
-
         _is_export(symbol: Symbol) -> bool static is
             if symbol.name.length == 0 \/
                 symbol.name.contains('$') \/
@@ -290,24 +324,18 @@ namespace Compiler is
 
                 text.append("{{\"cell\":")
                 _append_string(text, cell.cell)
-                text.append(",\"exports\":[")
+                text.append(",\"exports\":")
+                _append_strings(text, cell.exports)
+                text.append(",\"functions\":")
+                _append_strings(text, cell.functions)
+                text.append(",\"signatures\":[")
 
-                for j in 0..cell.exports.count do
+                for j in 0..cell.signatures.count do
                     if j > 0 then
                         text.append(',')
                     fi
 
-                    _append_string(text, cell.exports[j])
-                od
-
-                text.append("],\"functions\":[")
-
-                for j in 0..cell.functions.count do
-                    if j > 0 then
-                        text.append(',')
-                    fi
-
-                    _append_string(text, cell.functions[j])
+                    _append_function(text, cell.signatures[j])
                 od
 
                 text.append("]")
@@ -329,17 +357,9 @@ namespace Compiler is
 
                         text.append("{{\"name\":")
                         _append_string(text, replacement.name)
-                        text.append(",\"users\":[")
-
-                        for k in 0..replacement.users.count do
-                            if k > 0 then
-                                text.append(',')
-                            fi
-
-                            _append_string(text, replacement.users[k])
-                        od
-
-                        text.append("]}}")
+                        text.append(",\"users\":")
+                        _append_strings(text, replacement.users)
+                        text.append("}}")
                     od
 
                     text.append("]")
@@ -351,6 +371,49 @@ namespace Compiler is
             text.append("]}}")
 
             return text.to_string()
+        si
+
+        _append_function(text: Text.StringBuilder, function: CELL_FUNCTION) static is
+            text.append("{{\"name\":")
+            _append_string(text, function.name)
+            text.append(",\"label\":")
+            _append_string(text, function.label)
+
+            if let doc = function.doc then
+                text.append(",\"doc\":")
+                _append_string(text, doc)
+            fi
+
+            text.append(",\"parameters\":[")
+
+            for i in 0..function.parameters.count do
+                let parameter = function.parameters[i]
+
+                text.append(if i > 0 then ",{{\"name\":" else "{{\"name\":" fi)
+                _append_string(text, parameter.name)
+                text.append(",\"type\":")
+                _append_string(text, parameter.type_name)
+                text.append(if parameter.is_sequence then ",\"sequence\":true" else ",\"sequence\":false" fi)
+                text.append(",\"attributes\":")
+                _append_strings(text, parameter.attributes)
+                text.append("}}")
+            od
+
+            text.append("]}}")
+        si
+
+        _append_strings(text: Text.StringBuilder, values: Collections.List[string]) static is
+            text.append('[')
+
+            for i in 0..values.count do
+                if i > 0 then
+                    text.append(',')
+                fi
+
+                _append_string(text, values[i])
+            od
+
+            text.append(']')
         si
 
         _append_string(text: Text.StringBuilder, value: string) static is
