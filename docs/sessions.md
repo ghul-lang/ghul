@@ -61,6 +61,7 @@ The cells are compiled against the cells before them only for these closed-hiera
 
 - The `n` cells named before the last cell are the cells already loaded. The compiler reads their sources to learn what they define, and doesn't emit any of their code. It names their functions, variables, classes and descriptors as externals, which the loader resolves when it loads this cell.
 - `--cell-name <name>` makes every file after the first `n` cells part of one cell, whose namespace is `<name>`. Without it, each file is a cell. The files follow the same rules as the files of an ordinary program: only one can have top-level statements, and a file can't use another file's top-level variables, or its functions whose signatures are inferred. The compiler also uses `<name>` in place of the source file's name for the `.symbols` file, and in `<stem>.cells.json`. A cell that you name can't be an earlier cell of a later build, because each of the first `n` files is a cell of its own.
+- `--cell-program`, with `--cell-name`, compiles the named cell as a whole program that uses the earlier cells. The compiler applies the rules for a program and reports what it reports for one. For example, the top-level statements can use `await`, a missing entry point is an error, a class can't be overridden by a later cell, and the compiled program doesn't write the value of its last expression. The builds that one `--fork-server` runs can each have this option or not, so one server can compile both cells and programs.
 - A later cell can call a function whose signature an earlier cell inferred. The function keeps the signature that the earlier cell inferred from its own code, and a call in a later cell doesn't change it.
 - The compiler reports warnings only for the last cell, because it reported the earlier cells' warnings when it built each of them. A warning that the compiler reports while it reads a file, such as for a deprecated octal escape, is reported again.
 - The last cell's definitions are exported for later cells. Its entry is the entry that the host runs.
@@ -93,7 +94,9 @@ With `--x86-no-llvm` and `--llvm-collector ghul`, the compiler links each cell i
 - To load a later cell, map its segments, then give your unwinder its unwind table, which is the `PT_GNU_EH_FRAME` segment, then call its entry point. The entry point is a C function that doesn't have parameters, and returns an `int`. It tells the collector about the cell's variables, then runs the cell.
 - Never unmap a cell, because later cells and the collector still use it.
 - A later cell can only call the C functions that the first cell links.
-- The builds that one `--fork-server` runs can each give a different `--x86-base`.
+- The builds that one `--fork-server` runs can each give a different `--x86-base`, and a different `--optimise` level, which only applies to the cell's own code. For example, you can optimize programs, but not the short cells that somebody types.
+- `--first-cell-symbols <path>` names the first cell's `.symbols` file, if it isn't in the directory of the cell's output. Give it to every build of a later cell. If you give it to a `--fork-server` too, the server reads the file once, when it starts, instead of for each cell. Restart the server if you build the first cell again.
+- A `--fork-server` reads all the library files again before each build, to see whether one changed. With `--unchecked-libraries`, it doesn't. Restart the server when a library file changes, because it otherwise goes on using the library as it was.
 
 `build/cell_loader.ghul` is a first cell that loads the others on Linux, and `build/x86-cells.sh` tests cells with it.
 

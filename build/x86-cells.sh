@@ -10,7 +10,8 @@
 # what is loaded already by its address. Every scenario runs twice, the second
 # time collecting at every allocation, or at every 100th for the one with
 # threads. A native compiler also builds its cells through one --fork-server,
-# which has to write the same bytes.
+# with --first-cell-symbols and --unchecked-libraries, which has to write the
+# same bytes.
 #
 # A cell is a file, or a directory whose files are one cell that --cell-name
 # names after it. No later cell is built against a directory's cell.
@@ -107,6 +108,11 @@ for scenario in "${scenarios[@]}"; do
         if [ -d "$source" ]; then
             named=(--cell-name "$name")
             files=("$source"/*.ghul)
+
+            if [ -f "$source/flags" ]; then
+                read -r -a own < "$source/flags"
+                named+=("${own[@]}")
+            fi
         fi
 
         printf '%s\n' "${options[@]}" "${flags[@]}" --cell-link ${#cells[@]} "${named[@]}" \
@@ -148,9 +154,14 @@ for scenario in "${scenarios[@]}"; do
             mv "$image" "$image.symbols" "$work/alone/"
         done
 
+        # The server reads the loader's addresses once, from where it was built.
+        rm "$work/cell_loader.symbols"
+        first=(--first-cell-symbols "$built/cell_loader.symbols")
+
         for image in "${images[@]}"; do
-            echo "$image.rsp"
-        done | "${compiler[@]}" --fork-server "${options[@]}" "${flags[@]}" --cell-link 0 --x86-base "$(printf '0x%x' $first_address)" \
+            printf '%s\n' "${first[@]}" | cat - "$image.rsp" > "$image.served.rsp"
+            echo "$image.served.rsp"
+        done | "${compiler[@]}" --fork-server --unchecked-libraries "${first[@]}" "${options[@]}" "${flags[@]}" --cell-link 0 --x86-base "$(printf '0x%x' $first_address)" \
             -o "$work/server.out" "@$scratch/libraries.rsp" > "$work/server.log" 2>&1
 
         for image in "${images[@]}"; do

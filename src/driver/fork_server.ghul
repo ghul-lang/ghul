@@ -32,7 +32,8 @@ namespace Driver is
     // A build whose arguments differ from the server's other than in its
     // outputs, its number of earlier cells and its program's source files, or
     // that comes after a library file has changed on disk, is compiled cold in
-    // its child instead.
+    // its child instead. With --unchecked-libraries, the library files are not
+    // read again, and whoever started the server restarts it when one changes.
     partial MAIN is
         @extern("", "fork")
         _fork() -> int static
@@ -68,7 +69,7 @@ namespace Driver is
             let library_files = LIST[(path: string, content: ARRAY[ubyte])]()
 
             for path in ghul_source_files do
-                if SOURCE_FILE_CATEGORIZER.is_ghul(path) then
+                if SOURCE_FILE_CATEGORIZER.is_ghul(path) /\ !want_unchecked_libraries then
                     library_files.add((path, File.read_all_bytes(path)))
                 fi
             od
@@ -82,6 +83,12 @@ namespace Driver is
             let is_ready = !is_session \/ compiler.prepare_session()
 
             if is_session then
+                try
+                    IR.LLVMTarget.CELL_SYMBOLS.load_first()
+                catch failed: IR.LLVMTarget.LinkFailedException
+                    throw INPUT_EXCEPTION(failed.message)
+                yrt
+
                 // A cell allocates much less than the libraries' heap holds,
                 // so a child that starts from a collected heap ends before it
                 // has to collect one of its own.
@@ -117,7 +124,7 @@ namespace Driver is
                 let from_snapshot =
                     is_ready /\
                     FORK_ARGUMENTS.can_serve(arguments, request, in_directory) /\
-                    _unchanged(library_files)
+                    (want_unchecked_libraries \/ _unchanged(library_files))
 
                 if from_snapshot then
                     served = served + 1
@@ -273,11 +280,15 @@ namespace Driver is
         // The outputs `request` asks for, set as parsing its arguments
         // would set them: the first source file names the output unless an
         // -o does, and --llvm-output is the request's or none. The number of
-        // earlier cells, the cell's name and the address are the request's too.
+        // earlier cells, the cell's name, whether it is a program, the address
+        // and the optimization level are the request's too.
         _set_outputs(request: LIST[string], is_library_file: string -> bool) is
             let output = OUTPUT_FILE_NAME_GENERATOR()
             let llvm_output: string? mut = null
             let i mut = 0
+
+            flags.is_cell_program = false
+            flags.optimisation_level = null
 
             while i < request.count do
                 let argument = request[i]
@@ -294,6 +305,11 @@ namespace Driver is
                 elif argument =~ "--cell-name" /\ i + 1 < request.count then
                     flags.cell_name = MAIN.read_cell_name(request[i + 1])
                     i = i + 1
+                elif argument =~ "--optimise" /\ i + 1 < request.count then
+                    flags.optimisation_level = MAIN.read_optimisation_level(request[i + 1])
+                    i = i + 1
+                elif argument =~ "--cell-program" then
+                    flags.is_cell_program = true
                 elif argument =~ "--x86-base" /\ i + 1 < request.count then
                     flags.x86_base = read_x86_base(request[i + 1])
                     i = i + 1

@@ -19,7 +19,8 @@
 # GHUL_RUNTIME.
 #
 # A cell is a file, or a directory whose files are one cell that --cell-name
-# names after it. No later cell is built against a directory's cell.
+# names after it. No later cell is built against a directory's cell. A file
+# named flags in the directory holds more flags for that cell alone.
 #
 # A scenario's types.expected, where it has one, holds a line for each cell: its
 # name, and the type its .cells.json gives for the value it ends on.
@@ -240,6 +241,11 @@ check_scenario() {
         if [ -d "$source" ]; then
             named=(--cell-name "$name")
             files=("$source"/*.ghul)
+
+            if [ -f "$source/flags" ]; then
+                read -ra own < "$source/flags"
+                named+=("${own[@]}")
+            fi
         fi
 
         printf '%s\n' --target llvm "${flags[@]}" --cell-link ${#cells[@]} "${named[@]}" \
