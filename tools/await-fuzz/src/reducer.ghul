@@ -1,0 +1,117 @@
+namespace AwaitFuzz is
+    use default
+    use Concurrency.Future
+
+    /// Makes a failing test smaller while it still fails in the same way.
+    /// Each round builds many smaller tests as one program and goes on with
+    /// the smallest that fails.
+    class Reducer(settings: Settings, finding: Finding) is
+        _settings: Settings
+        _finding: Finding
+
+        init(..) is
+            _settings = settings
+            _finding = finding
+        si
+
+        reduce(test: Test) -> Future[Test] is
+            let current mut = test
+            let start mut = 0
+            write_line("reducing {test.id}, {test.node.size} nodes")
+
+            for round in 0..60 do
+                let smaller = LIST[Node]()
+                _candidates(current.node, current.node, LIST[int](), smaller)
+
+                let ordered = smaller |> sort((a: Node, b: Node) => a.size <> b.size) |> LIST()
+                if start >= (ordered.count + 59) / 60 then break fi
+
+                // Some of every size, so that a round makes as much progress as it can.
+                let step = (ordered.count + 59) / 60
+                let tests = start..ordered.count |> filter(i => (i - start) % step == 0) |> map(i => ordered[i]) |> index() |> map((i, n) => Test(i + 1, _numbered(n, test.id, i + 1))) |> LIST()
+                let program = Program(_settings, "reduce-{test.id}")
+                await program.run(tests)
+
+                let same = (program.findings ++ program.invalid) |> filter(f => f.kind =~ _finding.kind /\ f.detail_key =~ _finding.detail_key) |> map(f => f.id) |> SET()
+                let found = tests |> find(t => same.contains(t.id))
+
+                if found? then
+                    current = Test(test.id, _numbered(found.node, found.id, test.id))
+                    start = 0
+                    write_line("  {test.id}: {current.node.size} nodes")
+                else
+                    start = start + 1
+                fi
+            od
+
+            return current
+        si
+
+        // The same function under another number.
+        _numbered(node: Node, from: int, to: int) -> Node =>
+            Node(node.kind, node.text.replace("run_{from}§", "run_{to}§").replace("start_{from}§", "start_{to}§").replace("Host{from}§", "Host{to}§"), node.children)
+
+        // Every test that is `root` with one node made simpler.
+        _candidates(root: Node, node: Node, path: Collections.LIST[int], out: Collections.LIST[Node]) is
+            if node.kind == Kind.STATEMENT /\ !(node.text =~ "") then
+                out.add(root.with(path, 0, Node(Kind.STATEMENT, "", LIST[Node]())))
+
+                // The statements inside it, without it.
+                for child in node.children do
+                    if child.kind == Kind.FIXED then
+                        out.add(root.with(path, 0, child))
+                    fi
+                od
+            fi
+
+            let is_expression = node.kind != Kind.STATEMENT /\ node.kind != Kind.FIXED
+
+            if is_expression then
+                let simple = simplest(node.kind)
+
+                if node.children.count > 0 \/ !(simple =~ node.text) then
+                    for text in [simple, other(node.kind)] do
+                        if !(text =~ node.text) then out.add(root.with(path, 0, Node(node.kind, text, LIST[Node]()))) fi
+                    od
+                fi
+
+                _descendants(root, node, node, path, out)
+            fi
+
+            for (i, child) in node.children |> index() do
+                path.add(i)
+                _candidates(root, child, path, out)
+                path.remove_at(path.count - 1)
+            od
+        si
+
+        // `node` replaced by each expression of its kind directly inside it.
+        _descendants(root: Node, node: Node, at: Node, path: Collections.LIST[int], out: Collections.LIST[Node]) is
+            for child in at.children do
+                if child.kind == node.kind then
+                    if child.children.count > 0 then out.add(root.with(path, 0, child)) fi
+                else
+                    _descendants(root, node, child, path, out)
+                fi
+            od
+        si
+    si
+
+    simplest(kind: Kind) -> string =>
+        case kind
+        when Kind.INT then "1"
+        when Kind.BOOL then "true"
+        when Kind.STRING then "\"s\""
+        when Kind.OPT_INT then "some_int(1)"
+        else "good(1)"
+        esac
+
+    other(kind: Kind) -> string =>
+        case kind
+        when Kind.INT then "g.a"
+        when Kind.BOOL then "false"
+        when Kind.STRING then "g.b"
+        when Kind.OPT_INT then "none_int()"
+        else "bad(1)"
+        esac
+si

@@ -1,0 +1,148 @@
+// An assignment to several targets evaluates its value first, and then each
+// target just before it is stored to, also where a target waits, or holds a
+// `try`. Each pair of lines is the same but for the word "later".
+use default
+
+let log = Text.StringBuilder()
+
+say(s: string) is log.append(" {s}") si
+now(n: int) -> int is say("{n}"); n si
+later(n: int) -> Concurrency.Future[int] is
+    await Concurrency.sleep(1)
+    say("{n}")
+    n
+si
+
+class Host is
+    a: int public
+    b: int public
+    items: LIST[int]
+    inner: Host? public
+
+    init() is items = [0, 0, 0, 0] |> LIST() si
+
+    [i: int]: int => items[i], = v is say("[{i}]={v}"); items[i] = v si
+
+    to_string() -> string => "{a} {b} {items}"
+si
+
+class Parts(first: int, second: int) is
+    deconstruct(a: int ref, b: int ref) is
+        say("parts")
+        a! = first
+        b! = second
+    si
+si
+
+struct Point(x: int public, y: int public)
+
+get(n: int, h: Host) -> Host is say("get{n}"); h si
+get_later(n: int, h: Host) -> Concurrency.Future[Host] is
+    await Concurrency.sleep(1)
+    say("get{n}")
+    h
+si
+pair(n: int) -> (int, int) is say("pair"); (n, n + 1) si
+nested(n: int) -> (int, (int, int)) is say("nested"); (n, (n + 1, n + 2)) si
+point(n: int) -> Point is say("point"); Point(n, n + 1) si
+parts(n: int) -> Parts is say("made"); Parts(n, n + 1) si
+list_of(n: int) -> int[] is say("list"); [n, n + 1, n + 2] si
+lazily(n: int) -> int{} is
+    say("pulled")
+    yield n
+    yield n + 1
+    yield n + 2
+si
+
+check(name: string, plain: (Host) -> void, waiting: (Host) -> Concurrency.Future) -> Concurrency.Future is
+    let h = Host()
+    plain(h)
+    write_line("{name} now: {h}:{log}")
+    log.clear()
+
+    let l = Host()
+    await waiting(l)
+    write_line("{name} later: {l}:{log}")
+    log.clear()
+si
+
+await check("tuple",
+    h is (h[now(1)], h[now(2)]) = (now(3), now(4)) si,
+    h is (h[await later(1)], h[await later(2)]) = (now(3), await later(4)) si)
+await check("first only",
+    h is (h[now(1)], h[now(2)]) = (now(3), now(4)) si,
+    h is (h[await later(1)], h[now(2)]) = (now(3), now(4)) si)
+await check("last only",
+    h is (get(0, h).a, h[now(2)]) = pair(5) si,
+    h is (get(0, h).a, h[await later(2)]) = pair(5) si)
+await check("receiver",
+    h is (get(1, h).a, get(2, h).b) = pair(5) si,
+    h is ((await get_later(1, h)).a, (await get_later(2, h)).b) = pair(5) si)
+await check("nested",
+    h is (h[now(1)], (h[now(2)], h[now(3)])) = nested(5) si,
+    h is (h[await later(1)], (h[await later(2)], h[await later(3)])) = nested(5) si)
+await check("struct",
+    h is (h[now(1)], h[now(2)]) = point(5) si,
+    h is (h[await later(1)], h[await later(2)]) = point(5) si)
+await check("deconstruct",
+    h is (h[now(1)], h[now(2)]) = parts(5) si,
+    h is (h[await later(1)], h[await later(2)]) = parts(5) si)
+await check("sequence",
+    h is [h[now(1)], h[now(2)], ..] = list_of(5) si,
+    h is [h[await later(1)], h[await later(2)], ..] = list_of(5) si)
+await check("lazy sequence",
+    h is [h[now(1)], h[now(2)], ..] = lazily(5) si,
+    h is [h[await later(1)], h[await later(2)], ..] = lazily(5) si)
+await check("discarded",
+    h is [_, h[now(2)], ..] = list_of(5) si,
+    h is [_, h[await later(2)], ..] = list_of(5) si)
+await check("optional",
+    h is h.inner = Host(); (h.inner!.a, h[now(2)]) = (now(1), now(3)) si,
+    h is h.inner = Host(); (h.inner!.a, h[await later(2)]) = (now(1), now(3)) si)
+await check("depends on the value",
+    h is let i mut = 0; (i, h[i]) = pair(2) si,
+    h is let i mut = 0; (i, h[(await later(0)) + i]) = pair(2) si)
+await check("swap",
+    h is h[0] = 1; h[1] = 2; (h[now(0)], h[now(1)]) = (h[1], h[0]) si,
+    h is h[0] = 1; h[1] = 2; (h[await later(0)], h[await later(1)]) = (h[1], h[0]) si)
+
+rest_of(h: Host) -> Concurrency.Future is
+    let rest: int[] mut
+    [h[await later(1)], ..rest] = list_of(5)
+    say("{rest}")
+si
+
+rest_of_lazy(h: Host) -> Concurrency.Future is
+    let rest: int{} mut
+    [h[await later(1)], ..rest] = lazily(5)
+    say("{rest |> list()}")
+si
+
+for work in [rest_of, rest_of_lazy] do
+    let h = Host()
+    await work(h)
+    write_line("rest: {h}:{log}")
+    log.clear()
+od
+
+short(h: Host) -> Concurrency.Future is
+    try
+        [h[await later(1)], h[now(2)]] = [now(5)]
+    catch e: Ghul.Exception
+        say("did not match")
+    yrt
+si
+
+let h = Host()
+await short(h)
+write_line("too short: {h}:{log}")
+log.clear()
+
+// nothing waits here, but a `try` needs an empty stack too
+tried(h: Host) is
+    (h[now(1)], h[(let n mut = 0; try n = now(2) finally say("tried") yrt; n)]) = (now(3), now(4))
+si
+
+let t = Host()
+tried(t)
+write_line("try: {t}:{log}")

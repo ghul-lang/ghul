@@ -60,43 +60,135 @@ namespace Syntax.Process is
                 call.arguments.expressions,
                 (i: int, e: Expressions.Expression) is call.arguments.replace_element(i, e) si)
 
+            call.holds_function_value = latest >= 0
+
             if latest < 0 then
                 return
             fi
 
-            if isa Expressions.MEMBER(call.function) then
-                let mem = cast Expressions.MEMBER(call.function)
-                if !_is_await_node(mem.left) /\ !_is_spill_node(mem.left) then
-                    mem.replace_child(
-                        mem.left,
-                        Expressions.SPILL(mem.left.location, mem.left)
-                    )
-                fi
-            fi
-        si
-
-        // A store pushes its target's receiver, and an index its index,
-        // before the value it stores, so all of them are evaluated ahead
-        // of a value holding a protected region.
-        visit(assign: Statements.ASSIGNMENT) is
-            if !_contains_protected_region(assign.right) then
-                return
-            fi
-
-            if let member: Expressions.MEMBER = assign.left then
-                _wrap_unless_await(member, member.left)
-            elif let idx: Expressions.INDEX = assign.left then
-                _wrap_unless_await(idx, idx.left)
-
-                for i in Collections.LIST[Expressions.Expression](idx.indexes) do
-                    _wrap_unless_await(idx, i)
+            // Named arguments are evaluated in the order of the parameters,
+            // which isn't known yet, so any of them can come before the last
+            // one that needs an empty stack.
+            if call.argument_names? then
+                for i in 0..call.arguments.count do
+                    _spill_element(
+                        call.arguments.expressions[i],
+                        e => call.arguments.replace_element(i, e))
                 od
             fi
 
-            if !_is_spill_node(assign.right) then
+            if let mem: Expressions.MEMBER = call.function then
+                _spill_receiver(mem, mem.left)
+            fi
+        si
+
+        // The elements of a list literal, or of a matrix literal, which
+        // holds them in one.
+        visit(sequence: Expressions.SEQUENCE) is
+            _spill_elements(
+                sequence.elements.expressions,
+                (i: int, e: Expressions.Expression) is sequence.elements.replace_element(i, e) si)
+        si
+
+        // A store evaluates its target's receiver, and an index its indexes,
+        // before the value it stores.
+        visit(assign: Statements.ASSIGNMENT) is
+            if let destructuring: Expressions.DESTRUCTURING_LEFT_EXPRESSION = assign.left then
+                if _targets_need_empty_stack(destructuring) then
+                    _evaluate_targets_in_turn(destructuring)
+                    return
+                fi
+            fi
+
+            if !_needs_empty_stack(assign.right) then
+                return
+            fi
+
+            if let simple: Expressions.SIMPLE_LEFT_EXPRESSION = assign.left then
+                let target =
+                    if let ambiguous: Expressions.AMBIGUOUS_EXPRESSION = simple.expression then
+                        ambiguous.index
+                    else
+                        simple.expression
+                    fi
+
+                if let member: Expressions.MEMBER = target then
+                    _spill_receiver(member, member.left)
+                elif let idx: Expressions.INDEX = target then
+                    _spill_receiver(idx, idx.left)
+                    _spill_indexes(idx)
+                fi
+            fi
+
+            if _contains_protected_region(assign.right) /\ !_is_spill_node(assign.right) then
                 assign.replace_right(Expressions.SPILL(assign.right.location, assign.right))
             fi
         si
+
+        _targets_need_empty_stack(left: Expressions.AssignmentLeftExpression) -> bool is
+            if let destructuring: Expressions.DESTRUCTURING_LEFT_EXPRESSION = left then
+                return destructuring.elements |> Ghul.Pipes.any(e => _targets_need_empty_stack(e))
+            fi
+
+            return if let target = left.expression then _needs_empty_stack(target) else false fi
+        si
+
+        _evaluate_targets_in_turn(left: Expressions.AssignmentLeftExpression) is
+            if let destructuring: Expressions.DESTRUCTURING_LEFT_EXPRESSION = left then
+                destructuring.evaluates_targets_in_turn = true
+
+                for e in destructuring.elements do
+                    _evaluate_targets_in_turn(e)
+                od
+            fi
+        si
+
+        // The receiver of a call or a store. Where it is a struct held in a
+        // local or a field, the call or the store changes it in place, so
+        // compile-expressions leaves it where it is, and what it is read
+        // from has to be held instead: each step of a path is spilled.
+        _spill_receiver(parent: Expressions.Expression, receiver: Expressions.Expression) is
+            if isa Expressions.SELF(receiver) \/ _is_await_node(receiver) \/ _is_spill_node(receiver) then
+                return
+            fi
+
+            if let member: Expressions.MEMBER = receiver then
+                _spill_receiver(member, member.left)
+            elif let idx: Expressions.INDEX = receiver then
+                _spill_receiver(idx, idx.left)
+                _spill_indexes(idx)
+            fi
+
+            let spill = Expressions.SPILL(receiver.location, receiver)
+
+            spill.is_receiver = true
+            parent.replace_child(receiver, spill)
+        si
+
+        _spill_indexes(idx: Expressions.INDEX) is
+            for i in Collections.LIST[Expressions.Expression](idx.indexes) do
+                _spill_unless_held(idx, i)
+            od
+        si
+
+        _spill_unless_held(parent: Expressions.Expression, child: Expressions.Expression) is
+            if !_is_spill_node(child) then
+                _wrap_unless_await(parent, child)
+            fi
+        si
+
+        _spill_element(e: Expressions.Expression, replace: (Expressions.Expression) -> void) is
+            if !_is_await_node(e) /\ !_is_spill_node(e) /\ !_is_fixed(e) then
+                replace(Expressions.SPILL(e.location, e))
+            fi
+        si
+
+        // Whether `e` has the same value whenever it is evaluated, and
+        // evaluating it does nothing else.
+        _is_fixed(e: Expressions.Expression) -> bool =>
+            isa Expressions.FUNCTION(e) \/
+            isa Expressions.Literals.Literal(e) \/
+            isa Expressions.NULL(e)
 
         // Each argument is evaluated after the receiver and the arguments
         // before it, so any of them needing an empty stack spills those.
@@ -107,12 +199,7 @@ namespace Syntax.Process is
                 let index = indexes[position]
 
                 if _needs_empty_stack(index) then
-                    if !_is_await_node(idx.left) /\ !_is_spill_node(idx.left) then
-                        idx.replace_child(
-                            idx.left,
-                            Expressions.SPILL(idx.left.location, idx.left)
-                        )
-                    fi
+                    _spill_receiver(idx, idx.left)
 
                     for earlier in 0..position do
                         let before = indexes[earlier]
@@ -178,7 +265,23 @@ namespace Syntax.Process is
                 fi
             od
 
-            _spill_elements(holes, (i: int, e: Expressions.Expression) is s.replace_expression(positions[i], e) si)
+            let latest =
+                _spill_elements(holes, (i: int, e: Expressions.Expression) is s.replace_expression(positions[i], e) si)
+
+            // A hole is written before the next one is evaluated, which can
+            // change what the value holds, so its text is what is kept.
+            for i in 0..latest do
+                let hole = s.values[positions[i]]
+
+                if _is_fixed(hole.expression) then
+                    continue
+                fi
+
+                let written = cast Expressions.SPILL?(hole.expression) ?? Expressions.SPILL(hole.expression.location, hole.expression)
+
+                written.hole = hole
+                s.replace_expression(positions[i], written)
+            od
         si
 
         // Wraps every element evaluated before the last one that needs an
@@ -206,11 +309,7 @@ namespace Syntax.Process is
             let last = if _contains_protected_region(elements[latest]) then latest + 1 else latest fi
 
             for i in 0..last do
-                let e = elements[i]
-
-                if !_is_await_node(e) /\ !_is_spill_node(e) then
-                    replace(i, Expressions.SPILL(e.location, e))
-                fi
+                _spill_element(elements[i], e => replace(i, e))
             od
 
             return latest

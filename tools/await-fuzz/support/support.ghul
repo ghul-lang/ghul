@@ -1,0 +1,406 @@
+// What the generated functions call, in two forms: a name that ends in _a
+// awaits, and one that ends in _s doesn't. Both write the same trace.
+use default
+
+use Concurrency.Future
+use Ghul.Result
+
+/// The trace of the run in progress, and where it is cancelled.
+class RUN is
+    _text: Text.StringBuilder static
+    _steps: int static
+
+    /// The waits so far.
+    waits: int static public
+
+    /// The wait that cancels the run, or 0 for none.
+    cancel_at: int static public
+
+    is_cancelled: bool static public
+    scope: Concurrency.Scope? static public
+
+    start(cancel_at: int, scope: Concurrency.Scope?) static is
+        _text = Text.StringBuilder()
+        _steps = 0
+        waits = 0
+        RUN.cancel_at = cancel_at
+        RUN.scope = scope
+        is_cancelled = false
+    si
+
+    text: string static => _text.to_string()
+
+    say(line: string) static is
+        _text.append(line)
+        _text.append("\n")
+        _steps = _steps + 1
+
+        // A program that goes on for too long ends in the same place in both forms.
+        if _steps > 400 then throw EndlessException() fi
+    si
+
+    // Writes how the run ended, however long it was.
+    say_last(line: string) static is
+        _text.append(line)
+        _text.append("\n")
+    si
+
+    // Whether this wait is one that a cancelled run doesn't get past.
+    reach_wait() -> bool static is
+        waits = waits + 1
+
+        if waits == cancel_at then is_cancelled = true fi
+
+        return is_cancelled
+    si
+si
+
+class FaultException: Ghul.Exception is
+    id: int
+
+    init(id: int) is
+        super.init("fault")
+        self.id = id
+    si
+si
+
+class EndlessException: Ghul.Exception is
+    init() is super.init("endless") si
+si
+
+/// What a cancelled wait throws in the form that doesn't await.
+class StoppedException: Ghul.Exception is
+    init() is super.init("stopped") si
+si
+
+/// Names an exception in the same way in both forms and on every target.
+kind(e: Ghul.Exception) -> string =>
+    case e
+    when f: FaultException then "fault {f.id}"
+    when s: StoppedException then "cancelled"
+    when c: Concurrency.CancelledException then "cancelled"
+    when s: EndlessException then "endless"
+    when u: Ghul.UnwrapFailedException then "unwrap failed"
+    else "exception"
+    esac
+
+// The waits.
+
+wait_a() -> Future is
+    if RUN.reach_wait() then
+        if let scope = RUN.scope then scope.cancel() fi
+        // Long enough that the wait can't end before it is cancelled.
+        await Concurrency.sleep(60_000)
+        throw Ghul.Exception("a cancelled wait ended")
+    elif RUN.waits % 7 == 0 then
+        await Concurrency.sleep(1)
+    else
+        await Future.yield()
+    fi
+si
+
+wait_s() is
+    if RUN.reach_wait() then throw StoppedException() fi
+si
+
+// Leaves that wait.
+
+later_a[T](id: int, value: T) -> Future[T] is
+    RUN.say("later {id} {value}")
+    await wait_a()
+    RUN.say("later {id} ends")
+    return value
+si
+
+later_s[T](id: int, value: T) -> T is
+    RUN.say("later {id} {value}")
+    wait_s()
+    RUN.say("later {id} ends")
+    return value
+si
+
+pause_a(id: int) -> Future is
+    RUN.say("pause {id}")
+    await wait_a()
+si
+
+pause_s(id: int) is
+    RUN.say("pause {id}")
+    wait_s()
+si
+
+// Throws if `fails`, after a wait.
+risky_a[T](id: int, value: T, fails: bool) -> Future[T] is
+    RUN.say("risky {id} {value}")
+    await wait_a()
+    if fails then throw FaultException(id) fi
+    return value
+si
+
+risky_s[T](id: int, value: T, fails: bool) -> T is
+    RUN.say("risky {id} {value}")
+    wait_s()
+    if fails then throw FaultException(id) fi
+    return value
+si
+
+// Leaves whose future has completed already.
+
+ready_a[T](id: int, value: T) -> Future[T] is
+    RUN.say("ready {id} {value}")
+    return Future.from_result[T](value)
+si
+
+ready_s[T](id: int, value: T) -> T is
+    RUN.say("ready {id} {value}")
+    return value
+si
+
+// The same as later, with the value first, for a pipe.
+later_with_a[T](value: T, id: int) -> Future[T] => later_a(id, value)
+
+later_with_s[T](value: T, id: int) -> T => later_s(id, value)
+
+/// Writes a value to the trace as it is evaluated, and answers it.
+mark[T](id: int, value: T) -> T is
+    RUN.say("mark {id} {value}")
+    return value
+si
+
+same[T](value: T) -> T => value
+
+none_int() -> int? => null
+
+some_int(n: int) -> int? => n
+
+some_text(is_there: bool) -> string? => if is_there then "some" else null fi
+
+plus(a: int, b: int) -> int => a + b
+
+positive(n: int) -> int? => if n > 0 then n else null fi
+
+three(a: int, b: int, c: int) -> int => a * 5 + b * 3 + c
+
+label(a: string, n: int, b: string) -> string => "{a}<{n}>{b}"
+
+twice(n: int) -> int => n * 2
+
+half(n: int) -> int? => if n % 2 == 0 then n / 2 else null fi
+
+pick(a: int?, b: string?, c: int) -> int => (a ?? 1) + (b ?? "none").length + c
+
+union Fault: Ghul.Error is
+    BAD(id: int)
+si
+
+union OtherFault: Ghul.Error is
+    WRAPPED(cause: Fault)
+si
+
+to_other(f: Fault) -> OtherFault => OtherFault.WRAPPED(f)
+
+again(f: Fault, n: int) -> Fault =>
+    case f
+    when b: Fault.BAD then Fault.BAD(b.id * 10 + n)
+    esac
+
+good(n: int) -> Result[int, Fault] => Result.OK[int, Fault](n)
+
+bad(n: int) -> Result[int, Fault] => Result.ERROR[int, Fault](Fault.BAD(n))
+
+checked(id: int, n: int) -> Result[int, Fault] => if n % 3 == 0 then bad(id) else good(n) fi
+
+struct Point(x: int public, y: int public) is
+    // Changes the struct it is called on.
+    move(a: int, b: int) -> int is
+        x = x + a
+        y = y + b
+        return x * 10 + y
+    si
+si
+
+// The int in row 0 and column 1.
+corner(m: int[,]) -> int => m[0, 1]
+
+adder(n: int) -> (int) -> int => m => n * 10 + m
+
+class Box is
+    value: int public
+    name: string public
+    where: Point field public
+
+    /// Every change of the value replaces it.
+    work: (int) -> int public
+
+    init(value: int, name: string) is
+        self.value = value
+        self.name = name
+        where = Point(value, value + 1)
+        work = n => n + 1
+    si
+
+    add(n: int) -> int is
+        value = value + n
+        work = x => x * 2 + n
+        return value
+    si
+
+    join(a: int, s: string) -> string => "{name}:{value}:{a}:{s}"
+
+    add_a(id: int, n: int) -> Future[int] is
+        await pause_a(id)
+        value = value + n
+        work = x => x * 2 + n
+        return value
+    si
+
+    add_s(id: int, n: int) -> int is
+        pause_s(id)
+        value = value + n
+        work = x => x * 2 + n
+        return value
+    si
+
+    to_string() -> string => "Box({value}, {name}, {where.x}, {where.y})"
+si
+
+/// Writes each store to it.
+class TRACED is
+    init() is si
+    [i: int]: int => i, = v is RUN.say("store {i} {v}") si
+si
+
+/// Taken apart by a function.
+class Parts(first: int, second: int) is
+    deconstruct(a: int ref, b: int ref) is
+        RUN.say("parts {first} {second}")
+        a! = first
+        b! = second
+    si
+si
+
+pair_of(a: int, b: int) -> (int, int) => (a, b)
+
+class Resource(id: int public): Ghul.Disposable is
+    init(..) is RUN.say("open {id}") si
+    dispose() is RUN.say("dispose {id}") si
+    to_string() -> string => "resource {id}"
+si
+
+union Shape is
+    CIRCLE(radius: int)
+    PAIR(left: int, name: string)
+    NOTHING
+si
+
+numbers(id: int, count: int) -> int{} is
+    let n mut = 0
+
+    try
+        while n < count do
+            RUN.say("number {id} {n}")
+            yield n
+            n = n + 1
+        od
+    finally
+        RUN.say("numbers {id} end")
+    yrt
+si
+
+/// The inputs that every function under test gets.
+struct Inputs(a: int public, b: string public, c: int? public, d: bool public)
+
+// Runs one function in both forms and compares the traces.
+class CHECK is
+    _all: Collections.LIST[(id: int, waits: (Inputs) -> Future[string], plain: (Inputs) -> string)] static
+
+    init() static is
+        _all = Collections.LIST[(id: int, waits: (Inputs) -> Future[string], plain: (Inputs) -> string)]()
+    si
+
+    add(id: int, waits: (Inputs) -> Future[string], plain: (Inputs) -> string) static is
+        _all.add((id, waits, plain))
+    si
+
+    _plain(body: (Inputs) -> string, inputs: Inputs, cancel_at: int) -> string static is
+        RUN.start(cancel_at, null)
+
+        try
+            RUN.say_last("result {body(inputs)}")
+        catch e: Ghul.Exception
+            RUN.say_last("threw {kind(e)}")
+        yrt
+
+        return RUN.text
+    si
+
+    _waits(body: (Inputs) -> Future[string], inputs: Inputs, cancel_at: int) -> Future[string] static is
+        let scope = Concurrency.Scope()
+        RUN.start(cancel_at, if cancel_at > 0 then scope else null fi)
+
+        try
+            if cancel_at > 0 then
+                let ended = await scope.run(() => body(inputs))
+
+                if let done: Result.OK[string, Concurrency.Cancelled] = ended then
+                    RUN.say_last("result {done.value}")
+                else
+                    RUN.say_last("threw cancelled")
+                fi
+            else
+                RUN.say_last("result {await body(inputs)}")
+            fi
+        catch e: Ghul.Exception
+            RUN.say_last("threw {kind(e)}")
+        yrt
+
+        return RUN.text
+    si
+
+    // Runs the functions from number `from` in the order they were added.
+    all(from: int) -> Future static is
+        let inputs = [
+            Inputs(3, "left", null, true),
+            Inputs(4, "", 6, false)
+        ]
+
+        for (position, test) in _all |> index() do
+            if position < from then continue fi
+
+            // Written first, so that a crash or a hang says which one it was in.
+            write_line("@case {position} {test.id}")
+
+            for (which, given) in inputs |> index() do
+                let whole = _plain(test.plain, given, 0)
+                let count = RUN.waits
+                await _compare(test.id, "{which}", whole, test.waits, given, 0)
+
+                for cancel_at in [1, 2, count / 2 + 1, count] |> filter(n => n > 0 /\ n <= count) |> distinct() do
+                    await _compare(test.id, "{which} cancelled at {cancel_at}", _plain(test.plain, given, cancel_at), test.waits, given, cancel_at)
+                od
+            od
+        od
+
+        write_line("@end")
+    si
+
+    _compare(id: int, name: string, plain: string, body: (Inputs) -> Future[string], given: Inputs, cancel_at: int) -> Future static is
+        let waits = await _waits(body, given, cancel_at)
+
+        write_line("@run {name}")
+        write_line(plain.trim_end())
+
+        if !(waits =~ plain) then
+            write_line("@differs")
+            write_line(waits.trim_end())
+        fi
+    si
+si
+
+entry(args: string[]) -> Future is
+    register()
+    await CHECK.all(if args.count > 0 then int.parse(args[0]) else 0 fi)
+si
+
+/// A valid index for a list of three.
+index_of(n: int) -> int => ((n % 3) + 3) % 3

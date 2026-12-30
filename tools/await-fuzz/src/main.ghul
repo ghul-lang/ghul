@@ -1,0 +1,155 @@
+namespace AwaitFuzz is
+    use default
+    use Concurrency.Future
+
+    usage() -> string => "usage: await-fuzz <work directory> [--start <seed>] [--programs <n>] [--tests <n>] [--statements <n>] [--jobs <n>] [--targets native,wasm,dotnet] [--native-compiler <command>] [--dotnet-compiler <command>] [--optimise <0-3>] [--support <file>] [--avoid array,interpolation,conditional,finally] [--no-reduce] [--show <test>]"
+
+    entry(args: string[]) -> Future[int] is
+        if args.count == 0 then
+            write_line(usage())
+            return 2
+        fi
+
+        let option = (name: string, otherwise: string) -> string is
+            for (i, a) in args |> index() do
+                if a =~ name /\ i + 1 < args.count then return args[i + 1] fi
+            od
+
+            return otherwise
+        si
+
+        let work = IO.Path.get_full_path(args[0])
+        IO.Directory.create_directory(work)
+
+        let settings = Settings(
+            work,
+            option("--support", "support/support.ghul"),
+            option("--targets", "native,wasm,dotnet").split([',']),
+            option("--native-compiler", ""),
+            option("--dotnet-compiler", ""),
+            option("--optimise", ""))
+
+        let first = int.parse(option("--start", "1"))
+        let programs = int.parse(option("--programs", "4"))
+        let count = int.parse(option("--tests", "60"))
+        let statements = int.parse(option("--statements", "4"))
+        let jobs = int.parse(option("--jobs", "4"))
+        let reduces = !(args |> any(a => a =~ "--no-reduce"))
+        let report = Report(settings, statements, option("--avoid", "").split([',']) |> SET())
+        let next mut = first
+
+        let worker = () -> Future is
+            while next < first + programs do
+                let seed = next
+                next = next + 1
+
+                let tests = 0..count |> map(i => report.test(seed * 1000 + i)) |> LIST()
+                let program = Program(settings, "p{seed}")
+                await program.run(tests)
+                report.add(program, tests.count, seed)
+            od
+        si
+
+        await Future.when_all(0..jobs |> map(_ => worker()))
+
+        report.write_invalid()
+
+        if args |> any(a => a =~ "--show") then
+            write_line(render(report.test(int.parse(option("--show", "0"))).node, true))
+        fi
+
+        if reduces then
+            let groups = report.groups()
+            let at mut = 0
+
+            let reducer = () -> Future is
+                while at < groups.count do
+                    let finding = groups[at]
+                    at = at + 1
+                    await report.reduce(finding)
+                od
+            si
+
+            await Future.when_all(0..jobs |> map(_ => reducer()))
+        fi
+
+        return if report.findings.count > 0 then 1 else 0 fi
+    si
+
+    class Report(settings: Settings, statements: int, avoids: Collections.Set[string]) is
+        _avoids: Collections.Set[string]
+        _settings: Settings
+        _statements: int
+        _reductions: int => 2
+        _tests: int
+        _invalid: Collections.LIST[Finding]
+        findings: Collections.LIST[Finding]
+
+        init(..) is
+            _settings = settings
+            _statements = statements
+            _avoids = avoids
+            _tests = 0
+            _invalid = LIST[Finding]()
+            findings = LIST[Finding]()
+        si
+
+        test(id: int) -> Test => Test(id, Generator(id, _avoids).function(id, _statements))
+
+        add(program: Program, count: int, seed: int) is
+            _tests = _tests + count
+            _invalid.add_range(program.invalid)
+            findings.add_range(program.findings)
+
+            write_line("program {seed}: {count} tests, {program.invalid.count} invalid, {program.findings.count} findings")
+
+            for finding in program.findings do
+                write_line("  {finding.id} {finding.kind}: {finding.first_line}")
+            od
+        si
+
+        write_invalid() is
+            write_line("\n{_tests} tests, {_invalid.count} invalid, {findings.count} findings")
+
+            let counts = MAP[string, LIST[int]]()
+
+            for finding in _invalid do
+                let ids = counts[?finding.key] ?? LIST[int]()
+                ids.add(finding.id)
+                counts[finding.key] = ids
+            od
+
+            for entry in counts do
+                write_line("  {entry.value.count} {entry.key}, such as {entry.value[0]}")
+            od
+        si
+
+        // At most `_reductions` findings of each sort.
+        groups() -> Collections.List[Finding] is
+            let counts = MAP[string, int]()
+            let result = LIST[Finding]()
+
+            for finding in findings ++ _invalid do
+                let count = counts[?finding.key] ?? 0
+                counts[finding.key] = count + 1
+                if count < _reductions then result.add(finding) fi
+            od
+
+            return result
+        si
+
+        reduce(finding: Finding) -> Future is
+            let targets = _settings.targets |> filter(t => finding.kind.contains(t)) |> LIST()
+            let settings = Settings(_settings.work, _settings.support, targets, _settings.native_compiler, _settings.dotnet_compiler, _settings.optimise)
+            let small = await Reducer(settings, finding).reduce(test(finding.id))
+            let program = Program(settings, "found-{finding.id}")
+            await program.run([small])
+
+            write_line("\n==== {finding.id} {finding.kind}: {finding.first_line}\n{render(small.node, true)}")
+
+            for again in program.findings ++ program.invalid do
+                write_line("---- {again.kind}\n{again.detail}")
+            od
+        si
+    si
+si

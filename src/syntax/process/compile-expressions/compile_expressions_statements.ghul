@@ -418,7 +418,7 @@ namespace Syntax.Process is
                 return
             fi
 
-            let get_from = from.get_temp_copier(block, "destructure")
+            let get_from = _source_reader(left, from, block)
 
             values.source.value = get_from()
 
@@ -451,9 +451,7 @@ namespace Syntax.Process is
 
                 element.walk(self)
 
-                if element.value? then
-                    block.add(element.value)
-                fi
+                _add_target(left, element, block)
             od
 
             block.close()
@@ -526,13 +524,11 @@ namespace Syntax.Process is
 
                 holes.add(hole)
 
-                element.compile_expressions_state.value = hole
+                element.compile_expressions_state.value = _taken_part(left, i, hole)
 
                 element.walk(self)
 
-                if element.value? then
-                    block.add(element.value)
-                fi
+                _add_target(left, element, block)
             od
 
             block.close()
@@ -541,8 +537,77 @@ namespace Syntax.Process is
             left.compile_expressions_state.value = block
         si
 
+        // Reads the value that `left` takes apart, any number of times.
+        _source_reader(
+            left: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION,
+            from: IR.Values.Value,
+            block: IR.Values.BLOCK
+        ) -> (() -> IR.Values.Value) is
+            if !left.evaluates_targets_in_turn then
+                return from.get_temp_copier(block, "destructure")
+            fi
+
+            let held = left.held_source ?? HELD_VALUE()
+
+            left.held_source = held
+
+            let reader = hold_value(held, from)
+
+            return () => reader
+        si
+
+        // A part that is taken from the value before the first store, and is
+        // held across the evaluation of the targets.
+        _taken_part(
+            left: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION,
+            index: int,
+            part: IR.Values.Value
+        ) -> IR.Values.Value is
+            if !left.evaluates_targets_in_turn then
+                return part
+            fi
+
+            let parts = left.held_parts ?? Collections.LIST[HELD_VALUE?]()
+
+            left.held_parts = parts
+
+            while parts.count <= index do
+                parts.add(null)
+            od
+
+            let held = parts[index] ?? HELD_VALUE()
+
+            parts[index] = held
+
+            return hold_value(held, part)
+        si
+
+        // Adds the store to one target. IL generation adds it itself where the
+        // targets are evaluated in turn.
+        _add_target(
+            left: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION,
+            element: Trees.Expressions.AssignmentLeftExpression,
+            block: IR.Values.BLOCK
+        ) is
+            if !left.evaluates_targets_in_turn /\ element.value? then
+                block.add(element.value)
+            fi
+        si
+
         pre(left: Trees.Expressions.DESTRUCTURING_LEFT_EXPRESSION) -> bool is
             super.pre(left)
+
+            if let held = left.held_source then
+                held.use_site = null
+            fi
+
+            if let parts = left.held_parts then
+                for part in parts do
+                    if part? then
+                        part.use_site = null
+                    fi
+                od
+            fi
 
             let from = left.value
 
@@ -604,17 +669,15 @@ namespace Syntax.Process is
                 for i in 0..elements.count do
                     let element = elements[i]
 
-                    element.compile_expressions_state.value = arg_temps[i].load()
+                    element.compile_expressions_state.value = _taken_part(left, i, arg_temps[i].load())
 
                     element.walk(self)
 
-                    if element.value? then
-                        block.add(element.value)
-                    fi
+                    _add_target(left, element, block)
                 od
             else
                 let members = strategy.members
-                let get_from = from.get_temp_copier(block, "destructure")
+                let get_from = _source_reader(left, from, block)
 
                 for i in 0..elements.count do
                     let element = elements[i]
@@ -625,9 +688,7 @@ namespace Syntax.Process is
 
                         element.walk(self)
 
-                        if element.value? then
-                            block.add(element.value)
-                        fi
+                        _add_target(left, element, block)
                     fi
                 od
             fi

@@ -4289,15 +4289,21 @@ namespace Syntax.Process is
             // optional shape the `?.` asked for.
             if _try_coalescing_member(call)? then
                 if let original: IR.Values.COALESCE_LOAD = function_value then
+                    let is_held = call.holds_function_value
+
                     let arm_call = Call.CLOSURE(
-                        original.member_load,
+                        if is_held then
+                            _hold_function_value(call, original.present_member())
+                        else
+                            original.member_load
+                        fi,
                         result_type,
                         function_type.is_action,
                         function_generic_type,
                         call_arguments
                     )
 
-                    let rewrapped = _access.rewrap_coalesce_call(original, arm_call)
+                    let rewrapped = _access.rewrap_coalesce_call(original, arm_call, !is_held)
 
                     if rewrapped? then
                         call.compile_expressions_state.value = rewrapped
@@ -4305,7 +4311,7 @@ namespace Syntax.Process is
                     fi
                 else
                     let direct = Call.CLOSURE(
-                        function_value,
+                        _hold_function_value(call, function_value),
                         result_type,
                         function_type.is_action,
                         function_generic_type,
@@ -4328,7 +4334,7 @@ namespace Syntax.Process is
             // on the threaded subject, exactly as the named-function
             // path above does.
             if call.propagates_absence then
-                let callee = call.function.value!
+                let callee = _hold_function_value(call, call.function.value!)
 
                 let build_threaded = (from: Value) -> Value? => (
                     let threaded = Collections.LIST[Value](call_arguments)
@@ -4343,7 +4349,7 @@ namespace Syntax.Process is
                     return
                 fi
             elif call.threads_error then
-                let callee = call.function.value!
+                let callee = _hold_function_value(call, call.function.value!)
 
                 let build_threaded = (from: Value) -> Value? => (
                     let threaded = Collections.LIST[Value](call_arguments)
@@ -4361,12 +4367,44 @@ namespace Syntax.Process is
 
             call.compile_expressions_state.value =
                 Call.CLOSURE(
-                    call.function.value!,
+                    _hold_function_value(call, call.function.value!),
                     result_type,
                     function_type.is_action,
                     function_generic_type,
                     call_arguments
                 )
+        si
+
+        // The function value a call calls. An argument that suspends, or opens
+        // a protected region, can assign what the value was read from, so the
+        // value is evaluated ahead of the arguments and held. One that can't
+        // change is read where it is used.
+        _hold_function_value(call: Trees.Expressions.CALL, value: Value) -> Value is
+            let is_after_subject = call.propagates_absence \/ call.threads_error
+
+            if
+                !call.holds_function_value \/
+                (is_after_subject /\ !call.arguments_need_empty_stack) \/
+                _is_fixed_function_value(value)
+            then
+                return value
+            fi
+
+            let held = call.held_function_value ?? HELD_VALUE()
+
+            call.held_function_value = held
+
+            return _visitor.hold_value(held, value)
+        si
+
+        _is_fixed_function_value(value: Value) -> bool is
+            if let load: IR.Values.Load.LOCAL_VARIABLE = value then
+                if let local: Semantic.Symbols.Variable = load.symbol then
+                    return !local.is_mutable_marked
+                fi
+            fi
+
+            return FUNCTION_VALUES.parameter_owner_of(value)? \/ isa IR.Values.NULL(value)
         si
 
         // The MEMBER at call.function when this call selects its

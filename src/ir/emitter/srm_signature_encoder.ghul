@@ -25,6 +25,13 @@ namespace IR.Emitter is
         _string_symbol: Semantic.Symbols.Symbol?
         _object_symbol: Semantic.Symbols.Symbol?
 
+        // The member whose signature is being written, and what declares it.
+        // A type parameter of either is written at its own index: a
+        // signature is in its declaration's terms, whatever body refers to
+        // the member. Null where a closure's mapping gives the positions.
+        _member: Semantic.Symbols.Symbol?
+        _member_owner: Semantic.Scope?
+
         string_symbol: Semantic.Symbols.Symbol is
             if !_string_symbol? then
                 _string_symbol = (cast Semantic.Types.NAMED(IoC.CONTAINER.instance.innate_symbol_lookup.get_string_type())).symbol
@@ -100,6 +107,18 @@ namespace IR.Emitter is
             return null
         si
 
+        _enter_member(member: Semantic.Symbols.Symbol) is
+            _member = member
+            _member_owner = member.owner
+
+            // A closure with a frame is emitted on the frame, not on the
+            // class it was written in.
+            if let closure: Semantic.Symbols.Closure = member /\ closure.frame? then
+                _member = null
+                _member_owner = null
+            fi
+        si
+
         // A property's signature is its accessors' shape rather than its
         // own: the calling convention says PROPERTY, and an instance
         // property sets HASTHIS to match the getter it is read through.
@@ -134,6 +153,11 @@ namespace IR.Emitter is
                 closure.map_type_arguments()
             fi
 
+            let outer_member = _member
+            let outer_owner = _member_owner
+
+            _enter_member(`field)
+
             try
                 let builder = BlobBuilder(16)
 
@@ -148,6 +172,9 @@ namespace IR.Emitter is
 
                 return builder.to_array()
             finally
+                _member = outer_member
+                _member_owner = outer_owner
+
                 if closure? then
                     closure.unmap_type_arguments()
                 fi
@@ -436,9 +463,17 @@ namespace IR.Emitter is
                 closure.map_type_arguments()
             fi
 
+            let outer_member = _member
+            let outer_owner = _member_owner
+
+            _enter_member(function)
+
             try
                 return _method_signature(function)
             finally
+                _member = outer_member
+                _member_owner = outer_owner
+
                 if closure? then
                     closure.unmap_type_arguments()
                 fi
@@ -695,6 +730,9 @@ namespace IR.Emitter is
             _encode_type(encoder, type, true)
         si
 
+        _is_same(owner: object?, declared_by: object?) -> bool static =>
+            owner? /\ declared_by? /\ object.reference_equals(owner, declared_by)
+
         _encode_type(encoder: SignatureTypeEncoder, type: Semantic.Types.Type, as_class: bool) is
             // A value narrowed to some of its type's alternatives is held
             // as the type itself: a temporary that keeps the narrowed
@@ -735,7 +773,13 @@ namespace IR.Emitter is
                 // parameters were declared — a state machine's MoveNext,
                 // a closure's frame — reaches them at a position the
                 // lowering assigns, rather than at their own index.
-                if let position = generic_argument.emitted_position then
+                let parameter = Semantic.Symbols.TYPE_PARAMETER_KEY.of(generic_argument)
+
+                if _is_same(parameter.owner, _member_owner) then
+                    encoder.generic_type_parameter(parameter.index)
+                elif _is_same(parameter.owner, _member) then
+                    encoder.generic_method_type_parameter(parameter.index)
+                elif let position = generic_argument.emitted_position then
                     if position.is_class_level then
                         encoder.generic_type_parameter(position.index)
                     else

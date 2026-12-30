@@ -1,0 +1,689 @@
+namespace AwaitFuzz is
+    use default
+
+    // A name in scope: a local variable, a parameter's member or a field.
+    struct Name(text: string public, kind: Kind public, is_mutable: bool public)
+
+    /// Writes one function from a seed. The same seed always gives the same one.
+    class Generator is
+        _random: Ghul.Random
+        _names: Collections.LIST[Name]
+        _functions: Collections.LIST[string]
+
+        // The locals that hold a function and are assigned again.
+        _changing: Collections.LIST[string]
+        _boxes: Collections.LIST[string]
+        _lists: Collections.LIST[string]
+        _next_id: int
+        _next_name: int
+        _can_wait: bool
+        _loops: Collections.LIST[string]
+        _in_method: bool
+        _returns_result: bool
+
+        // Which known faults to keep out of the programs.
+        _avoids: Collections.Set[string]
+
+        init(seed: int, avoids: Collections.Set[string]) is
+            _avoids = avoids
+            _random = Ghul.Random(seed)
+            _names = LIST[Name]()
+            _functions = LIST[string]()
+            _changing = LIST[string]()
+            _boxes = LIST[string]()
+            _lists = LIST[string]()
+            _loops = LIST[string]()
+            _next_id = 0
+            _next_name = 0
+            _can_wait = true
+            _in_method = false
+            _returns_result = false
+        si
+
+        /// The declaration of test `id`, in both forms.
+        function(id: int, statements: int) -> Node is
+            _names.add(Name("g.a", Kind.INT, false))
+            _names.add(Name("g.b", Kind.STRING, false))
+            _names.add(Name("g.c", Kind.OPT_INT, false))
+            _names.add(Name("g.d", Kind.BOOL, false))
+
+            _in_method = _chance(45)
+
+            if !_in_method then
+                return _node(Kind.FIXED, "run_{id}§(g: Inputs) -> ‹string› is\n$\nsi\n\nstart_{id}§(g: Inputs) -> ‹string› => run_{id}§(g)\n", [_body(statements)])
+            fi
+
+            _names.add(Name("_base", Kind.INT, false))
+            _names.add(Name("total", Kind.INT, true))
+
+            let generic = _chance(35)
+            let parameters = if generic then "[T]" else "" fi
+            let arguments = if generic then "[string]" else "" fi
+            let item = if generic then "T" else "string" fi
+
+            return _node(
+                Kind.FIXED,
+                "class Host{id}§{parameters} is\n_base: int\n_item: {item}\ntotal: int public\n\ninit(base: int, item: {item}) is\n_base = base\n_item = item\ntotal = 1\nsi\n\ntag(n: int) -> int is\nRUN.say(\"tag {{n}} {{_base}} {{_item}}\")\nreturn n + _base\nsi\n\napply(n: int, work: (int) -> int) -> int => work(n) + _base\n\nslow§(id: int, n: int) -> ‹int› is\n^pause§(id)\ntotal = total + 1\nreturn n + total\nsi\n\nrun§(g: Inputs) -> ‹string› is\n$\nsi\nsi\n\nstart_{id}§(g: Inputs) -> ‹string› => Host{id}§{arguments}(g.a, g.b).run§(g)\n",
+                [_body(statements)])
+        si
+
+        _body(statements: int) -> Node is
+            let list = _statements(statements, 3)
+            let shown = _names |> filter(n => n.kind == Kind.INT \/ n.kind == Kind.STRING \/ n.kind == Kind.BOOL) |> map(n => "{{{n.text}}}") |> join(" ")
+            let boxes = _boxes |> map(b => "{{{b}}}") |> join(" ")
+            let lists = _lists |> map(b => "{{{b}}}") |> join(" ")
+
+            return _node(Kind.FIXED, "$\nreturn \"{shown} {boxes} {lists}\"", [list])
+        si
+
+        _chance(percent: int) -> bool => _random.next(100) < percent
+
+        _id() -> int is
+            _next_id = _next_id + 1
+            return _next_id
+        si
+
+        _name(prefix: string) -> string is
+            _next_name = _next_name + 1
+            return "{prefix}{_next_name}"
+        si
+
+        _node(kind: Kind, text: string, children: Collections.Iterable[Node]) -> Node => Node(kind, text, children |> LIST())
+
+        _leaf(kind: Kind, text: string) -> Node => _node(kind, text, LIST[Node]())
+
+        // Runs `body` and then forgets the names it added.
+        _scoped(body: () -> Node) -> Node is
+            let names = _names.count
+            let functions = _functions.count
+            let changing = _changing.count
+            let boxes = _boxes.count
+            let lists = _lists.count
+            let result = body()
+
+            _names.remove_range(names, _names.count - names)
+            _functions.remove_range(functions, _functions.count - functions)
+            _changing.remove_range(changing, _changing.count - changing)
+            _boxes.remove_range(boxes, _boxes.count - boxes)
+            _lists.remove_range(lists, _lists.count - lists)
+
+            return result
+        si
+
+        // Runs `body` where nothing can wait: a catch or finally clause.
+        _without_waits(body: () -> Node) -> Node is
+            let could = _can_wait
+            _can_wait = false
+            let result = _scoped(body)
+            _can_wait = could
+
+            return result
+        si
+
+        // Runs `body` for a function inside this one: loops outside it are out of reach.
+        _inside_function(waits: bool, body: () -> Node) -> Node is
+            let could = _can_wait
+            let loops = _loops
+            let returned = _returns_result
+            _can_wait = waits
+            _loops = LIST[string]()
+            let result = _scoped(body)
+            _can_wait = could
+            _loops = loops
+            _returns_result = returned
+
+            return result
+        si
+
+        _text_of(kind: Kind) -> string =>
+            case kind
+            when Kind.INT then "int"
+            when Kind.BOOL then "bool"
+            when Kind.STRING then "string"
+            when Kind.OPT_INT then "int?"
+            else "Result[int, Fault]"
+            esac
+
+        _any_kind() -> Kind => [Kind.INT, Kind.INT, Kind.INT, Kind.BOOL, Kind.STRING, Kind.OPT_INT, Kind.RESULT][_random.next(7)]
+
+        // Expressions.
+
+        _of(kind: Kind, depth: int) -> Node is
+            if depth <= 0 then return _simple(kind) fi
+
+            if _chance(38) then return _call(kind, depth) fi
+            if _chance(14) then return _choice(kind, depth) fi
+
+            return case kind
+                when Kind.INT then _int(depth)
+                when Kind.BOOL then _bool(depth)
+                when Kind.STRING then _string(depth)
+                when Kind.OPT_INT then _optional(depth)
+                else _result(depth)
+                esac
+        si
+
+        _simple(kind: Kind) -> Node is
+            let found = _names |> filter(n => n.kind == kind) |> LIST()
+
+            if found.count > 0 /\ _chance(65) then
+                return _leaf(kind, found[_random.next(found.count)].text)
+            fi
+
+            return literal(kind)
+        si
+
+        /// The simplest expression of a kind.
+        literal(kind: Kind) -> Node =>
+            case kind
+            when Kind.INT then _leaf(kind, "{_random.next(9)}")
+            when Kind.BOOL then _leaf(kind, if _chance(50) then "true" else "false" fi)
+            when Kind.STRING then _leaf(kind, "\"s{_random.next(9)}\"")
+            when Kind.OPT_INT then _leaf(kind, if _chance(50) then "none_int()" else "some_int({_random.next(9)})" fi)
+            else _leaf(kind, if _chance(50) then "good({_random.next(9)})" else "bad({_random.next(9)})" fi)
+            esac
+
+        // A call that writes to the trace.
+        _call(kind: Kind, depth: int) -> Node is
+            if !_can_wait then return _node(kind, "mark({_id()}, $)", [_of(kind, depth - 1)]) fi
+
+            return case _random.next(12)
+                when 0, 1, 2, 3, 4, 5 then _node(kind, "(^later§({_id()}, $))", [_of(kind, depth - 1)])
+                when 6 then _node(kind, "(^ready§({_id()}, $))", [_of(kind, depth - 1)])
+                when 7 then _node(kind, "(^risky§({_id()}, $, $))", [_of(kind, depth - 1), _of(Kind.BOOL, 0)])
+                when 8 then _node(kind, "(^($ |> later_with§({_id()})))", [_of(kind, depth - 1)])
+                else _node(kind, "mark({_id()}, $)", [_of(kind, depth - 1)])
+                esac
+        si
+
+        // An element of an array literal, `at` from the start.
+        _element(kind: Kind, depth: int) -> Node =>
+            if _avoids.contains("array") then _without_waits(() => _of(kind, depth)) else _of(kind, depth) fi
+
+        // A value inside an interpolated string.
+        _part(kind: Kind, depth: int) -> Node =>
+            if _avoids.contains("interpolation") then _without_waits(() => _of(kind, depth)) else _of(kind, depth) fi
+
+        // An operand that is evaluated only if an earlier one says so.
+        _right(kind: Kind, depth: int) -> Node =>
+            if _avoids.contains("conditional") then _without_waits(() => _of(kind, depth)) else _of(kind, depth) fi
+
+        // An expression that evaluates some of its parts.
+        _choice(kind: Kind, depth: int) -> Node is
+            let d = depth - 1
+
+            case _random.next(9)
+            when 0, 1 then
+                return _node(kind, "(if $ then $ else $ fi)", [_of(Kind.BOOL, d), _of(kind, d), _of(kind, d)])
+            when 2 then
+                return _node(kind, "(case $ when 3 then $ when 4, 5 then $ else $ esac)", [_of(Kind.INT, d), _of(kind, d), _of(kind, d), _of(kind, d)])
+            when 3 then
+                let name = _name("v")
+                let from = _any_kind()
+                let value = _of(from, d)
+
+                return _scoped(() is
+                    _names.add(Name(name, from, false))
+                    return _node(kind, "(let {name} = $; $)", [value, _of(kind, d)])
+                si)
+            when 4 then
+                let name = _name("v")
+                let value = _of(Kind.OPT_INT, d)
+                let some = _scoped(() is
+                    _names.add(Name(name, Kind.INT, false))
+                    return _of(kind, d)
+                si)
+
+                return _node(kind, "(if let {name} = $ then $ else $ fi)", [value, some, _of(kind, d)])
+            when 5 then
+                let name = _name("v")
+                let value = _of(Kind.RESULT, d)
+                let some = _scoped(() is
+                    _names.add(Name("{name}.value", Kind.INT, false))
+                    return _of(kind, d)
+                si)
+
+                return _node(kind, "(case $ when {name}: Result.OK[int, Fault] then $ when f{name}: Result.ERROR[int, Fault] then $ esac)", [value, some, _of(kind, d)])
+            when 6 then
+                return _node(kind, "(case ($, $) when (true, 1) then $ when (_, 3) then $ else $ esac)", [_of(Kind.BOOL, d), _of(Kind.INT, d), _of(kind, d), _of(kind, d), _of(kind, d)])
+            when 7 then
+                let name = _name("n")
+                let count = _random.next(4)
+                let test = _scoped(() is
+                    _names.add(Name(name, Kind.INT, false))
+                    return _node(Kind.FIXED, "if $ then break $ fi", [_of(Kind.BOOL, d), _of(if kind == Kind.OPT_INT then Kind.INT else kind fi, d)])
+                si)
+
+                if kind == Kind.OPT_INT then
+                    return _node(kind, "(for {name} in numbers({_id()}, {count}) do $ od)", [test])
+                fi
+
+                return _node(kind, "((for {name} in numbers({_id()}, {count}) do $ od) ?? $)", [test, _right(kind, d)])
+            else
+                return _node(kind, "same($)", [_of(kind, d)])
+            esac
+        si
+
+        _int(depth: int) -> Node is
+            let d = depth - 1
+            let of = (kind: Kind) => _of(kind, d)
+
+            case _random.next(26)
+            when 0, 1 then return _node(Kind.INT, "($ + $)", [of(Kind.INT), of(Kind.INT)])
+            when 2 then return _node(Kind.INT, "($ - $ * 2)", [of(Kind.INT), of(Kind.INT)])
+            when 3, 4 then return _node(Kind.INT, "three($, $, $)", [of(Kind.INT), of(Kind.INT), of(Kind.INT)])
+            when 5, 6 then return _node(Kind.INT, "($ ?? $)", [of(Kind.OPT_INT), _right(Kind.INT, d)])
+            when 7 then return _node(Kind.INT, "($ ?? $)", [of(Kind.RESULT), _right(Kind.INT, d)])
+            when 8 then return _node(Kind.INT, "$!", [of(Kind.OPT_INT)])
+            when 9 then return _node(Kind.INT, "$!", [of(Kind.RESULT)])
+            when 10 then return _node(Kind.INT, "pick($, $, $)", [of(Kind.OPT_INT), of(Kind.STRING), of(Kind.INT)])
+            when 11 then return _node(Kind.INT, "($).length", [of(Kind.STRING)])
+            when 12 then return _node(Kind.INT, "([$, $, $] |> sum())", [_element(Kind.INT, d), _element(Kind.INT, d), _element(Kind.INT, d)])
+            when 13 then return _node(Kind.INT, "Box($, $).add($)", [of(Kind.INT), of(Kind.STRING), of(Kind.INT)])
+            when 14 then return _node(Kind.INT, "Point($, $).y", [of(Kind.INT), of(Kind.INT)])
+            when 20 then return _node(Kind.INT, "corner([$, $; $, 4])", [_element(Kind.INT, d), _element(Kind.INT, d), _element(Kind.INT, d)])
+            when 21 then return _node(Kind.INT, "adder($)($)", [of(Kind.INT), of(Kind.INT)])
+            when 24 then
+                // The argument can replace the function that is called.
+                if _boxes.count > 0 then return _node(Kind.INT, "{_boxes[_random.next(_boxes.count)]}.work($)", [of(Kind.INT)]) fi
+
+                return _node(Kind.INT, "pair_of($, $).`1", [of(Kind.INT), of(Kind.INT)])
+            when 25 then
+                if _changing.count > 0 then
+                    let f = _changing[_random.next(_changing.count)]
+
+                    if _chance(60) then return _node(Kind.INT, "{f}($)", [of(Kind.INT)]) fi
+
+                    return _node(Kind.INT, "({f} = adder($); $)", [of(Kind.INT), of(Kind.INT)])
+                fi
+
+                return _node(Kind.INT, "adder($)($)", [of(Kind.INT), of(Kind.INT)])
+            when 22, 23 then
+                if _boxes.count > 0 then return _node(Kind.INT, "{_boxes[_random.next(_boxes.count)]}.where.move($, $)", [of(Kind.INT), of(Kind.INT)]) fi
+
+                return _node(Kind.INT, "three($, 2, $)", [of(Kind.INT), of(Kind.INT)])
+            when 15, 16 then
+                if _functions.count > 0 then
+                    let f = _functions[_random.next(_functions.count)]
+
+                    if !f.starts_with("^") \/ _can_wait then return _node(Kind.INT, "({f}($))", [of(Kind.INT)]) fi
+                fi
+
+                let name = _name("p")
+                let inside = _inside_function(false, () is
+                    _names.add(Name(name, Kind.INT, false))
+                    return _of(Kind.INT, d)
+                si)
+
+                return _node(Kind.INT, "([$, $] |> map({name} => $) |> sum())", [_element(Kind.INT, d), _element(Kind.INT, d), inside])
+            when 17 then
+                if _boxes.count > 0 then
+                    let box = _boxes[_random.next(_boxes.count)]
+
+                    if !_can_wait \/ _chance(40) then return _node(Kind.INT, "{box}.add($)", [of(Kind.INT)]) fi
+
+                    return _node(Kind.INT, "(^{box}.add§({_id()}, $))", [of(Kind.INT)])
+                fi
+
+                return _node(Kind.INT, "(-$)", [of(Kind.INT)])
+            when 18 then
+                if _lists.count > 0 then return _node(Kind.INT, "{_lists[_random.next(_lists.count)]}[index_of($)]", [of(Kind.INT)]) fi
+
+                return _node(Kind.INT, "[$, $, $][index_of($)]", [_element(Kind.INT, d), _element(Kind.INT, d), _element(Kind.INT, d), of(Kind.INT)])
+            else
+                if _in_method then
+                    // A literal in a literal that uses `self` and the outer
+                    // one's parameter.
+                    if _chance(30) then
+                        let outer = _name("p")
+                        let inner = _name("q")
+                        let inside = _inside_function(false, () is
+                            _names.add(Name(outer, Kind.INT, false))
+                            _names.add(Name(inner, Kind.INT, false))
+                            return _of(Kind.INT, d)
+                        si)
+
+                        // One passed to a pipe is compiled in place, and
+                        // one held in a local isn't.
+                        if _chance(60) then
+                            let held = _name("f")
+
+                            // The inner literal then holds nothing but the
+                            // outer one's parameter.
+                            if _chance(50) then
+                                return _node(Kind.INT, "(let {held} = ({outer}: int) => apply({outer}, {inner} => tag({outer} + {inner} * 2)); {held}($))", [of(Kind.INT)])
+                            fi
+
+                            return _node(Kind.INT, "(let {held} = ({outer}: int) => apply({outer}, {inner} => tag({outer} + {inner} * $)); {held}(1))", [inside])
+                        fi
+
+                        return _node(Kind.INT, "([$, 2] |> map({outer} => ([1, {outer}] |> map({inner} => tag({outer} + {inner} * $)) |> sum())) |> sum())", [_element(Kind.INT, d), inside])
+                    fi
+
+                    if !_can_wait \/ _chance(50) then return _node(Kind.INT, "tag($)", [of(Kind.INT)]) fi
+
+                    return _node(Kind.INT, "(^slow§({_id()}, $))", [of(Kind.INT)])
+                fi
+
+                return _node(Kind.INT, "($, $).`1", [of(Kind.BOOL), of(Kind.INT)])
+            esac
+        si
+
+        _bool(depth: int) -> Node is
+            let d = depth - 1
+            let of = (kind: Kind) => _of(kind, d)
+
+            return case _random.next(12)
+                when 0, 1, 2 then _node(Kind.BOOL, "($ /\\ $)", [of(Kind.BOOL), _right(Kind.BOOL, d)])
+                when 3, 4, 5 then _node(Kind.BOOL, "($ \\/ $)", [of(Kind.BOOL), _right(Kind.BOOL, d)])
+                when 6 then _node(Kind.BOOL, "(!$)", [of(Kind.BOOL)])
+                when 7 then _node(Kind.BOOL, "($?)", [of(Kind.OPT_INT)])
+                when 8 then _node(Kind.BOOL, "($?)", [of(Kind.RESULT)])
+                when 9 then _node(Kind.BOOL, "($ =~ $)", [of(Kind.STRING), of(Kind.STRING)])
+                when 10 then _node(Kind.BOOL, "($ == $)", [of(Kind.INT), of(Kind.INT)])
+                else _node(Kind.BOOL, "($ < $)", [of(Kind.INT), of(Kind.INT)])
+                esac
+        si
+
+        _string(depth: int) -> Node is
+            let d = depth - 1
+            let of = (kind: Kind) => _of(kind, d)
+
+            return case _random.next(9)
+                when 0, 1, 2 then _node(Kind.STRING, "\"{{$}}:{{$}}\"", [_part(_any_kind(), d), _part(_any_kind(), d)])
+                when 3 then _node(Kind.STRING, "label($, $, $)", [of(Kind.STRING), of(Kind.INT), of(Kind.STRING)])
+                when 4 then _node(Kind.STRING, "Box($, $).join($, $)", [of(Kind.INT), of(Kind.STRING), of(Kind.INT), of(Kind.STRING)])
+                when 5 then _node(Kind.STRING, "($?.to_string() ?? $)", [of(Kind.OPT_INT), _right(Kind.STRING, d)])
+                when 6 then _node(Kind.STRING, "($).to_string()", [of(Kind.INT)])
+                when 7 then _node(Kind.STRING, "$.replace($, $)", [of(Kind.STRING), _leaf(Kind.STRING, "\"s\""), of(Kind.STRING)])
+                else _node(Kind.STRING, "(some_text($)?.replace(\"s\", $) ?? $)", [of(Kind.BOOL), _right(Kind.STRING, d), _right(Kind.STRING, d)])
+                esac
+        si
+
+        _optional(depth: int) -> Node is
+            let d = depth - 1
+            let of = (kind: Kind) => _of(kind, d)
+
+            return case _random.next(6)
+                when 0 then _node(Kind.OPT_INT, "half($)", [of(Kind.INT)])
+                when 1 then _node(Kind.OPT_INT, "($ &|> twice())", [of(Kind.OPT_INT)])
+                when 2 then _node(Kind.OPT_INT, "($ &|> plus($))", [of(Kind.OPT_INT), _right(Kind.INT, d)])
+                when 3 then _node(Kind.OPT_INT, "($ ?? $)", [of(Kind.OPT_INT), _right(Kind.OPT_INT, d)])
+                when 4 then _node(Kind.OPT_INT, "(if $ then $ else null fi)", [of(Kind.BOOL), of(Kind.INT)])
+                else _node(Kind.OPT_INT, "some_int($)", [of(Kind.INT)])
+                esac
+        si
+
+        _result(depth: int) -> Node is
+            let d = depth - 1
+            let of = (kind: Kind) => _of(kind, d)
+
+            return case _random.next(7)
+                when 0 then _node(Kind.RESULT, "good($)", [of(Kind.INT)])
+                when 1, 2 then _node(Kind.RESULT, "checked({_id()}, $)", [of(Kind.INT)])
+                when 3 then _node(Kind.RESULT, "($ &|> twice())", [of(Kind.RESULT)])
+                when 4 then _node(Kind.RESULT, "($ ||> again($))", [of(Kind.RESULT), _right(Kind.INT, d)])
+                when 5 then _node(Kind.RESULT, "($ &|> plus($) ||> again($))", [of(Kind.RESULT), _right(Kind.INT, d), _right(Kind.INT, d)])
+                else _node(Kind.RESULT, "($ &|> plus($))", [of(Kind.RESULT), _right(Kind.INT, d)])
+                esac
+        si
+
+        // Statements.
+
+        _statements(count: int, depth: int) -> Node is
+            let list = LIST[Node]()
+
+            for _ in 0..count do
+                list.add(_statement(depth))
+            od
+
+            return _node(Kind.FIXED, repeat("$", list.count) |> join("\n"), list)
+        si
+
+        // The statements of a block inside another.
+        _block(depth: int) -> Node => _scoped(() => _statements(1 + _random.next(3), depth - 1))
+
+        _statement(depth: int) -> Node is
+            let e = 1 + _random.next(3)
+
+            if depth <= 0 \/ _chance(45) then return _plain_statement(e) fi
+
+            case _random.next(15)
+            when 0, 1 then
+                return _node(Kind.STATEMENT, "if $ then\n$\nelse\n$\nfi", [_of(Kind.BOOL, e), _block(depth), _block(depth)])
+            when 2 then
+                return _node(Kind.STATEMENT, "if $ then\n$\nelif $ then\n$\nfi", [_of(Kind.BOOL, e), _block(depth), _of(Kind.BOOL, e), _block(depth)])
+            when 3 then
+                let name = _name("k")
+                let test = _right(Kind.BOOL, e)
+
+                return _node(Kind.STATEMENT, "let {name} mut = 0\nwhile {name} < {1 + _random.next(3)} /\\ $ do\n{name} = {name} + 1\n$\nod", [test, _loop(name, depth)])
+            when 4, 5 then
+                let name = _name("n")
+                let label = _name("outer")
+
+                return _node(Kind.STATEMENT, "{label}: for {name} in numbers({_id()}, $) do\n$\nod", [_leaf(Kind.INT, "{1 + _random.next(3)}"), _labelled_loop(name, label, depth)])
+            when 6 then
+                let name = _name("n")
+
+                return _node(Kind.STATEMENT, "for {name} in [$, $] do\n$\nod", [_element(Kind.INT, e), _element(Kind.INT, e), _loop(name, depth)])
+            when 7, 8 then
+                return _node(Kind.STATEMENT, "try\n$\ncatch e: FaultException\nRUN.say(\"caught {{e.id}}\")\n$\nfinally\nRUN.say(\"finally {_id()}\")\n$\nyrt", [_block(depth), _without_waits(() => _statements(1, 0)), _without_waits(() => if _avoids.contains("finally") then _inside_function(false, () => _statements(1, 0)) else _statements(1, 0) fi)])
+            when 9 then
+                return _node(Kind.STATEMENT, "try\n$\ncatch e: Ghul.Exception\nRUN.say(\"caught {{kind(e)}}\")\nyrt", [_block(depth)])
+            when 10 then
+                let name = _name("r")
+
+                return _node(Kind.STATEMENT, "do\nlet {name} = use $\n$\nbreak\nod", [_resource(), _outside_loops(depth)])
+            when 11 then
+                let name = _name("v")
+                let value = _of(Kind.OPT_INT, e)
+                let some = _scoped(() is
+                    _names.add(Name(name, Kind.INT, false))
+                    return _statements(1 + _random.next(2), depth - 1)
+                si)
+
+                return _node(Kind.STATEMENT, "if let {name} = $ /\\ $ then\n$\nelse\n$\nfi", [value, _right(Kind.BOOL, 1), some, _block(depth)])
+            when 12 then
+                let counter = _name("k")
+                let name = _name("v")
+                let body = _loop(name, depth)
+
+                return _node(Kind.STATEMENT, "let {counter} mut = {1 + _random.next(3)}\nwhile let {name} = {if _can_wait then "^later§({_id()}, positive({counter}))" else "positive({counter})" fi} do\n{counter} = {counter} - 1\n$\nod", [body])
+            when 13 then
+                return _node(Kind.STATEMENT, "case $\nwhen 1 then\n$\nwhen 3, 4 then\n$\nelse\n$\nesac", [_of(Kind.INT, e), _block(depth), _block(depth), _block(depth)])
+            else
+                return _local_function(depth)
+            esac
+        si
+
+        _resource() -> Node =>
+            if _can_wait then
+                _leaf(Kind.FIXED, if _chance(50) then "^later§({_id()}, Resource({_id()}))" else "Resource({_id()})" fi)
+            else
+                _leaf(Kind.FIXED, "Resource({_id()})")
+            fi
+
+        _loop(name: string, depth: int) -> Node => _labelled_loop(name, "", depth)
+
+        _labelled_loop(name: string, label: string, depth: int) -> Node =>
+            _scoped(() is
+                _names.add(Name(name, Kind.INT, false))
+                _loops.add(label)
+                let result = _statements(1 + _random.next(3), depth - 1)
+                _loops.remove_at(_loops.count - 1)
+                return result
+            si)
+
+        // The body of a loop that runs once: a `continue` in it would never end.
+        _outside_loops(depth: int) -> Node is
+            let loops = _loops
+            _loops = LIST[string]()
+            let result = _block(depth)
+            _loops = loops
+
+            return result
+        si
+
+        _local_function(depth: int) -> Node is
+            let name = _name("f")
+            let parameter = _name("p")
+            let waits = _can_wait /\ _chance(80)
+
+            if _chance(35) then
+                // One that leaves early with an error.
+                let inside = _inside_function(waits, () is
+                    _names.add(Name(parameter, Kind.INT, false))
+                    let first = _name("v")
+                    let value = _of(Kind.RESULT, 2)
+                    _names.add(Name(first, Kind.INT, false))
+                    return _node(Kind.FIXED, "let {first} = $!\n$\nreturn good($)", [value, _statements(1, 1), _of(Kind.INT, 2)])
+                si)
+                let result = _name("v")
+                let argument = _of(Kind.INT, 2)
+                _names.add(Name(result, Kind.RESULT, false))
+
+                return if waits then
+                    _node(Kind.STATEMENT, "{name}({parameter}: int) -> ‹Result[int, Fault]› is\n$\nsi\nlet {result} = ^{name}($)", [inside, argument])
+                else
+                    _node(Kind.STATEMENT, "{name}({parameter}: int) -> Result[int, Fault] is\n$\nsi\nlet {result} = {name}($)", [inside, argument])
+                fi
+            fi
+
+            let inside = _inside_function(waits, () is
+                _names.add(Name(parameter, Kind.INT, false))
+                return _node(Kind.FIXED, "$\nreturn $", [_statements(1 + _random.next(2), depth - 1), _of(Kind.INT, 2)])
+            si)
+
+            _functions.add(if waits then "^{name}" else name fi)
+
+            let type = if waits then "‹int›" else "int" fi
+
+            return if _chance(50) then
+                _node(Kind.STATEMENT, "{name}({parameter}: int) -> {type} is\n$\nsi", [inside])
+            else
+                _node(Kind.STATEMENT, "let {name} = ({parameter}: int) -> {type} is\n$\nsi", [inside])
+            fi
+        si
+
+        _plain_statement(e: int) -> Node is
+            case _random.next(23)
+            when 0, 1, 2, 3 then
+                let kind = _any_kind()
+                let name = _name("v")
+                let value = _of(kind, e)
+                _names.add(Name(name, kind, false))
+
+                return _node(Kind.STATEMENT, "let {name}: {_text_of(kind)} = $", [value])
+            when 4, 5 then
+                let kind = _any_kind()
+                let name = _name("m")
+                let value = _of(kind, e)
+                _names.add(Name(name, kind, true))
+
+                return _node(Kind.STATEMENT, "let {name}: {_text_of(kind)} mut = $", [value])
+            when 6, 7, 8, 9 then
+                let targets = _names |> filter(n => n.is_mutable) |> LIST()
+
+                if targets.count > 0 then
+                    let target = targets[_random.next(targets.count)]
+
+                    if target.kind == Kind.INT /\ _chance(50) then
+                        return _node(Kind.STATEMENT, "{target.text} = {target.text} + $", [_of(Kind.INT, e)])
+                    fi
+
+                    return _node(Kind.STATEMENT, "{target.text} = $", [_of(target.kind, e)])
+                fi
+
+                return _say(e)
+            when 10 then
+                let name = _name("b")
+                let result = _node(Kind.STATEMENT, "let {name} = Box($, $)", [_of(Kind.INT, e), _of(Kind.STRING, e)])
+                _boxes.add(name)
+
+                return result
+            when 11 then
+                let name = _name("l")
+                let result = _node(Kind.STATEMENT, "let {name} = [$, $, $] |> LIST()", [_element(Kind.INT, e), _element(Kind.INT, e), _element(Kind.INT, e)])
+                _lists.add(name)
+
+                return result
+            when 12 then
+                if _boxes.count > 0 then
+                    let box = _boxes[_random.next(_boxes.count)]
+                    let member = ["value", "where.x"][_random.next(2)]
+
+                    return _node(Kind.STATEMENT, "{box}.{member} = {box}.{member} + $", [_of(Kind.INT, e)])
+                fi
+
+                return _say(e)
+            when 13 then
+                if _lists.count > 0 then
+                    return _node(Kind.STATEMENT, "{_lists[_random.next(_lists.count)]}[index_of($)] = $", [_of(Kind.INT, e), _of(Kind.INT, e)])
+                fi
+
+                return _say(e)
+            when 14 then
+                let a = _name("v")
+                let b = _name("v")
+                let result = _node(Kind.STATEMENT, "let ({a}, {b}) = ($, $)", [_of(Kind.INT, e), _of(Kind.STRING, e)])
+                _names.add(Name(a, Kind.INT, false))
+                _names.add(Name(b, Kind.STRING, false))
+
+                return result
+            when 15 then
+                if _loops.count > 0 then
+                    let label = _loops[_random.next(_loops.count)]
+
+                    return _node(Kind.STATEMENT, "if $ then\n{if _chance(50) then "break" else "continue" fi} {label}\nfi", [_of(Kind.BOOL, e)])
+                fi
+
+                return _say(e)
+            when 16 then
+                return _node(Kind.STATEMENT, "if $ then\nthrow FaultException($)\nfi", [_of(Kind.BOOL, e), _of(Kind.INT, 1)])
+            when 20 then
+                let name = _name("c")
+                let result = _node(Kind.STATEMENT, "let {name} mut = adder($)\nRUN.say(\"{{{name}($)}}\")", [_of(Kind.INT, e), _of(Kind.INT, 0)])
+                _changing.add(name)
+
+                return result
+            when 21, 22 then
+                return _several_targets(e)
+            when 17 then
+                if _can_wait then return _leaf(Kind.STATEMENT, "^pause§({_id()})") fi
+
+                return _say(e)
+            else
+                return _say(e)
+            esac
+        si
+
+        // An assignment to several targets, from each kind of value that can be taken apart.
+        _several_targets(e: int) -> Node =>
+            case _random.next(6)
+            when 0, 1 then _node(Kind.STATEMENT, "($, $) = ($, $)", [_target(e), _target(e), _of(Kind.INT, e), _of(Kind.INT, e)])
+            when 2 then _node(Kind.STATEMENT, "($, ($, $)) = ($, pair_of($, $))", [_target(e), _target(e), _target(e), _of(Kind.INT, e), _of(Kind.INT, e), _of(Kind.INT, e)])
+            when 3 then _node(Kind.STATEMENT, "($, $) = Parts($, $)", [_target(e), _target(e), _of(Kind.INT, e), _of(Kind.INT, e)])
+            when 4 then _node(Kind.STATEMENT, "[$, $] = [$, $]", [_target(e), _target(e), _element(Kind.INT, e), _element(Kind.INT, e)])
+            else _node(Kind.STATEMENT, "[$, $, ..] = numbers({_id()}, $)", [_target(e), _target(e), _of(Kind.INT, e)])
+            esac
+
+        _target(e: int) -> Node is
+            let locals = _names |> filter(n => n.is_mutable /\ n.kind == Kind.INT) |> LIST()
+
+            case _random.next(4)
+            when 0 then
+                if locals.count > 0 then return _leaf(Kind.STATEMENT, locals[_random.next(locals.count)].text) fi
+            when 1 then
+                if _boxes.count > 0 then return _leaf(Kind.STATEMENT, "{_boxes[_random.next(_boxes.count)]}.value") fi
+            when 2 then
+                if _lists.count > 0 then return _node(Kind.STATEMENT, "{_lists[_random.next(_lists.count)]}[index_of($)]", [_of(Kind.INT, e)]) fi
+            else
+            esac
+
+            return _node(Kind.STATEMENT, "TRACED()[$]", [_of(Kind.INT, e)])
+        si
+
+        _say(e: int) -> Node => _node(Kind.STATEMENT, "RUN.say(\"{_id()} {{$}}\")", [_of(_any_kind(), e)])
+    si
+si
