@@ -7,9 +7,6 @@ Looks for async functions that give another result than the same code without
 to be the same, and the same on every target. A program holds many functions, so
 one build tests many of them.
 
-The functions don't jump out of a `finally` with `break`, `continue` or `return`:
-the targets differ there (#4745).
-
 It isn't part of CI. Run it by hand after a change to how `await`, async function
 literals or generators are compiled.
 
@@ -24,8 +21,9 @@ out/native/await-fuzz ~/.cache/await-fuzz --start 1 --programs 4 --tests 60 --ta
 - `--native-compiler` and `--dotnet-compiler` name the compiler to test. The native
   one also builds for wasm. Without them, `ghul build` chooses.
 - `--avoid` leaves out waits that a compiler is known to get wrong: `array` (in an
-  array literal), `interpolation`, and `conditional` (on the right of `/\`, `\/`,
-  `??` and in the arguments of `&|>` and `||>`).
+  array literal), `interpolation`, `conditional` (on the right of `/\`, `\/`, `??`
+  and in the arguments of `&|>` and `||>`), and `finally` (a jump out of a
+  `finally`).
 - `--show <test>` prints one function.
 - `--no-reduce` skips the reduction. Without it, up to two findings of each sort
   are made as small as they can be while they still fail, with a build for each
