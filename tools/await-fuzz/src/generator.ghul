@@ -9,6 +9,9 @@ namespace AwaitFuzz is
         _random: Ghul.Random
         _names: Collections.LIST[Name]
         _functions: Collections.LIST[string]
+
+        // The locals that hold a function and are assigned again.
+        _changing: Collections.LIST[string]
         _boxes: Collections.LIST[string]
         _lists: Collections.LIST[string]
         _next_id: int
@@ -26,6 +29,7 @@ namespace AwaitFuzz is
             _random = Ghul.Random(seed)
             _names = LIST[Name]()
             _functions = LIST[string]()
+            _changing = LIST[string]()
             _boxes = LIST[string]()
             _lists = LIST[string]()
             _loops = LIST[string]()
@@ -92,12 +96,14 @@ namespace AwaitFuzz is
         _scoped(body: () -> Node) -> Node is
             let names = _names.count
             let functions = _functions.count
+            let changing = _changing.count
             let boxes = _boxes.count
             let lists = _lists.count
             let result = body()
 
             _names.remove_range(names, _names.count - names)
             _functions.remove_range(functions, _functions.count - functions)
+            _changing.remove_range(changing, _changing.count - changing)
             _boxes.remove_range(boxes, _boxes.count - boxes)
             _lists.remove_range(lists, _lists.count - lists)
 
@@ -262,7 +268,7 @@ namespace AwaitFuzz is
             let d = depth - 1
             let of = (kind: Kind) => _of(kind, d)
 
-            case _random.next(24)
+            case _random.next(26)
             when 0, 1 then return _node(Kind.INT, "($ + $)", [of(Kind.INT), of(Kind.INT)])
             when 2 then return _node(Kind.INT, "($ - $ * 2)", [of(Kind.INT), of(Kind.INT)])
             when 3, 4 then return _node(Kind.INT, "three($, $, $)", [of(Kind.INT), of(Kind.INT), of(Kind.INT)])
@@ -277,6 +283,21 @@ namespace AwaitFuzz is
             when 14 then return _node(Kind.INT, "Point($, $).y", [of(Kind.INT), of(Kind.INT)])
             when 20 then return _node(Kind.INT, "corner([$, $; $, 4])", [_element(Kind.INT, d), _element(Kind.INT, d), _element(Kind.INT, d)])
             when 21 then return _node(Kind.INT, "adder($)($)", [of(Kind.INT), of(Kind.INT)])
+            when 24 then
+                // The argument can replace the function that is called.
+                if _boxes.count > 0 then return _node(Kind.INT, "{_boxes[_random.next(_boxes.count)]}.work($)", [of(Kind.INT)]) fi
+
+                return _node(Kind.INT, "pair_of($, $).`1", [of(Kind.INT), of(Kind.INT)])
+            when 25 then
+                if _changing.count > 0 then
+                    let f = _changing[_random.next(_changing.count)]
+
+                    if _chance(60) then return _node(Kind.INT, "{f}($)", [of(Kind.INT)]) fi
+
+                    return _node(Kind.INT, "({f} = adder($); $)", [of(Kind.INT), of(Kind.INT)])
+                fi
+
+                return _node(Kind.INT, "adder($)($)", [of(Kind.INT), of(Kind.INT)])
             when 22, 23 then
                 if _boxes.count > 0 then return _node(Kind.INT, "{_boxes[_random.next(_boxes.count)]}.where.move($, $)", [of(Kind.INT), of(Kind.INT)]) fi
 
@@ -546,7 +567,7 @@ namespace AwaitFuzz is
         si
 
         _plain_statement(e: int) -> Node is
-            case _random.next(20)
+            case _random.next(23)
             when 0, 1, 2, 3 then
                 let kind = _any_kind()
                 let name = _name("v")
@@ -620,6 +641,14 @@ namespace AwaitFuzz is
                 return _say(e)
             when 16 then
                 return _node(Kind.STATEMENT, "if $ then\nthrow FaultException($)\nfi", [_of(Kind.BOOL, e), _of(Kind.INT, 1)])
+            when 20 then
+                let name = _name("c")
+                let result = _node(Kind.STATEMENT, "let {name} mut = adder($)\nRUN.say(\"{{{name}($)}}\")", [_of(Kind.INT, e), _of(Kind.INT, 0)])
+                _changing.add(name)
+
+                return result
+            when 21, 22 then
+                return _several_targets(e)
             when 17 then
                 if _can_wait then return _leaf(Kind.STATEMENT, "^pause§({_id()})") fi
 
@@ -627,6 +656,32 @@ namespace AwaitFuzz is
             else
                 return _say(e)
             esac
+        si
+
+        // An assignment to several targets, from each kind of value that can be taken apart.
+        _several_targets(e: int) -> Node =>
+            case _random.next(6)
+            when 0, 1 then _node(Kind.STATEMENT, "($, $) = ($, $)", [_target(e), _target(e), _of(Kind.INT, e), _of(Kind.INT, e)])
+            when 2 then _node(Kind.STATEMENT, "($, ($, $)) = ($, pair_of($, $))", [_target(e), _target(e), _target(e), _of(Kind.INT, e), _of(Kind.INT, e), _of(Kind.INT, e)])
+            when 3 then _node(Kind.STATEMENT, "($, $) = Parts($, $)", [_target(e), _target(e), _of(Kind.INT, e), _of(Kind.INT, e)])
+            when 4 then _node(Kind.STATEMENT, "[$, $] = [$, $]", [_target(e), _target(e), _element(Kind.INT, e), _element(Kind.INT, e)])
+            else _node(Kind.STATEMENT, "[$, $, ..] = numbers({_id()}, $)", [_target(e), _target(e), _of(Kind.INT, e)])
+            esac
+
+        _target(e: int) -> Node is
+            let locals = _names |> filter(n => n.is_mutable /\ n.kind == Kind.INT) |> LIST()
+
+            case _random.next(4)
+            when 0 then
+                if locals.count > 0 then return _leaf(Kind.STATEMENT, locals[_random.next(locals.count)].text) fi
+            when 1 then
+                if _boxes.count > 0 then return _leaf(Kind.STATEMENT, "{_boxes[_random.next(_boxes.count)]}.value") fi
+            when 2 then
+                if _lists.count > 0 then return _node(Kind.STATEMENT, "{_lists[_random.next(_lists.count)]}[index_of($)]", [_of(Kind.INT, e)]) fi
+            else
+            esac
+
+            return _node(Kind.STATEMENT, "TRACED()[$]", [_of(Kind.INT, e)])
         si
 
         _say(e: int) -> Node => _node(Kind.STATEMENT, "RUN.say(\"{_id()} {{$}}\")", [_of(_any_kind(), e)])

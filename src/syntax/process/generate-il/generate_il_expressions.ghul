@@ -35,15 +35,24 @@ namespace Syntax.Process is
                 _walk_conditional_operand(
                     operand,
                     () is
+                        _emit_held_function_value(call)
+
                         for i in first..arguments.count do
                             arguments[i].walk(self)
                         od
                     si)
             else
+                _emit_held_function_value(call)
                 call.arguments.walk(self)
             fi
 
             return true
+        si
+
+        _emit_held_function_value(call: Trees.Expressions.CALL) is
+            if let held = call.held_function_value then
+                _emit_held(held)
+            fi
         si
 
         visit(call: Trees.Expressions.CALL) is
@@ -279,30 +288,37 @@ namespace Syntax.Process is
                     operand_value
                 fi
 
+            spill_wrapper.value = _evaluate_ahead(held, spill.spill_field, "spill")
+        si
+
+        // Evaluates a held value here, where the stack is empty, and gives its
+        // uses a load of where it is kept.
+        _emit_held(held: HELD_VALUE) is
+            if let use_site = held.use_site, value = use_site.value then
+                use_site.value = _evaluate_ahead(value, held.frame_field, "held")
+            fi
+        si
+
+        _evaluate_ahead(value: Value, frame_field: Semantic.Symbols.Field?, name: string) -> Value is
             let casm = _current_async_state_machine
 
             // Outside an async body nothing suspends, so the value only
             // has to be off the stack while a protected region opens,
             // and a local holds it.
-            if !casm? \/ current_function != casm.function \/ !spill.spill_field? then
-                spill_wrapper.value = IR.TEMP(current_block, "spill", held).load()
-                return
+            if !casm? \/ current_function != casm.function \/ !frame_field? then
+                return IR.TEMP(current_block, name, value).load()
             fi
 
             let frame = casm.frame
 
-            assert frame? else "async state machine has no frame at spill emission"
+            assert frame? else "async state machine has no frame where a value is held"
 
-            let spill_field = spill.spill_field
+            add(_build_frame_field_store(frame, frame_field, value))
 
-            assert spill_field? else "spill has no frame field at IL generation"
-
-            add(_build_frame_field_store(frame, spill_field, held))
-
-            spill_wrapper.value =
+            return
                 IR.Values.Load.INSTANCE_FIELD(
                     IR.Values.Load.REFERENCE_SELF(frame, frame.type),
-                    spill_field
+                    frame_field
                 )
         si
 
