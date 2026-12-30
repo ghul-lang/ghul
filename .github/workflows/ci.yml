@@ -91,6 +91,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
       pull-requests: read
 
     steps:
@@ -177,9 +178,8 @@ jobs:
     # the whole suite at all. It is false on a release build that carries a
     # pull request's artefacts, and on a nightly run with nothing new to test.
     #
-    # On a pull request: the latest published version that is actually
-    # downloadable from NuGet (skipping a release still propagating), and
-    # the whole suite - nothing is optional. A pull request into main also
+    # On a pull request: the latest version published to GitHub's NuGet
+    # feed, and the whole suite - nothing is optional. A pull request into main also
     # packs the release, so it records the tree it tested - the checkout is
     # the request merged with main - for the release build to check
     # against.
@@ -206,20 +206,6 @@ jobs:
       run: |
         set -euo pipefail
 
-        # nuget.org's answers are retried where it errors or times out, and
-        # each is read whole before jq sees it, so an outage fails this step
-        # rather than reading as an empty or unlisted version list.
-        fetch() {
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 120 "$@"
-        }
-
-        # The status of a package download, retried on server errors and
-        # timeouts but not on 404, which is the answer a version that can't
-        # be downloaded gives.
-        package_status() {
-          curl -sI -o /dev/null -w '%{http_code}' --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 120 "$1"
-        }
-
         # The native compilers the merged pull request's run built and
         # tested: the llvm lineage's stage 2 for each platform.
         carry_llvm() {
@@ -231,33 +217,21 @@ jobs:
           done
         }
 
+        # The newest compiler in this organization's NuGet feed on GitHub, which
+        # has a release as soon as it is published; nuget.org can take hours
+        # to list it. The answer is read whole before jq sees it, so an outage
+        # fails this step. To take a withdrawn version out of use, delete it
+        # from the ghul.compiler package on GitHub.
         resolve_latest() {
-          local index versions v registration status
-          index=$(fetch https://api.nuget.org/v3-flatcontainer/ghul.compiler/index.json)
-          versions=$(jq -r '.versions | reverse | .[]' <<<"${index}")
-          for v in ${versions}; do
-            case "${v}" in *-*) continue ;; esac
-            # Skip versions unlisted on nuget.org (e.g. a withdrawn or
-            # mis-numbered release). Unlisted versions remain in the
-            # flat-container index and stay downloadable, so without this check
-            # the resolver would keep selecting the highest such version forever.
-            registration=$(fetch --compressed "https://api.nuget.org/v3/registration5-gz-semver2/ghul.compiler/${v}.json")
-            jq -e '.listed' >/dev/null <<<"${registration}" || continue
-            status=$(package_status "https://api.nuget.org/v3-flatcontainer/ghul.compiler/${v}/ghul.compiler.${v}.nupkg")
-            case "${status}" in
-              200)
-                printf '%s' "${v}"
-                return 0
-                ;;
-              404) ;;
-              *)
-                echo "nuget.org answered ${status} for ghul.compiler ${v}" >&2
-                return 1
-                ;;
-            esac
-          done
-          echo "no downloadable ghul.compiler version found" >&2
-          return 1
+          local index version
+          index=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 120 \
+            -K - https://nuget.pkg.github.com/ghul-lang/download/ghul.compiler/index.json <<<"user = \"x:${GH_TOKEN}\"")
+          version=$(jq -r '.versions[] | select(contains("-") | not)' <<<"${index}" | sort -V | tail -n 1)
+          if [ -z "${version}" ]; then
+            echo "no released ghul.compiler version found" >&2
+            return 1
+          fi
+          printf '%s' "${version}"
         }
 
         compiler=""
@@ -532,6 +506,10 @@ jobs:
 
     timeout-minutes: 30
 
+    permissions:
+      contents: read
+      packages: read
+
     steps:
     - uses: actions/checkout@v7
       with:
@@ -552,11 +530,20 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: gh release download "${{ needs.version.outputs.tag }}" --repo "${{ github.repository }}" --pattern "ghul.compiler.${{ needs.version.outputs.package }}.nupkg" --dir nupkg
 
+    # From GitHub's NuGet feed, which has a release before nuget.org does. The
+    # feed is in a configuration file of its own, because NuGet fails on a
+    # source that refuses it any package, and the other tools come from
+    # nuget.org.
     - name: Install the bootstrap compiler
       if: needs.version.outputs.nightly != 'true'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
+        config="$RUNNER_TEMP/github-feed.config"
+        echo '<configuration />' > "$config"
+        dotnet nuget add source https://nuget.pkg.github.com/ghul-lang/index.json --name github --username "$GITHUB_ACTOR" --password "$GITHUB_TOKEN" --store-password-in-clear-text --configfile "$config"
         for attempt in 1 2 3 4 5; do
-          if dotnet tool update --local ghul.compiler --allow-downgrade --version ${{ needs.version.outputs.compiler }}; then
+          if dotnet tool update --local ghul.compiler --allow-downgrade --version ${{ needs.version.outputs.compiler }} --configfile "$config"; then
             exit 0
           fi
           echo "install attempt ${attempt} failed; retrying in 15s..."
