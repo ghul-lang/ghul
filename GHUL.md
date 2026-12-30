@@ -2046,6 +2046,13 @@ finally
 yrt
 ```
 
+You can leave a `finally` early with `return`, `break` or `continue`, or with a failed `!` that returns its error. What happens depends on what was in progress when the `finally` started:
+
+- A `return`, `break` or `continue` in progress is replaced. For example, a `return 2` in the `finally` replaces a `return 1` in the `try`.
+- An exception in progress is not replaced. It continues after the `finally`.
+
+If the `finally` runs to its end, what was in progress continues. If there are more enclosing `finally` clauses, each of them runs too.
+
 `throw` can also be the whole body of an expression-bodied function, property or indexer. Use this for a placeholder for code that is not written yet:
 
 ```ghul
