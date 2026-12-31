@@ -36,6 +36,21 @@ You name the cells on the command line in that same order, and that order is eac
 
 A build with `--cells` or `--session` also writes each cell's importable names next to the output, as `<stem>.cells.json`. The file has one entry for each cell. Each entry holds the cell's namespace name, and the public types, global functions and global variables that a later cell can write after `use cellK.`, listed under `exports`. The names of the global functions are also listed under `functions`, because a later cell can import a function from every cell that defines it. Underscore names are included, because a later cell of the same session can use them. A host that cannot read an assembly from the build builds its prelude from this file.
 
+The entry also describes each global function, with its overloads, under `signatures`. With this, a host can complete a call, or make one from words that you type:
+
+```json
+{"name":"copy","label":"copy(from: string, count: int) -> void","doc":"Copies a file.","parameters":[
+  {"name":"from","type":"string","sequence":false,"attributes":["Files.FilePath"]},
+  {"name":"count","type":"int","sequence":false,"attributes":[]}]}
+```
+
+- `label` is the function's signature, and `doc` is its `///` comment. The compiler leaves `doc` out if the function doesn't have a comment.
+- `type` is `string`, `object`, `bool`, `int`, `long`, `single`, `double` or `decimal`. For any other type it is `other`. The type of an optional parameter is given without the `?`.
+- `sequence` is `true` if you can pass an array literal, as you can for `string[]` or `string{}`. `type` is then the type of its elements.
+- `attributes` lists the attributes on the parameter by their classes' full names, with the namespace.
+
+`--report-namespace <name>` adds an entry for the namespace `<name>` of a library that the cells use. It comes before the cells' entries, and doesn't include underscore names. You can give the option more than once.
+
 When a cell declares a type again that an earlier cell declared, its entry also lists that type under `replaced`, with the earlier cells' exports that still use the earlier definition under `users`, as in `"replaced":[{"name":"Shape","users":["area","shapes"]}]`. A host uses this to tell you which earlier definitions still work with the old type. The entry doesn't have `replaced` when the cell doesn't declare any earlier type again.
 
 `--session` builds the cells as `--cells` does, and adds what a cell's code needs to stay correct while later cells are added. A session keeps its earlier cells in use while it adds later cells. Each cell was written against the hierarchy that the cells before it declared. So the compiler makes a closed-hierarchy decision in a cell's code over the alternatives that those earlier cells declare. A `case` that covers every alternative that its cell could see is exhaustive. The else edge of an `isa` test narrows to the one alternative left.
@@ -69,7 +84,7 @@ The cells are compiled against the cells before them only for these closed-hiera
 - A cell that only defines things doesn't have an entry to run, and the compiler doesn't report a missing entry.
 - A cell's final expression is not returned as an exit status. When the final expression has a value, the entry writes the value to standard output as `Ghul.inspect` shows it. The value follows one byte U+0002 at the start of a line, and is followed by a newline. A host or front end finds the value by that mark.
 - If the host asks for the session feature `counted-value`, the entry instead writes these in one write: U+0005, the value's length in UTF-16 code units as ten decimal digits, a colon, the value, and a newline. The host reads exactly that many code units, so the value can span lines, and output from a thread that the cell started can't appear inside it.
-- The cell's entry in `<stem>.cells.json` also has a `type`, which is the type of that value as ghūl source writes it, such as `"type":"int[]"`. The compiler leaves it out if the final expression doesn't have a value, if the value is a function, or if the only type the expression has is `object?`.
+- The cell's entry in `<stem>.cells.json` also has a `type`, which is the type of that value as ghūl source writes it, such as `"type":"int[]"`. The compiler leaves it out if the final expression doesn't have a value, if the value is a function, or if the only type the expression has is `object?`. If the declaration of that type has attributes, the entry also lists their classes' full names, as in `"value_attributes":["Files.Listing"]`. For an optional type, these are the attributes of the type without the `?`.
 - A source library that the cells share, such as ghul-runtime, is not a cell. A cell includes the parts of the library that it uses and that the cells before it don't define, and uses the earlier cells' copies of the rest. So a library class, and a generic type instantiated with the same type arguments, are one type in every cell.
 - With `--llvm-output`, the compiler writes the names of the shared definitions that a cell includes to `<cell>.symbols`, in the same directory as the cell's output. `<cell>` is the cell's source file name without its extension. When the compiler builds a later cell into that directory, it reads the earlier cells' files to find out what is already loaded. If a file is missing, the compiler includes those definitions again, and the first copy that was loaded is the one used.
 

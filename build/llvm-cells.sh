@@ -295,7 +295,8 @@ check_scenario() {
     if [ -f "$dir/types.expected" ]; then
         for source in "${loaded[@]}"; do
             name="$(basename "$source" .ghul)"
-            echo "$name $(grep -o "{\"cell\":\"$name\"[^}]*}" "$work/$name.cells.json" | sed -nE 's/.*"type":"(([^"\\]|\\.)*)".*/\1/p')" | sed 's/ $//'
+            # The parameters in the report have types too. Only the cell's own follows a list.
+            echo "$name $(sed -nE "s/.*\{\"cell\":\"$name\"//; s/\{\"cell\":.*//; s/.*\],\"type\":\"(([^\"\\\\]|\\\\.)*)\".*/\1/p" "$work/$name.cells.json")" | sed 's/ $//'
         done > "$work/types.out"
 
         if ! diff -u "$dir/types.expected" "$work/types.out" > "$work/types.diff"; then
