@@ -42,6 +42,8 @@
 # reflection.
 #
 # Up to four scenarios are built at once, or as many as GHUL_CELLS_JOBS says.
+# One that takes longer than five minutes, or GHUL_CELLS_LIMIT seconds, is
+# stopped and fails, saying what it was doing.
 #
 # With GHUL_CELLS_CAPTURE set, a scenario that runs writes what it printed as
 # its run.expected, to be read before it is committed.
@@ -81,6 +83,43 @@ cells_of() {
     find "$1" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d \) | sort
 }
 
+limit="${GHUL_CELLS_LIMIT:-300}"
+
+# Says what the check that is running does next, for one that is stopped.
+doing() {
+    echo "$1" > "$doing"
+}
+
+# Runs the function given after a check's name, and stops it and every process
+# it started if it is still going after the limit.
+within_limit() {
+    local name="$1" check watch status
+    shift
+    doing="$scratch/$name.doing"
+    doing "starting"
+
+    # With job control on, each of these leads a process group.
+    set -m
+    "$@" &
+    check=$!
+    { sleep "$limit"; touch "$scratch/$name.stopped"; kill -KILL -- "-$check"; } > /dev/null 2>&1 &
+    watch=$!
+    set +m
+
+    wait "$check" 2> /dev/null
+    status=$?
+
+    kill -KILL -- "-$watch" 2> /dev/null
+    wait "$watch" 2> /dev/null
+
+    if [ -e "$scratch/$name.stopped" ]; then
+        echo "FAILED: $name: stopped after $limit s, while $(cat "$doing")" >&2
+        return 1
+    fi
+
+    return "$status"
+}
+
 # Builds a scenario's cells again through a fork server, and compares each
 # module and its .symbols and .cells.json with the ones a separate process
 # wrote. Every cell is built in the directory the first build used, so that the
@@ -90,6 +129,7 @@ check_fork_server() {
     shift
 
     mkdir -p "$work/alone"
+    doing "building the cells through a fork server"
 
     for source in "$@"; do
         name="$(basename "$source" .ghul)"
@@ -148,6 +188,8 @@ check_fork_server_recovers() {
     exec 3> "$work/requests" 4< "$work/replies"
 
     for step in good bad changed restored; do
+        doing "building the $step cell"
+
         case "$step" in
             changed) echo "// changed" >> "$source" ;;
             restored) cp "$work/unchanged.ghul" "$source" ;;
@@ -187,6 +229,7 @@ check_fork_server_reflects() {
     printf '%s\n' --target llvm --reached-library-bodies --llvm-output "$work/reflects.ll" --llvm-no-link \
         -o "$work/reflects.out" "@$scratch/libraries.rsp" "$work/reflects.ghul" > "$work/reflects.rsp"
 
+    doing "building the program"
     echo "$work/reflects.rsp" | "${compiler[@]}" --fork-server --target llvm --reached-library-bodies --llvm-no-link \
         -o "$work/server.out" "@$scratch/libraries.rsp" > "$work/server.log" 2>&1
 
@@ -202,11 +245,11 @@ check_fork_server_reflects() {
 failures=0
 
 if [ ${#scenarios[@]} -eq 0 ]; then
-    if [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server_recovers; then
+    if [[ "${compiler[0]}" != dotnet ]] && ! within_limit "fork server" check_fork_server_recovers; then
         failures=1
     fi
 
-    if [[ "${compiler[0]}" != dotnet ]] && ! check_fork_server_reflects; then
+    if [[ "${compiler[0]}" != dotnet ]] && ! within_limit "fork server with rtti" check_fork_server_reflects; then
         failures=$((failures + 1))
     fi
 
@@ -252,6 +295,7 @@ check_scenario() {
             --llvm-output "$work/$name.ll" --llvm-no-link -o "$work/$name.out" \
             "@$scratch/libraries.rsp" "${cells[@]}" "${files[@]}" > "$work/$name.rsp"
 
+        doing "building $name"
         compiled=true
         "${compiler[@]}" "@$work/$name.rsp" > "$work/$name.compile" 2>&1 || compiled=false
 
@@ -330,6 +374,7 @@ check_scenario() {
         fi
     fi
 
+    doing "running the cells"
     "$host" "${objects[@]}" > "$work/run.out" 2> "$work/run.err"
     status=$?
 
@@ -358,7 +403,7 @@ for scenario in "${scenarios[@]}"; do
         wait -n || true
     done
 
-    { check_scenario "$scenario" > "$scratch/$scenario.log" 2>&1 && touch "$scratch/$scenario.passed"; } &
+    { within_limit "$scenario" check_scenario "$scenario" > "$scratch/$scenario.log" 2>&1 && touch "$scratch/$scenario.passed"; } &
 done
 
 wait
