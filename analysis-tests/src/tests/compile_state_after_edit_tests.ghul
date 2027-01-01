@@ -1,0 +1,142 @@
+namespace Analysis.Tests is
+    use Collections.LIST;
+
+    use Analysis.Protocol.ANALYSER_PROCESS;
+    use Analysis.Protocol.DIAGNOSTIC;
+    use Analysis.Protocol.EDIT_FILE;
+    use Analysis.Protocol.Response;
+
+    use Assertions;
+
+    // A build's last check finds what the walk over a body left without a
+    // type. An edit walks bodies again outside a build, and has to report the
+    // same errors, once each, and drop them when the source is put right.
+    class COMPILE_STATE_AFTER_EDIT_TESTS is
+        init() is si
+
+        PICK: string => "pick.ghul"
+        OTHER: string => "other.ghul"
+
+        GOOD: string => "let found: string? = null"
+
+        BAD: string =>
+            "let found = if is_on then (BUTTONS |> find(b => b.key =~ key) |> map(b => b.fn_key)) else null fi"
+
+        source_with(statement: string) -> string =>
+            [
+                "use default",
+                "struct Button(key: string public, fn_key: string? public);",
+                "BUTTONS: Button[] => [Button(\"a\", null)]",
+                "pick(key: string, is_on: bool) is",
+                "    {statement}",
+                "    write_line(found ?? key)",
+                "si",
+                "unrelated() is",
+                "    write_line(\"unrelated\")",
+                "si",
+                "pick(\"a\", true)",
+                ""
+            ] |> string("\n")
+
+        other_with(value: string) -> string =>
+            [
+                "namespace Other is",
+                "    count() -> int is",
+                "        let result: int = {value};",
+                "        return result;",
+                "    si",
+                "si",
+                ""
+            ] |> string("\n")
+
+        next_errors(analyser: ANALYSER_PROCESS) -> LIST[DIAGNOSTIC] is
+            let response = analyser.read_response()
+
+            assert isa Response.DIAGNOSTICS(response) else "expected a diagnostics response, got '{response.get_type().name}'"
+
+            return LIST[DIAGNOSTIC](user_diagnostics_of(response) |> Ghul.Pipes.filter(d => d.severity == 1))
+        si
+
+        edit(analyser: ANALYSER_PROCESS, path: string, source: string) -> LIST[DIAGNOSTIC] is
+            analyser.send_edit(path, source)
+
+            return next_errors(analyser)
+        si
+
+        compile(analyser: ANALYSER_PROCESS) -> LIST[DIAGNOSTIC] is
+            analyser.send_compile()
+
+            return next_errors(analyser)
+        si
+
+        are_clean(errors: LIST[DIAGNOSTIC], what: string) is
+            are_equal(0, errors.count, diagnostics_summary(what, errors))
+        si
+
+        is_one_uninferred(errors: LIST[DIAGNOSTIC], what: string) is
+            are_equal(1, errors.count, diagnostics_summary(what, errors))
+            is_true(errors[0].message.contains("cannot infer type here"), diagnostics_summary(what, errors))
+        si
+
+        @test()
+        an_edit_that_leaves_a_literal_without_a_type__reports_it_once() is
+            let use analyser = ANALYSER_PROCESS()
+
+            are_clean(edit(analyser, PICK, source_with(GOOD)), "first edit")
+            are_clean(compile(analyser), "first compile")
+
+            is_one_uninferred(edit(analyser, PICK, source_with(BAD)), "the edit")
+            is_one_uninferred(compile(analyser), "the compile after it")
+            is_one_uninferred(compile(analyser), "a second compile")
+        si
+
+        @test()
+        an_edit_that_gives_the_literal_a_type__drops_the_error() is
+            let use analyser = ANALYSER_PROCESS()
+
+            edit(analyser, PICK, source_with(BAD))
+            is_one_uninferred(compile(analyser), "first compile")
+
+            are_clean(edit(analyser, PICK, source_with(GOOD)), "the edit")
+            are_clean(compile(analyser), "the compile after it")
+        si
+
+        @test()
+        an_edit_to_another_body__keeps_the_error() is
+            let use analyser = ANALYSER_PROCESS()
+
+            edit(analyser, PICK, source_with(BAD))
+            is_one_uninferred(compile(analyser), "first compile")
+
+            let edited = source_with(BAD).replace("write_line(\"unrelated\")", "write_line(\"edited\")")
+
+            is_one_uninferred(edit(analyser, PICK, edited), "the edit")
+            is_one_uninferred(compile(analyser), "the compile after it")
+        si
+
+        // As in a build, the check waits until other errors are gone, in
+        // whichever file they are.
+        @test()
+        an_error_in_another_file__holds_the_error_back_until_it_is_fixed() is
+            let use analyser = ANALYSER_PROCESS()
+
+            analyser.send_edit_files([
+                EDIT_FILE(PICK, source_with(GOOD)),
+                EDIT_FILE(OTHER, other_with("\"text\""))
+            ])
+
+            next_errors(analyser)
+            compile(analyser)
+
+            let held_back = edit(analyser, PICK, source_with(BAD))
+
+            is_false(
+                held_back |> Ghul.Pipes.any(d => d.message.contains("cannot infer type here")),
+                diagnostics_summary("the edit with an error elsewhere", held_back)
+            )
+
+            edit(analyser, OTHER, other_with("1"))
+            is_one_uninferred(compile(analyser), "the compile after the other file is fixed")
+        si
+    si
+si

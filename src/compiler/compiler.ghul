@@ -32,6 +32,13 @@ namespace Compiler is
         _has_rewalked_library: bool
         _verify_compile_state_had_errors: bool
 
+        // Files whose bodies have been walked since verify-compile-state last
+        // checked them, or that it left unchecked because of other errors.
+        _unverified_files: Collections.SET[string]
+
+        // The errors verify-compile-state has reported that still stand.
+        _compile_state_errors: Collections.SET[Logging.DIAGNOSTIC_MESSAGE]
+
         is_full_compile_needed: bool public
 
         // True when the declaration-level state - symbols, ancestries,
@@ -83,6 +90,8 @@ namespace Compiler is
             container = IoC.CONTAINER.instance
             logger = container.logger
             _effects_stale_files = Collections.SET[string]()
+            _unverified_files = Collections.SET[string]()
+            _compile_state_errors = Collections.SET[Logging.DIAGNOSTIC_MESSAGE]()
 
             // Nothing has been compiled yet, so expression-level state is
             // certainly absent: a compile request against this fresh state
@@ -251,9 +260,12 @@ namespace Compiler is
             _verify_compile_state_pass = add_pass(
                 build_passes,
                 "verify-compile-state",
-                () -> void is _verify_compile_state_had_errors = logger.any_errors; container.extern_callbacks.clear() si,
+                () -> void is
+                    container.extern_callbacks.clear()
+                    _start_verifying(_has_errors_before_verifying())
+                si,
                 (source_file) -> bool => verify_compile_state_pass(source_file),
-                () -> void is si
+                () -> void => _finish_verifying()
             )
 
             _verify_compile_state_pass.advances_milestone = false
@@ -1223,6 +1235,7 @@ namespace Compiler is
         compile_expressions_only(source_file: SOURCE_FILE) is
             source_file.want_compile_expressions = true
             _effects_stale_files.add(source_file.file_name)
+            _unverified_files.add(source_file.file_name)
 
             // This walk is the only pass a file the client opened after
             // the last full build ever gets: the build ran the
@@ -1382,6 +1395,7 @@ namespace Compiler is
             let span = function.location
 
             _effects_stale_files.add(file_name)
+            _unverified_files.add(file_name)
 
             Syntax.Process.KILL_LEDGER.clear_for(function)
 
@@ -1617,6 +1631,7 @@ namespace Compiler is
             source_file.want_compile_up_to_expressions = true
             source_file.want_compile_expressions = true
             _effects_stale_files.add(source_file.file_name)
+            _unverified_files.add(source_file.file_name)
 
             Syntax.Process.KILL_LEDGER.clear_for(source_file.file_name)
             Syntax.Process.PURE_SLOTS.clear_for(source_file.file_name)
@@ -2037,15 +2052,80 @@ namespace Compiler is
         si
 
         verify_compile_state_pass(source_file: SOURCE_FILE) -> bool is
-            if source_file.want_compile_expressions /\ !_verify_compile_state_had_errors then
-                container
-                    .verify_compile_state
-                    .apply(source_file.definition)
-
-                return true
+            if !source_file.want_compile_expressions then
+                return false
             fi
 
-            return false
+            if _verify_compile_state_had_errors then
+                _unverified_files.add(source_file.file_name)
+
+                return false
+            fi
+
+            _verify_file(source_file)
+
+            return true
+        si
+
+        _verify_file(source_file: SOURCE_FILE) is
+            _unverified_files.remove(source_file.file_name)
+
+            // What this reports is about the walk over the file's
+            // expressions, and goes when that runs again.
+            _set_is_compiling_expressions(true)
+            container.verify_compile_state.apply(source_file.definition)
+            _set_is_compiling_expressions(false)
+        si
+
+        // Makes the checks verify-compile-state makes in a build on the files
+        // whose bodies have been walked without one, as an edit does. As in a
+        // build, other errors leave the files unchecked, until they are gone.
+        verify_walked_files(files: Collections.Iterable[SOURCE_FILE]) is
+            if _unverified_files.count == 0 \/ _has_errors_before_verifying() then
+                return
+            fi
+
+            _start_verifying(false)
+
+            for source_file in files do
+                if _unverified_files.contains(source_file.file_name) /\ is_compiled_through_expressions(source_file) then
+                    _verify_file(source_file)
+                fi
+            od
+
+            _finish_verifying()
+        si
+
+        _has_errors_before_verifying() -> bool =>
+            logger.paths_with_errors |>
+                Ghul.Pipes.flat_map(path => logger.diagnostics_for(path)) |>
+                Ghul.Pipes.any(d => d.severity == Logging.DiagnosticSeverity.ERROR /\ !_compile_state_errors.contains(d))
+
+        _start_verifying(had_errors: bool) is
+            _verify_compile_state_had_errors = had_errors
+            container.verify_compile_state.start()
+        si
+
+        _finish_verifying() is
+            if _verify_compile_state_had_errors then
+                return
+            fi
+
+            _set_is_compiling_expressions(true)
+            container.verify_compile_state.finish()
+            _set_is_compiling_expressions(false)
+
+            // Nothing else had reported an error, so every one there is now
+            // came from this check.
+            _compile_state_errors.clear()
+
+            for path in logger.paths_with_errors do
+                for diagnostic in logger.diagnostics_for(path) do
+                    if diagnostic.severity == Logging.DiagnosticSeverity.ERROR then
+                        _compile_state_errors.add(diagnostic)
+                    fi
+                od
+            od
         si
 
         check_deprecated_uses_pass(source_file: SOURCE_FILE) -> bool is

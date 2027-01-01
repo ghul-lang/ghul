@@ -1290,6 +1290,8 @@ A property is a name and a type, with optional getter and setter bodies. A prope
 
 The storage and visibility modifiers of a primary-constructor parameter also apply to a declaration in the body: `x: int public` for public read and write, `x: int field` for a plain field instead of an auto-property, and `x: int static` for a static member. The `field` modifier matters most on value types (see [structs](#structs)). `private` is the exception. On a primary-constructor parameter, `private` gives the member a different name from the parameter. A declaration in the body doesn't have a second name, so `private` on a body declaration without an accessor body is an error. Name the member `_x` instead.
 
+Write the type's name before a static member, a union's variant or an enum's member: `Counter.limit`, `Shape.DOT`, `Color.RED`. If you write a value there instead, the compiler doesn't evaluate it. When that value comes from a call, as in `make_shape().DOT`, the call never happens, and the compiler reports an `expression-not-evaluated` warning.
+
 ```ghul
 class COUNTER is
     _count: int;
