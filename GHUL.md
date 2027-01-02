@@ -1501,7 +1501,7 @@ You can assign a non-optional `T` to a `T?` without writing a conversion. Assign
 
 Reading a member, iterating (`for x in xs`) or indexing (`xs[i]`) through an optional value that flow analysis has not proved present is an error. Such a value can be a local or member path that is not narrowed, or a call result. This error has the same status as passing a `T?` where a `T` is required, because it is the same fact about the same static type. So it doesn't have a slug you can suppress or a severity you can change. To read through the value, narrow it first (`if xs?` or `if let`), or use `x?.y`, `x.has_value` or `x!`.
 
-A narrowing of a field or property ends at a call that could change it (see [narrowing](docs/narrowing.md)). This includes a call to a library function, such as `join`, if the function runs an override in your program and the override assigns to a field or property. In library code, the compiler keeps a narrowing across calls to members such as `to_string` and `get_hash_code`. So if your override of one of them assigns to a field or property, the compiler gives a `store-in-trusted-override` warning. Declare the override `pure` if the assignment is safe.
+A narrowing of a field or property ends at a call that could change it (see [narrowing](docs/narrowing.md)). Library code keeps its narrowings across calls to members such as `to_string` and `get_hash_code`. So if your override of one of them assigns to a field or property, the compiler gives a `store-in-trusted-override` warning. Declare the override `pure` if the assignment is safe.
 
 `!` on a value that is not optional is an error (`cannot unwrap this`), because there isn't anything to unwrap.
 
