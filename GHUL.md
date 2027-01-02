@@ -1501,7 +1501,7 @@ You can assign a non-optional `T` to a `T?` without writing a conversion. Assign
 
 Reading a member, iterating (`for x in xs`) or indexing (`xs[i]`) through an optional value that flow analysis has not proved present is an error. Such a value can be a local or member path that is not narrowed, or a call result. This error has the same status as passing a `T?` where a `T` is required, because it is the same fact about the same static type. So it doesn't have a slug you can suppress or a severity you can change. To read through the value, narrow it first (`if xs?` or `if let`), or use `x?.y`, `x.has_value` or `x!`.
 
-A narrowing of a field or property ends at a call that could change it (see [narrowing](docs/narrowing.md)). Library code keeps its narrowings across calls to members such as `to_string` and `get_hash_code`. So if your override of one of them assigns to a field or property, the compiler gives a `store-in-trusted-override` warning. Declare the override `pure` if the assignment is safe.
+A narrowing of a field or property ends at a call that could change it (see [narrowing](docs/narrowing.md)). This includes a call to a library function, such as `join`, if the function runs an override in your program and the override assigns to a field or property. In library code, the compiler keeps a narrowing across calls to members such as `to_string` and `get_hash_code`. So if your override of one of them assigns to a field or property, the compiler gives a `store-in-trusted-override` warning. Declare the override `pure` if the assignment is safe.
 
 `!` on a value that is not optional is an error (`cannot unwrap this`), because there isn't anything to unwrap.
 
@@ -2000,7 +2000,7 @@ If the last statement doesn't have a value (a `let`, `for`, `while`, `assert`, .
 
 - The least upper bound of the other values becomes optional. `(let s = f(); return s; null)` with a `string` return is `string?`.
 - When every value is `null`, the block has the type that the context expects.
-- When every value is `null` and the context doesn't expect a type, the block is an error: `all 'val'-block contributions are 'null'`.
+- When every value is `null` and the context doesn't expect a type, the block is an error: `all values of this block expression are 'null'`.
 
 Nested blocks follow the innermost rule. A `return` in an inner block exits only the inner block, and the outer block continues.
 
@@ -2029,8 +2029,6 @@ divide_or_default(n: int, d: int) -> int => (
 ```
 
 A bare `return;`, without a value, is valid in a void block, as in a void function. It exits the block early. In a block that requires a value, it is an error.
-
-`val ... lav` is the old spelling of the same construct. `val statement; ...; value lav` and `(statement; ...; value)` are interchangeable everywhere. `val ... lav` will be removed, so write the parenthesised form.
 
 ### exceptions
 

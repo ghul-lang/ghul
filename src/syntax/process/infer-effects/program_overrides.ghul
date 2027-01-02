@@ -1,0 +1,345 @@
+namespace Syntax.Process is
+    use Ghul.Pipes
+
+    use Function = Semantic.Symbols.Function
+    use Semantic.Symbols.STORE_FREE_IMPORTS
+
+    // The program's overrides of the members that library code calls on any
+    // object: to_string, equals and get_hash_code. A library function is
+    // trusted to store nothing by a mark made without them, so a call to one
+    // that can call such a member does, for the program, what every override
+    // of it does as well.
+    //
+    // Which functions those are is known exactly if the libraries' bodies are
+    // compiled with the program. If they aren't, every trusted library
+    // function that can be given an object is taken to be one.
+    class PROGRAM_OVERRIDES is
+        // The overrides as of the last solve. Classes are resolved as they are
+        // first used, so which there are isn't known before every body is
+        // compiled.
+        _all: Collections.LIST[Function] static
+
+        // The members themselves, and the library functions that reach one,
+        // by id: a rebuild replaces symbols and keeps their ids.
+        _reaching: Collections.SET[int]? static
+
+        // The functions whose calls that was worked out from.
+        _walked: Collections.SET[int]? static
+
+        init() static is
+            _all = Collections.LIST[Function]()
+        si
+
+        clear() static is
+            _all = Collections.LIST[Function]()
+            _reaching = null
+            _walked = null
+        si
+
+        // The overrides that a call to `callee` can run.
+        run_by(callee: Function) -> Collections.List[Function] static =>
+            if _all.count > 0 /\ can_run_any(callee) then _all else Collections.LIST[Function](0) fi
+
+        // Whether `callee` is a library function trusted to store nothing
+        // that can call one of the members. Doesn't depend on which overrides
+        // there are, so a walk can note the call before that is known.
+        can_run_any(callee: Function?) -> bool static is
+            if !callee? \/ Semantic.LIBRARY_VIEW.is_active then
+                return false
+            fi
+
+            let function = cast Function(callee.root_specialized_from)
+
+            if !_is_library(function) then
+                return false
+            fi
+
+            if
+                !function.is_declared_pure /\
+                !function.runs_only_arguments /\
+                !function.is_inferred_store_free_import /\
+                !STORE_FREE_IMPORTS.is_store_free(function)
+            then
+                return false
+            fi
+
+            return _can_reach(function)
+        si
+
+        // Whether library function `function` can call one of the members.
+        _can_reach(function: Function) -> bool static is
+            if let reaching = _reaching, walked = _walked /\ walked.contains(function.id) then
+                return reaching.contains(function.id)
+            fi
+
+            return _takes_an_object(function)
+        si
+
+        // Gives every function that calls a library function that can run the
+        // overrides those overrides as callees. The functions whose callees
+        // that changed are the result.
+        //
+        // - is_complete: whether every body the facts are from is compiled. If
+        //   one isn't, its calls may be missing, and a function that reaches a
+        //   member looks as if it didn't
+        solve(facts: Collections.MutableMap[Function, STORE_FREE_FACTS], is_complete: bool) -> Collections.List[Function] static is
+            let bases = _find_bases()
+
+            _all = _find_overrides(bases, facts.keys)
+
+            let changed = Collections.LIST[Function]()
+
+            if _all.count > 0 /\ is_complete then
+                _find_reaching(bases, facts)
+            fi
+
+            for entry in facts do
+                let overrides =
+                    if
+                        _all.count > 0 /\
+                        (
+                            _any_can_run(entry.value.callees) \/
+                            _any_can_run(entry.value.construction_callees) \/
+                            entry.value.fused_functions |> any(f => _can_reach(f))
+                        )
+                    then
+                        _all
+                    else
+                        Collections.LIST[Function](0)
+                    fi
+
+                if entry.value.set_overrides(overrides) then
+                    changed.add(entry.key)
+                fi
+            od
+
+            return changed
+        si
+
+        // Whether the overrides are still those of the last solve.
+        are_current(functions: Collections.Iterable[Function]) -> bool static =>
+            STORE_FREE_FACTS.are_same(_all, _find_overrides(_find_bases(), functions))
+
+        _find_bases() -> Collections.SET[Function] static is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+            let object_type = lookup.get_object_type()
+            let result = Collections.SET[Function]()
+
+            // .NET declares these again on the type every struct derives from
+            for type in [object_type, lookup.get_value_type()] do
+                for signature in _signatures(object_type) do
+                    if let base = Semantic.KNOWN_MEMBERS.find(type, signature.name, signature.parameters) then
+                        result.add(cast Function(base.root_specialized_from))
+                    fi
+                od
+            od
+
+            return result
+        si
+
+        _signatures(object_type: Semantic.Types.Type) -> Collections.List[(name: string, parameters: Semantic.KNOWN_SIGNATURE)] static => [
+            (name = "to_string", parameters = Semantic.KNOWN_SIGNATURE([])),
+            (name = "get_hash_code", parameters = Semantic.KNOWN_SIGNATURE([])),
+            (name = "equals", parameters = Semantic.KNOWN_SIGNATURE([object_type]))
+        ]
+
+        _find_overrides(bases: Collections.SET[Function], functions: Collections.Iterable[Function]) -> Collections.LIST[Function] static is
+            let found = Collections.SET[Function]()
+            let result = Collections.LIST[Function]()
+            let runtime = _runtime_library()
+
+            let add = (function: Function) is
+                if
+                    found.add(function) /\
+                    !function.is_reflected /\
+                    !function.location.is_internal /\
+                    !function.is_declared_pure /\
+                    !_is_in(runtime, function)
+                then
+                    result.add(function)
+                fi
+            si
+
+            let seen = Collections.SET[Function]()
+            let waiting = Collections.STACK[Function]()
+
+            for base in bases do
+                waiting.push(base)
+            od
+
+            while waiting.count > 0 do
+                if let overriders = waiting.pop().reached_overriders then
+                    for symbol in overriders do
+                        if let overrider: Function = symbol /\ seen.add(overrider) then
+                            add(overrider)
+                            waiting.push(overrider)
+                        fi
+                    od
+                fi
+            od
+
+            // A class can derive from a .NET class whose own override of the
+            // member isn't linked to the member.
+            for function in functions do
+                if function.is_instance /\ function.has_overridees /\ !seen.contains(function) /\ _overrides_an_import(function) then
+                    add(function)
+                fi
+            od
+
+            return result
+        si
+
+        _overrides_an_import(function: Function) -> bool static is
+            let object_type = IoC.CONTAINER.instance.innate_symbol_lookup.get_object_type()
+            let seen = Collections.SET[Function]([function])
+            let waiting = Collections.STACK[Function]()
+
+            waiting.push(function)
+
+            while waiting.count > 0 do
+                if let overridees = waiting.pop().overridees then
+                    for symbol in overridees do
+                        if let overridee: Function = symbol /\ seen.add(overridee) then
+                            if overridee.is_reflected then
+                                for signature in _signatures(object_type) do
+                                    if
+                                        let declared = Semantic.KNOWN_MEMBERS.declared(cast Semantic.Symbols.Symbol?(overridee.owner), signature.name, signature.parameters) /\
+                                        declared == overridee
+                                    then
+                                        return true
+                                    fi
+                                od
+                            fi
+
+                            waiting.push(overridee)
+                        fi
+                    od
+                fi
+            od
+
+            return false
+        si
+
+        // Finds the library functions that reach one of `bases`: a search from
+        // those back through the calls in the libraries' bodies.
+        _find_reaching(bases: Collections.SET[Function], facts: Collections.MutableMap[Function, STORE_FREE_FACTS]) static is
+            let callers = Collections.MAP[Function, Collections.LIST[Function]]()
+            let walked = Collections.SET[Function]()
+
+            for entry in facts do
+                if !_is_library(entry.key) then
+                    continue
+                fi
+
+                walked.add(entry.key)
+
+                for callee in entry.value.callees do
+                    _add(callers, callee, entry.key)
+                od
+
+                for callee in entry.value.construction_callees do
+                    _add(callers, callee, entry.key)
+                od
+
+                for function in entry.value.fused_functions do
+                    _add(callers, function, entry.key)
+                od
+
+                if let record = EFFECT_FACTS.record_for(entry.key) then
+                    for pass in record.passes do
+                        _add(callers, pass.value, entry.key)
+                    od
+                fi
+
+                if let overriders = entry.key.reached_overriders then
+                    for symbol in overriders do
+                        if let overrider: Function = symbol /\ _is_library(overrider) then
+                            _add(callers, overrider, entry.key)
+                        fi
+                    od
+                fi
+            od
+
+            let reaching = Collections.SET[Function](bases)
+            let waiting = Collections.STACK[Function]()
+
+            for base in bases do
+                waiting.push(base)
+            od
+
+            while waiting.count > 0 do
+                if let functions = callers[?waiting.pop()] then
+                    for function in functions do
+                        if reaching.add(function) then
+                            waiting.push(function)
+                        fi
+                    od
+                fi
+            od
+
+            _reaching = _ids_of(reaching)
+            _walked = _ids_of(walked)
+        si
+
+        _ids_of(functions: Collections.SET[Function]) -> Collections.SET[int] static => functions |> map(f => f.id) |> Collections.SET()
+
+        _add(callers: Collections.MAP[Function, Collections.LIST[Function]], callee: Function, caller: Function) static is
+            if !callers.contains_key(callee) then
+                callers[callee] = Collections.LIST[Function]()
+            fi
+
+            callers[callee].add(caller)
+        si
+
+        _any_can_run(callees: Collections.Iterable[Function]) -> bool static is
+            for callee in callees do
+                if can_run_any(callee) then
+                    return true
+                fi
+            od
+
+            return false
+        si
+
+        _is_library(function: Function) -> bool static =>
+            function.is_reflected \/ IoC.CONTAINER.instance.build_flags.unit_of(function.location).is_library
+
+        // The library the runtime is compiled from, whose own overrides are
+        // trusted, or null if it is imported. Every other library's are judged
+        // as the program's are.
+        _runtime_library() -> Source.SOURCE_LIBRARY? static is
+            let lookup = IoC.CONTAINER.instance.innate_symbol_lookup
+
+            for type in [lookup.get_unspecialized_pipe_type(), lookup.find_unspecialized_iterable_type()] do
+                if let symbol = type?.symbol /\ !symbol.is_reflected then
+                    if let library = IoC.CONTAINER.instance.build_flags.unit_of(symbol.location).library then
+                        return library
+                    fi
+                fi
+            od
+
+            return null
+        si
+
+        _is_in(library: Source.SOURCE_LIBRARY?, function: Function) -> bool static =>
+            library? /\ IoC.CONTAINER.instance.build_flags.unit_of(function.location).library == library
+
+        _takes_an_object(function: Function) -> bool static is
+            if function.is_instance /\ isa Semantic.Symbols.Classy(function.owner) /\ (cast Semantic.Symbols.Classy(function.owner)).is_generic then
+                return true
+            fi
+
+            if function.are_arguments_declared then
+                let string_symbol = IoC.CONTAINER.instance.innate_symbol_lookup.get_string_type().symbol
+
+                for argument in function.arguments do
+                    if argument.symbol != string_symbol /\ !(argument.is_value_type /\ argument.arguments.count == 0) then
+                        return true
+                    fi
+                od
+            fi
+
+            return false
+        si
+    si
+si
