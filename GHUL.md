@@ -2000,7 +2000,7 @@ If the last statement doesn't have a value (a `let`, `for`, `while`, `assert`, .
 
 - The least upper bound of the other values becomes optional. `(let s = f(); return s; null)` with a `string` return is `string?`.
 - When every value is `null`, the block has the type that the context expects.
-- When every value is `null` and the context doesn't expect a type, the block is an error: `all 'val'-block contributions are 'null'`.
+- When every value is `null` and the context doesn't expect a type, the block is an error: `all values of this block expression are 'null'`.
 
 Nested blocks follow the innermost rule. A `return` in an inner block exits only the inner block, and the outer block continues.
 
@@ -2029,8 +2029,6 @@ divide_or_default(n: int, d: int) -> int => (
 ```
 
 A bare `return;`, without a value, is valid in a void block, as in a void function. It exits the block early. In a block that requires a value, it is an error.
-
-`val ... lav` is the old spelling of the same construct. `val statement; ...; value lav` and `(statement; ...; value)` are interchangeable everywhere. `val ... lav` will be removed, so write the parenthesised form.
 
 ### exceptions
 
