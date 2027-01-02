@@ -13,6 +13,10 @@
 # with --first-cell-symbols and --unchecked-libraries, which has to write the
 # same bytes.
 #
+# A scenario's sizes file, if it has one, holds the name of a cell and the most
+# bytes that it can have on each line, so a cell that includes again what an
+# earlier one defines fails.
+#
 # A cell is a file, or a directory whose files are one cell that --cell-name
 # names after it. No later cell is built against a directory's cell.
 #
@@ -129,6 +133,17 @@ for scenario in "${scenarios[@]}"; do
         images+=("$work/$name")
         [ -d "$source" ] || cells+=("$source")
     done
+
+    if [ -z "$failed" ] && [ -f "$dir/sizes" ]; then
+        while read -r name most; do
+            size="$(stat -c %s "$work/$name")"
+
+            if [ "$size" -gt "$most" ]; then
+                echo "FAILED: $scenario: $name has $size bytes, and can have $most" >&2
+                failed=1
+            fi
+        done < "$dir/sizes"
+    fi
 
     if [ -z "$failed" ]; then
         # threads-in-cells counts the collections that one thread has time for
