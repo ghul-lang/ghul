@@ -15,6 +15,10 @@ namespace Syntax.Process is
     // its other global functions and those of a library namespace marked
     // `@reflected()`. A source library's tests are not the program's, so
     // none is listed.
+    //
+    // A cell loaded after the first uses that function as the first cell
+    // compiled it. So it has one of its own, with the same body for what it
+    // declares itself, and the backend makes it run as the cell is loaded.
     partial GENERATE_IL is
         _root_types_found: bool
         _root_types_function: Function?
@@ -50,6 +54,44 @@ namespace Syntax.Process is
         // one it declares.
         _is_generated_root_types(symbol: Function) -> bool =>
             IoC.CONTAINER.instance.build_flags.want_rtti /\ _root_types_listing? /\ symbol == _root_types_listing
+
+        // Whether the listing being generated is a later cell's own.
+        _is_adding_roots: bool
+
+        // Whether `symbol` is for the listing being generated: a later cell's
+        // names what that cell declares, and the core library's leaves it out.
+        _is_listed_here(symbol: Semantic.Symbols.Symbol) -> bool is
+            if _is_adding_roots then
+                return CELL_LINK.is_exported(symbol)
+            fi
+
+            return IoC.CONTAINER.instance.build_flags.previous_cells == 0 \/ (CELL_LINK.cell_of(symbol) ?? 0) == 0
+        si
+
+        // Generates the function that adds what this cell declares to the
+        // types reflection lists, if it is a later cell and declares any.
+        generate_added_roots() is
+            let flags = IoC.CONTAINER.instance.build_flags
+
+            if !flags.want_rtti \/ !CELL_LINK.is_active \/ flags.previous_cells == 0 then
+                return
+            fi
+
+            if let listing = _root_types_listing, owner: Classy = listing.owner then
+                _is_adding_roots = true
+
+                try
+                    if _program_tests().count + _listed_types().count + _described_globals().count > 0 then
+                        let function = IR.Program.ADDED_ROOTS_FUNCTION(owner, listing.arguments[0])
+
+                        _gen_root_types(function)
+                        _backend.mark_added_roots(function)
+                    fi
+                finally
+                    _is_adding_roots = false
+                yrt
+            fi
+        si
 
         // Generates the listing left out while `defers_root_types` was set.
         generate_deferred_root_types() is
@@ -234,7 +276,7 @@ namespace Syntax.Process is
 
             for `namespace in IoC.CONTAINER.instance.namespaces.with_root() do
                 for symbol in `namespace.symbols do
-                    if let classy: Classy = symbol /\ !classy.location.is_reflected /\ !classy.is_trait /\ !classy.is_generic then
+                    if let classy: Classy = symbol /\ !classy.location.is_reflected /\ !classy.is_trait /\ !classy.is_generic /\ _is_listed_here(classy) then
                         if classy.is_marked_reflected \/ Semantic.RTTI_INCLUDES.includes(classy) \/ (all /\ flags.unit_of(classy.location).is_users) then
                             result.add(classy)
                         fi
@@ -272,7 +314,7 @@ namespace Syntax.Process is
         _is_described_global(`namespace: Semantic.Symbols.NAMESPACE, function: Function) -> bool is
             // An intrinsic has no body of its own: a target computes it
             // where it is called, so no function value can hold it.
-            if function.is_marked_test \/ function.is_generic \/ function.owner != `namespace \/ function.intrinsic_operation? then
+            if !_is_listed_here(function) \/ function.is_marked_test \/ function.is_generic \/ function.owner != `namespace \/ function.intrinsic_operation? then
                 return false
             fi
 
@@ -309,7 +351,7 @@ namespace Syntax.Process is
                 for symbol in `namespace.symbols do
                     if let group: Semantic.Symbols.FUNCTION_GROUP = symbol then
                         for function in group.functions do
-                            if function.is_marked_test /\ PROGRAM_FUNCTIONS.contains(function) then
+                            if function.is_marked_test /\ PROGRAM_FUNCTIONS.contains(function) /\ _is_listed_here(function) then
                                 result.add(function)
                             fi
                         od
@@ -326,7 +368,7 @@ namespace Syntax.Process is
             for member in classy.symbols do
                 if let group: Semantic.Symbols.FUNCTION_GROUP = member then
                     for function in group.functions do
-                        if function.is_marked_test /\ PROGRAM_FUNCTIONS.contains(function) then
+                        if function.is_marked_test /\ PROGRAM_FUNCTIONS.contains(function) /\ _is_listed_here(function) then
                             result.add(function)
                             return
                         fi
