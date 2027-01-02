@@ -1501,7 +1501,7 @@ You can assign a non-optional `T` to a `T?` without writing a conversion. Assign
 
 Reading a member, iterating (`for x in xs`) or indexing (`xs[i]`) through an optional value that flow analysis has not proved present is an error. Such a value can be a local or member path that is not narrowed, or a call result. This error has the same status as passing a `T?` where a `T` is required, because it is the same fact about the same static type. So it doesn't have a slug you can suppress or a severity you can change. To read through the value, narrow it first (`if xs?` or `if let`), or use `x?.y`, `x.has_value` or `x!`.
 
-A narrowing of a field or property ends at a call that could change it (see [narrowing](docs/narrowing.md)). Library code keeps its narrowings across calls to members such as `to_string` and `get_hash_code`. So if your override of one of them assigns to a field or property, the compiler gives a `store-in-trusted-override` warning. Declare the override `pure` if the assignment is safe.
+A narrowing of a field or property ends at a call that could change it (see [narrowing](docs/narrowing.md)). This includes a call to a library function, such as `join`, if the function runs an override in your program and the override assigns to a field or property. In library code, the compiler keeps a narrowing across calls to members such as `to_string` and `get_hash_code`. So if your override of one of them assigns to a field or property, the compiler gives a `store-in-trusted-override` warning. Declare the override `pure` if the assignment is safe.
 
 `!` on a value that is not optional is an error (`cannot unwrap this`), because there isn't anything to unwrap.
 
@@ -2699,7 +2699,7 @@ A type needs both `=~` and `get_hash_code`, because .NET requires equal values t
 
 Every `=~`, `<>` and `~`, a member or one declared at namespace scope, must be `pure`: declared `pure`, or provably store-free. Otherwise it is a compile error. The compiler assumes that both operators are pure on an operand whose type is known only later, such as a function literal parameter. It also assumes that `=~` is pure when a comparison goes through `EqualityComparerBase[T].default` (see [.NET interop in depth](docs/dotnet.md#net-interop)). At these call sites the compiler can't check what the implementation does, so an implementation that could store would make this assumption unsound. Most bodies are provably store-free without an annotation: comparisons of fields and properties, and calls to another type's `=~` or `<>`. Add `pure` when the body does more than the analysis can follow, such as a loop or a call that the analysis cannot bound. An override of a pure `=~` or `<>` must also be pure, as for any other [pure function](#type-narrowing).
 
-A backtick escapes an identifier that is a ghūl keyword: `` `class `` is the identifier `class`.
+A keyword is a reserved word, so using one as a name is an error. To use a keyword as a name, put a backtick before it: `` `class `` is the identifier `class`.
 
 A static property or field is `snake_case`, even when it looks like a constant, because only enum members become `UPPER_SNAKE_CASE`. So `CancellationToken.None` is `System.Threading.CancellationToken.none`.
 
