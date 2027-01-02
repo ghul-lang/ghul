@@ -83,6 +83,44 @@ namespace Semantic.Symbols is
         qualify(name: string) -> string =>
             if is_named_in_members then "{qualified_name.substring(1)}.{name}" else name fi
 
+        // What a program can't find here, because only libraries that it
+        // doesn't list declare it, or null if it can find everything.
+        _hidden: SYMBOL_STORE?
+
+        /// Every symbol, with those that the program can't find.
+        symbols: Collections.Iterable[Symbol] is
+            if let hidden = _hidden then
+                return [_symbols.values, hidden.values] |> Ghul.Pipes.flat_map(s => s)
+            fi
+
+            return _symbols.values
+        si
+
+        /// Hides what `name` stands for from the program. Library code still
+        /// finds it.
+        ///
+        /// - name: the name
+        /// - visible: what the program finds instead, or null for nothing
+        /// - hidden: what it can't find
+        hide(name: string, visible: Symbol?, hidden: Symbol) is
+            let store = _hidden ?? SYMBOL_STORE()
+
+            store[name] = hidden
+            _hidden = store
+
+            if visible? then
+                put_direct(name, visible)
+            else
+                remove_direct(name)
+            fi
+        si
+
+        /// What the program can't find under `name`, or null.
+        ///
+        /// - name: the name
+        find_hidden(name: string) -> Symbol? =>
+            if let hidden = _hidden then hidden[name] else null fi
+
         // A symbol this namespace declares under `name` itself, without
         // the one a referenced assembly contributes, which `find_direct`
         // answers until a declaration hides it.
@@ -102,6 +140,28 @@ namespace Semantic.Symbols is
             return null
         si
 
+        // What library code finds under `name`.
+        _with_hidden(name: string) -> Symbol? is
+            let visible = super.find_direct(name)
+            let hidden = find_hidden(name)
+
+            if !hidden? then
+                return visible
+            fi
+
+            if let group: FUNCTION_GROUP = visible, others: FUNCTION_GROUP = hidden then
+                let result = FUNCTION_GROUP(group.location, group.owner!, name)
+
+                for function in group.functions |> Ghul.Pipes.cat(others.functions) do
+                    result.add(function)
+                od
+
+                return result
+            fi
+
+            return hidden
+        si
+
         // What the namespace at `place` holds under its name, or null where
         // there is no such namespace.
         _find_at(place: Place) -> Symbol? is
@@ -117,7 +177,7 @@ namespace Semantic.Symbols is
         si
 
         _find_direct(name: string) -> Symbol? is
-            let declared = LIBRARY_VIEW.of(super.find_direct(name))
+            let declared = if LIBRARY_VIEW.is_active then LIBRARY_VIEW.of(_with_hidden(name)) else super.find_direct(name) fi
 
             // A declaration of any other kind hides whatever an imported
             // assembly contributes under the name; a function joins the

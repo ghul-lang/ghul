@@ -2699,7 +2699,7 @@ A type needs both `=~` and `get_hash_code`, because .NET requires equal values t
 
 Every `=~`, `<>` and `~`, a member or one declared at namespace scope, must be `pure`: declared `pure`, or provably store-free. Otherwise it is a compile error. The compiler assumes that both operators are pure on an operand whose type is known only later, such as a function literal parameter. It also assumes that `=~` is pure when a comparison goes through `EqualityComparerBase[T].default` (see [.NET interop in depth](docs/dotnet.md#net-interop)). At these call sites the compiler can't check what the implementation does, so an implementation that could store would make this assumption unsound. Most bodies are provably store-free without an annotation: comparisons of fields and properties, and calls to another type's `=~` or `<>`. Add `pure` when the body does more than the analysis can follow, such as a loop or a call that the analysis cannot bound. An override of a pure `=~` or `<>` must also be pure, as for any other [pure function](#type-narrowing).
 
-A backtick escapes an identifier that is a ghūl keyword: `` `class `` is the identifier `class`.
+A keyword is a reserved word, so using one as a name is an error. To use a keyword as a name, put a backtick before it: `` `class `` is the identifier `class`.
 
 A static property or field is `snake_case`, even when it looks like a constant, because only enum members become `UPPER_SNAKE_CASE`. So `CancellationToken.None` is `System.Threading.CancellationToken.none`.
 
