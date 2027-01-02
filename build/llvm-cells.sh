@@ -22,6 +22,9 @@
 # names after it. No later cell is built against a directory's cell. A file
 # named flags in the directory holds more flags for that cell alone.
 #
+# Each directory in a scenario's directory named libraries is a source library
+# that every cell is built with.
+#
 # A scenario's types.expected, where it has one, holds a line for each cell: its
 # name, and the type its .cells.json gives for the value it ends on.
 #
@@ -80,7 +83,7 @@ scenarios=("$@")
 
 # The files and directories that are a scenario's cells, in order.
 cells_of() {
-    find "$1" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d \) | sort
+    find "$1" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d ! -name libraries \) | sort
 }
 
 limit="${GHUL_CELLS_LIMIT:-300}"
@@ -275,6 +278,10 @@ check_scenario() {
     if [ -f "$dir/flags" ]; then
         read -ra flags < "$dir/flags"
     fi
+
+    for library in "$dir"/libraries/*/; do
+        [ -d "$library" ] && flags+=(--library-source "$(basename "$library")@1.0.0=${library%/}" "$library"*.ghul)
+    done
 
     for source in $(cells_of "$dir"); do
         name="$(basename "$source" .ghul)"

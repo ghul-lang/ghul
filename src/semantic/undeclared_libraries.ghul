@@ -1,0 +1,158 @@
+namespace Semantic is
+    use Syntax.Trees.Identifiers.Identifier
+
+    use Symbols.NAMESPACE
+    use Symbols.Symbol
+
+    /// Hides the source libraries that `--undeclared-library` names from the
+    /// program: they are compiled in, but the project doesn't list them. The
+    /// program doesn't find their names, and can use the same ones itself.
+    class UNDECLARED_LIBRARIES is
+        init() is si
+
+        /// Whether the target compiles the libraries before the program, so
+        /// that their names can be hidden from it.
+        are_hidden: bool static => IoC.CONTAINER.instance.target_profile.has_source_core_library
+
+        /// What the compiler reports if a program uses such a library.
+        ///
+        /// - name: what the program uses
+        /// - library: the library that declares it
+        message(name: string, library: string) -> string static =>
+            "'{name}' is in the library {library}, which the project doesn't list as a dependency"
+
+        /// Whether one of those libraries declares `symbol`.
+        ///
+        /// - symbol: the declaration
+        is_declared_in_one(symbol: Symbol) -> bool static => library_of(symbol)?
+
+        /// The name of the one of those libraries that declares `symbol`, or
+        /// null if none does. For a namespace, it is the one that declares the
+        /// first thing in it.
+        ///
+        /// - symbol: the declaration
+        library_of(symbol: Symbol) -> string? static is
+            if let `namespace: NAMESPACE = symbol then
+                return `namespace.symbols |> Ghul.Pipes.find_map(s => library_of(s))
+            elif let group: Symbols.FUNCTION_GROUP = symbol then
+                return group.functions |> Ghul.Pipes.find_map(f => library_of(f))
+            elif let group: Symbols.TYPE_GROUP = symbol then
+                return group.classies |> Ghul.Pipes.find_map(c => library_of(c))
+            fi
+
+            let location = symbol.location
+
+            if location.is_internal \/ location.is_reflected \/ location.is_unknown then
+                return null
+            fi
+
+            let flags = IoC.CONTAINER.instance.build_flags
+            let name = flags.library_sources?.library_for(IO.Path.get_full_path(location.file_name))?.name
+
+            return if name? /\ flags.undeclared_libraries.contains(name) then name else null fi
+        si
+
+        /// Hides what those libraries declare. Every library file has to have
+        /// been through the passes that look names up.
+        ///
+        /// - namespaces: the namespaces of the build
+        hide(namespaces: NAMESPACES) static is
+            _hide_in(namespaces, namespaces.root)
+        si
+
+        // Returns whether that leaves nothing that the program can find, and
+        // there was something.
+        _hide_in(namespaces: NAMESPACES, `namespace: NAMESPACE) -> bool static is
+            let has_hidden mut = false
+            let has_visible mut = false
+
+            for symbol in `namespace.symbols |> Collections.LIST() do
+                if let inner: NAMESPACE = symbol then
+                    if _hide_in(namespaces, inner) then
+                        namespaces.hide(inner)
+                        `namespace.hide(inner.name, null, inner)
+                        has_hidden = true
+                    else
+                        has_visible = true
+                    fi
+                elif let group: Symbols.FUNCTION_GROUP = symbol then
+                    let visible = Symbols.FUNCTION_GROUP(group.location, group.owner!, group.name)
+                    let hidden = Symbols.FUNCTION_GROUP(group.location, group.owner!, group.name)
+
+                    for function in group.functions do
+                        if is_declared_in_one(function) then
+                            hidden.add(function)
+                        else
+                            visible.add(function)
+                        fi
+                    od
+
+                    if hidden.count > 0 then
+                        `namespace.hide(group.name, if visible.count > 0 then visible else null fi, hidden)
+                        has_hidden = true
+                    fi
+
+                    has_visible = has_visible \/ visible.count > 0
+                elif is_declared_in_one(symbol) then
+                    `namespace.hide(symbol.name, null, symbol)
+                    has_hidden = true
+                else
+                    has_visible = true
+                fi
+            od
+
+            return has_hidden /\ !has_visible
+        si
+
+        /// Reports that `name` wasn't found because only a hidden library has
+        /// it. Returns false if that isn't why.
+        ///
+        /// - logger: where to report it
+        /// - namespaces: the namespaces of the build
+        /// - current: the namespace that the name is used in
+        /// - name: the name
+        report(logger: Logging.Logger, namespaces: NAMESPACES, current: NAMESPACE?, name: Identifier) -> bool static is
+            if IoC.CONTAINER.instance.build_flags.undeclared_libraries.count == 0 then
+                return false
+            fi
+
+            if let found = _find_hidden(namespaces, current, name), library = library_of(found) then
+                logger.error(name.location, "undeclared-library", message("{name}", library))
+
+                return true
+            fi
+
+            return false
+        si
+
+        /// Does the same as `report` for a member that wasn't found in `type`,
+        /// which is a namespace's if only a hidden library has the member.
+        ///
+        /// - logger: where to report it
+        /// - type: the type of what is on the left of the member's name
+        /// - name: the member's name
+        report_member(logger: Logging.Logger, type: Types.Type, name: Identifier) -> bool static is
+            if let `namespace: NAMESPACE = type.symbol, found = `namespace.find_hidden(name.name), library = library_of(found) then
+                logger.error(name.location, "undeclared-library", message("{name}", library))
+
+                return true
+            fi
+
+            return false
+        si
+
+        _find_hidden(namespaces: NAMESPACES, current: NAMESPACE?, name: Identifier) -> Symbol? static is
+            if let qualifier = name.qualifier then
+                if let hidden = _find_hidden(namespaces, current, qualifier) then
+                    return hidden
+                elif let `namespace: NAMESPACE = (current ?? namespaces.root).find_enclosing(qualifier.name) then
+                    return `namespace.find_hidden(name.name)
+                fi
+
+                return null
+            fi
+
+            return current?.find_hidden(name.name) ?? namespaces.root.find_hidden(name.name)
+        si
+    si
+si
