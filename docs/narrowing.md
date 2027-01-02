@@ -192,6 +192,30 @@ The compiler also trusts some members by their shape:
 
 A static method can still use mutable ambient state that its parameters do not name. For example, `Console.write_line(s)` writes through whatever writer `Console.set_out` last installed. The compiler accepts this risk and does not guard against it. Redirecting such a widely used stream to code that changes narrowed state is not a realistic hazard, and declining to trust every static method that takes a string would make this trust useless.
 
+A library function can call an override in your program. For example, `join` and string interpolation call `to_string`, and `SET` and `MAP` call `get_hash_code`. If an override can store, a call to a library function that can run it ends the same narrowings as a direct call to the override:
+
+```ghul
+class Log(last: string? public);
+
+class Logged(log: Log) is
+    to_string() -> string is
+        log.last = null;
+        return "logged";
+    si
+si
+
+show(log: Log, item: Logged) is
+    if log.last? then
+        let text = [item] |> join();     // runs Logged.to_string
+        write_line("{log.last.length}"); // error: log.last may not hold a value here
+    fi
+si
+```
+
+To keep the value across the call, use `if let` or copy the value to a local variable first. If the override only fills a cache, you can declare it `pure` instead.
+
+For a native or WebAssembly program, the compiler follows the calls inside the library, so only a function that can reach the override ends a narrowing. For a .NET program, the compiler can't read the library's code. It assumes that any library function you can pass an object to can run your overrides.
+
 A library keeps its own narrowings across a call to a member that the compiler treats as store-free, such as `to_string`, `get_hash_code` or the `count` of a .NET collection interface. The library was compiled without your override of that member, so its narrowings can't take your override into account. If the override sets a member in its own body, the compiler gives a `store-in-trusted-override` warning, because the library can then use a value that is no longer present, or that has a different type. The compiler doesn't warn about setting a member of an object that the override has just created. If you know that the assignment is safe, for example because it only fills a cache, declare the override `pure`.
 
 The fixed set is part of the compiler, and source code cannot extend it. For code of your own, declare `pure`. `pure` makes a stronger claim: the function doesn't store anything.
