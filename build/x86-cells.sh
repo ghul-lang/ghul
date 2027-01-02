@@ -17,7 +17,7 @@
 # bytes that it can have on each line, so a cell that includes again what an
 # earlier one defines fails.
 #
-# Each directory in a scenario's directory named libraries is a source library
+# Each directory in a scenario's directory named library-sources is a source library
 # that every cell is built with, and that the first cell holds.
 #
 # A cell is a file, or a directory whose files are one cell that --cell-name
@@ -96,7 +96,7 @@ for scenario in "${scenarios[@]}"; do
     flags=()
     [ -f "$dir/flags" ] && read -r -a flags < "$dir/flags"
 
-    for library in "$dir"/libraries/*/; do
+    for library in "$dir"/library-sources/*/; do
         [ -d "$library" ] && flags+=(--library-source "$(basename "$library")@1.0.0=${library%/}" "$library"*.ghul)
     done
 
@@ -111,7 +111,7 @@ for scenario in "${scenarios[@]}"; do
     images=()
     failed=""
 
-    for source in $(find "$dir" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d ! -name libraries \) | sort); do
+    for source in $(find "$dir" -mindepth 1 -maxdepth 1 \( -name '*.ghul' -o -type d ! -name library-sources \) | sort); do
         name="$(basename "$source" .ghul)"
         named=()
         files=("$source")
