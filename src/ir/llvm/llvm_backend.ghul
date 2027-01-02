@@ -33,6 +33,12 @@ namespace IR.LLVMTarget is
         _current: LIST[Value]?
 
         _entry_point: Function?
+
+        // What a later cell runs first to add its types to those reflection
+        // lists, in order: the core library's function that makes the
+        // collection, the cell's own that fills it, and the core library's
+        // that takes it. Empty where there is nothing to add.
+        _added_roots: LIST[Function]
         _module: MODULE?
         _want_library: bool
         _debug_info: LLVM_DEBUG_INFO?
@@ -60,6 +66,7 @@ namespace IR.LLVMTarget is
             _program_functions = SET[FUNCTION]()
             _prebuilt = SET[Function]()
             _exported = LIST[Function]()
+            _added_roots = LIST[Function]()
         si
 
         /// Starts a module, discarding anything kept from an earlier one.
@@ -80,6 +87,7 @@ namespace IR.LLVMTarget is
             _program_functions.clear()
             _prebuilt.clear()
             _exported = LIST[Function]()
+            _added_roots.clear()
         si
 
         begin_assembly() is si
@@ -160,7 +168,7 @@ namespace IR.LLVMTarget is
                 fi
 
                 if _is_later_cell then
-                    X86.COLLECTOR_SUPPORT.define_addition(module, ENTRY_NAME, _late_functions(module), _loaded?.contains(X86.COLLECTOR_SUPPORT.FOREIGN_ENTER) ?? false)
+                    X86.COLLECTOR_SUPPORT.define_addition(module, ADDED_ROOTS_NAME, ENTRY_NAME, _late_functions(module), _loaded?.contains(X86.COLLECTOR_SUPPORT.FOREIGN_ENTER) ?? false)
                 elif LLVM_COLLECTOR.is_wanted then
                     X86.COLLECTOR_SUPPORT.define(module)
                 fi
@@ -451,6 +459,18 @@ namespace IR.LLVMTarget is
             _entry_point = function
         si
 
+        /// Keeps the function for the code that starts the cell. A runtime from
+        /// before loaded code could add to the types lacks what that code
+        /// calls, and the cell's types are then left out.
+        mark_added_roots(function: Function) is
+            if
+                let begin = IR.Program.CORE_LIBRARY.type_listing_function("begin_added_roots", false),
+                `end = IR.Program.CORE_LIBRARY.type_listing_function("end_added_roots", true)
+            then
+                _added_roots.add_range([begin, function, `end])
+            fi
+        si
+
         declare_prebuilt(function: Function) is
             _prebuilt.add(function)
         si
@@ -555,6 +575,33 @@ namespace IR.LLVMTarget is
                 // exception, made by its constructor.
                 if let constructor = LLVM_EXCEPTIONS.null_reference_constructor /\ _has_body(constructor) then
                     declare(FUNCTION_INSTANCE.of(constructor))
+                fi
+            fi
+
+            for function in _added_roots do
+                if _has_body(function) then
+                    declare(FUNCTION_INSTANCE.of(function))
+                fi
+            od
+
+            // Under `--rtti` every cell describes every type it has, so no
+            // later cell has a type of its to describe.
+            let register_description =
+                if _is_later_cell /\ flags.want_rtti_roots_only then
+                    IR.Program.CORE_LIBRARY.register_description_function()
+                else
+                    null
+                fi
+
+            if register_description? /\ _has_body(register_description) then
+                declare(FUNCTION_INSTANCE.of(register_description))
+            fi
+
+            // Later cells add to the types that the first cell's function
+            // lists, so that cell has it whether or not it lists them.
+            if CELL_LINK.is_active /\ !_is_later_cell /\ flags.want_rtti then
+                if let roots = IR.Program.CORE_LIBRARY.type_listing_function("roots", false) /\ _has_body(roots) then
+                    declare(FUNCTION_INSTANCE.of(roots))
                 fi
             fi
 
@@ -786,6 +833,8 @@ namespace IR.LLVMTarget is
 
             LLVM_DISPLAY(module, objects, display, strings, callee).add()
 
+            let late_descriptions mut = LIST[(descriptor: LLVM.Value, describe: LLVM.Value)]()
+
             if is_cell then
                 if is_program then
                     for root in [_entry_point, IR.Program.CORE_LIBRARY.inspect_function(), IR.Program.CORE_LIBRARY.present_result_function(), LLVM_EXCEPTIONS.message_getter, IR.Program.CORE_LIBRARY.exit_sweep_function(), LLVM_EXCEPTIONS.null_reference_constructor] do
@@ -793,6 +842,18 @@ namespace IR.LLVMTarget is
                             callee(FUNCTION_INSTANCE.of(root))
                         fi
                     od
+                fi
+
+                for function in _added_roots do
+                    callee(FUNCTION_INSTANCE.of(function))
+                od
+
+                if register_description? then
+                    callee(FUNCTION_INSTANCE.of(register_description))
+
+                    late_descriptions = objects.late_descriptions(
+                        instance => if let function = callee(instance) then _is_loaded(instance, function) else false fi,
+                        callee)
                 fi
 
                 // What a descriptor refers to is lowered before the globals
@@ -832,6 +893,14 @@ namespace IR.LLVMTarget is
                 _report(location, construct)
             od
 
+            if _added_roots.count > 0 \/ late_descriptions.count > 0 then
+                _add_roots_wrapper(
+                    module,
+                    _added_roots |> Ghul.Pipes.map(function => callee(FUNCTION_INSTANCE.of(function))) |> LIST(),
+                    if register_description? then callee(FUNCTION_INSTANCE.of(register_description)) else null fi,
+                    late_descriptions)
+            fi
+
             if is_program then
                 if let entry = _entry_point then
                     _add_entry(module, strings, arrays, entry, callee(FUNCTION_INSTANCE.of(entry)), if let inspect = IR.Program.CORE_LIBRARY.inspect_function() then callee(FUNCTION_INSTANCE.of(inspect)) else null fi, if let present = IR.Program.CORE_LIBRARY.present_result_function() then callee(FUNCTION_INSTANCE.of(present)) else null fi, exported.count > 0)
@@ -863,6 +932,15 @@ namespace IR.LLVMTarget is
                     LLVM_COLLECTOR.add(module, strings, callee)
                 fi
             elif is_cell then
+                // One with nothing to run still has types to add.
+                if module.function_named(ADDED_ROOTS_NAME)? /\ !flags.want_x86_cell then
+                    let start = module.add_function(FUNCTION(ENTRY_NAME, LLVM.Types.i32, []))
+                    let block = start.add_block("entry")
+
+                    _call_added_roots(module, block)
+                    block.return_value(LLVM.Values.i32(0))
+                fi
+
                 // A cell with no entry point can still start a thread, or be
                 // called back from foreign code, through what it defines.
                 _add_thread_entry(module)
@@ -1023,6 +1101,58 @@ namespace IR.LLVMTarget is
         /// takes nothing and returns the exit status.
         ENTRY_NAME: string static => "$ghul_entry"
 
+        /// What a later cell calls before any of its own code, if it has types
+        /// to add to those reflection lists.
+        ADDED_ROOTS_NAME: string static => "$ghul_added_roots"
+
+        // Adds `ADDED_ROOTS_NAME`, which makes an empty collection, has the
+        // cell fill it, and adds it to the types reflection lists. Before
+        // that it passes `register` each of `descriptions`, which are of types
+        // whose type object an earlier cell made without one.
+        _add_roots_wrapper(
+            module: MODULE,
+            steps: Collections.List[FUNCTION?],
+            register: FUNCTION?,
+            descriptions: Collections.Iterable[(descriptor: LLVM.Value, describe: LLVM.Value)]
+        ) is
+            let wrapper = module.add_function(FUNCTION(ADDED_ROOTS_NAME, LLVM.Type.VOID, []))
+            let block = wrapper.add_block("entry")
+
+            // Each later cell can have one, and a dynamic linker would use the
+            // first for them all. Where the compiler links the cell, nothing
+            // refers to it until after unused functions are removed.
+            if !IoC.CONTAINER.instance.build_flags.want_x86_cell then
+                wrapper.linkage = LLVM.Linkage.INTERNAL
+            fi
+
+            if register? then
+                for (descriptor, describe) in descriptions do
+                    let position = block.element_pointer(LLVM.Types.i8, descriptor, [LLVM.Values.i32(LLVM_OBJECTS.DESCRIPTOR_TYPE_OBJECT)], true)
+
+                    block.call(register, [block.load(LLVM.Types.pointer, position, 8), describe])
+                od
+            fi
+
+            if steps.count > 0 then
+                if let begin = steps[0], fill = steps[1], `end = steps[2] then
+                    let roots = block.call(begin, [])!
+
+                    block.call(fill, [roots])
+                    block.call(`end, [roots])
+                fi
+            fi
+
+            block.return_void()
+        si
+
+        // Calls that, in the entry of a cell, unless the compiler links the
+        // cell: the code it starts with then makes the call.
+        _call_added_roots(module: MODULE, block: LLVM.BLOCK) is
+            if let first = module.function_named(ADDED_ROOTS_NAME) /\ !IoC.CONTAINER.instance.build_flags.want_x86_cell then
+                block.call(first, [])
+            fi
+        si
+
         /// The global the runtime defines for the ABI version the program is
         /// compiled for, which a runtime of any other version lacks.
         ABI_CHECK_NAME: string static => "$ghul_abi_4"
@@ -1100,6 +1230,8 @@ namespace IR.LLVMTarget is
             if has_exports then
                 _read_marker(module, wrapper, block, OWN_MAIN_NAME, LLVM.Types.i8, 1)
             fi
+
+            _call_added_roots(module, block)
 
             let arguments = LIST[LLVM.Value]()
 
